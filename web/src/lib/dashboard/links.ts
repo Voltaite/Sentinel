@@ -115,6 +115,25 @@ export interface SankeyNodeFilterPatch {
 	asset_group?: string;
 }
 
+/** Label of the synthetic Sankey node merging a column's tail nodes. */
+export const SANKEY_OTHER_LABEL = '其他（合并）';
+
+/**
+ * Exact ids of the four synthetic Sankey buckets that merge a column's tail.
+ * Matching exact ids keeps real ids such as `group:foo:__other__` filterable.
+ */
+const SANKEY_OTHER_IDS = new Set([
+	'src:__other__',
+	'type:__other__',
+	'target:__other__',
+	'group:__other__'
+]);
+
+/** Whether a Sankey node is one of the four synthetic merged buckets. */
+export function isOtherSankeyNode(node: { kind: string; id: string }): boolean {
+	return SANKEY_OTHER_IDS.has(node.id.trim());
+}
+
 /**
  * Whether a Sankey node is the synthetic ungrouped bucket. Only the reserved
  * `group:__ungrouped__` id is ungrouped; a real asset group named 「未分组」
@@ -127,13 +146,15 @@ export function isUngroupedSankeyNode(node: { kind: string; id: string }): boole
 /**
  * Parse a Sankey node id into the filter it writes. `target:ip:port` parses
  * from the last colon so IPv6 addresses stay intact; the synthetic
- * `group:__ungrouped__` node has no filter representation and returns null.
+ * `group:__ungrouped__` and `:__other__` nodes have no filter representation
+ * and return null.
  */
 export function filterFromSankeyNode(node: {
 	kind: string;
 	id: string;
 }): SankeyNodeFilterPatch | null {
 	const id = node.id.trim();
+	if (isOtherSankeyNode(node)) return null;
 	if (node.kind === 'source' && id.startsWith('src:')) {
 		const srcIp = id.slice(4).trim();
 		return srcIp ? { src_ip: srcIp } : null;

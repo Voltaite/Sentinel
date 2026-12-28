@@ -6,7 +6,11 @@
 		type ChartClickParams
 	} from '$lib/dashboard/charts';
 	import { sankeyNodeDisplayLabel } from '$lib/dashboard/format';
-	import { isUngroupedSankeyNode } from '$lib/dashboard/links';
+	import {
+		isOtherSankeyNode,
+		isUngroupedSankeyNode,
+		SANKEY_OTHER_LABEL
+	} from '$lib/dashboard/links';
 	import { chartThemeStore } from '$lib/theme/theme';
 	import EChart from './EChart.svelte';
 
@@ -26,8 +30,16 @@
 	);
 	let assetGroups = $derived(
 		data.nodes
-			.filter((node) => node.kind === 'asset_group' && !isUngroupedSankeyNode(node))
+			.filter(
+				(node) =>
+					node.kind === 'asset_group' &&
+					!isUngroupedSankeyNode(node) &&
+					!isOtherSankeyNode(node)
+			)
 			.map((node) => ({ node, label: sankeyNodeDisplayLabel(node) }))
+	);
+	let hasOther = $derived(
+		data.nodes.some((node) => isOtherSankeyNode(node))
 	);
 
 	function handleChartClick(params: ChartClickParams): void {
@@ -36,11 +48,12 @@
 			| { kind?: string; eventType?: string; nodeId?: string; name?: string }
 			| undefined;
 		if (!data?.kind) return;
+		const id = data.nodeId ?? data.name;
+		if (id && isOtherSankeyNode({ kind: data.kind, id })) return;
 		if (data.kind === 'event_type' && data.eventType) {
 			onEventTypeClick(data.eventType);
 			return;
 		}
-		const id = data.nodeId ?? data.name;
 		if (id) onNodeClick({ kind: data.kind, id });
 	}
 </script>
@@ -71,7 +84,7 @@
 			class="mt-2 border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-1.5 text-[12px] leading-snug text-warn"
 			role="status"
 		>
-			关系超过 100 条，仅展示前 100 条关系，其余关系未绘入。
+			关系超过 500 条，仅展示前 500 条关系，其余关系未绘入。
 		</p>
 	{/if}
 
@@ -85,7 +98,7 @@
 			/>
 		</div>
 		<p class="mt-1 text-[12px] leading-snug text-ink-3">
-			节点超过 48 个时自动隐藏文字标签，悬停节点或连线查看详情。“未分组”节点没有对应筛选值，不可点击筛选。
+			节点超过 48 个时自动隐藏文字标签，悬停节点或连线查看详情。“未分组”节点没有对应筛选值，不可点击筛选。{#if hasOther}每列仅展示流量前 8 个节点，其余合并为“{SANKEY_OTHER_LABEL}”，不可点击筛选。{/if}
 		</p>
 		{#if assetGroups.length > 0}
 			<div class="mt-2 flex flex-wrap items-center gap-1.5" role="group" aria-label="按资产组下钻">

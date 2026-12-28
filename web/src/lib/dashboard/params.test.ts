@@ -12,6 +12,7 @@ import {
 	eventTypeTokens,
 	filterFromSankeyNode,
 	isEventTypeActive,
+	isOtherSankeyNode,
 	isUngroupedSankeyNode,
 	withAssetGroupFilter,
 	withDestPortFilter,
@@ -289,6 +290,22 @@ describe('dashboard click filters and alert links', () => {
 		expect(filterFromSankeyNode({ kind: 'event_type', id: 'type:scan_probe' })).toBeNull();
 		expect(filterFromSankeyNode({ kind: 'target', id: 'target:10.0.0.5:bad' })).toBeNull();
 
+		expect(filterFromSankeyNode({ kind: 'source', id: 'src:__other__' })).toBeNull();
+		expect(filterFromSankeyNode({ kind: 'event_type', id: 'type:__other__' })).toBeNull();
+		expect(filterFromSankeyNode({ kind: 'target', id: 'target:__other__' })).toBeNull();
+		expect(filterFromSankeyNode({ kind: 'asset_group', id: 'group:__other__' })).toBeNull();
+		expect(isOtherSankeyNode({ kind: 'source', id: 'src:__other__' })).toBe(true);
+		expect(isOtherSankeyNode({ kind: 'event_type', id: 'type:__other__' })).toBe(true);
+		expect(isOtherSankeyNode({ kind: 'target', id: 'target:__other__' })).toBe(true);
+		expect(isOtherSankeyNode({ kind: 'asset_group', id: 'group:__other__' })).toBe(true);
+		expect(isOtherSankeyNode({ kind: 'source', id: 'src:1.2.3.4' })).toBe(false);
+		expect(isOtherSankeyNode({ kind: 'asset_group', id: 'group:__ungrouped__' })).toBe(false);
+		expect(isOtherSankeyNode({ kind: 'asset_group', id: 'group:foo:__other__' })).toBe(false);
+		expect(isOtherSankeyNode({ kind: 'target', id: 'target:1.2.3.4:80:__other__' })).toBe(false);
+		expect(
+			filterFromSankeyNode({ kind: 'asset_group', id: 'group:foo:__other__' })
+		).toEqual({ asset_group: 'foo:__other__' });
+
 		const base = { ...emptyAlertFilters(), event_type: 'scan_probe' };
 		const fromSource = withSankeyNodeFilter(base, { kind: 'source', id: 'src:10.0.0.5' });
 		expect(fromSource?.src_ip).toBe('10.0.0.5');
@@ -308,6 +325,15 @@ describe('dashboard click filters and alert links', () => {
 		const fromGroup = withSankeyNodeFilter(base, { kind: 'asset_group', id: 'group:dmz' });
 		expect(fromGroup?.asset_group).toBe('dmz');
 		expect(withSankeyNodeFilter(base, { kind: 'asset_group', id: 'group:__ungrouped__' })).toBeNull();
+		expect(withSankeyNodeFilter(base, { kind: 'source', id: 'src:__other__' })).toBeNull();
+		expect(withSankeyNodeFilter(base, { kind: 'target', id: 'target:__other__' })).toBeNull();
+		expect(
+			withSankeyNodeFilter(base, { kind: 'asset_group', id: 'group:foo:__other__' })
+				?.asset_group
+		).toBe('foo:__other__');
+		expect(
+			withSankeyNodeFilter(base, { kind: 'target', id: 'target:1.2.3.4:80:__other__' })
+		).toBeNull();
 	});
 
 	it('overrides a different from/to with the effective dashboard window', () => {

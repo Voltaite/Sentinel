@@ -2,6 +2,63 @@
 
 ## 未发布
 
+### 攻击关系 Sankey 每列 Top 8 + 「其他（合并）」聚合（2026-12-28）
+
+**背景**
+
+告警较多时（24h 约 4000 条）旧实现把按告警数排序的 Top 100 关系全部建图（来源/
+目标列各最多 100 个节点），前端在节点总数 >48 时隐藏全部文字标签，桑基图难以
+阅读。
+
+**主要变化**
+
+- 后端（`crates/sentinel/src/api/dashboard.rs`、`/api/v1/dashboard` 与
+  `/api/v1/overview` 的 `alerts.sankey` 共用）：关系查询上限 `100` → `500`
+  （`SANKEY_RELATION_LIMIT`，仍用 +1 行探测 `truncated`）；建图后每列按 links
+  汇总流量 `max(incoming, outgoing)` 降序、同值 id 升序取前 8，超出部分合并为
+  每列一个节点（`src:__other__` / `type:__other__` / `target:__other__` /
+  `group:__other__`，label「其他（合并）」，kind 保持该列），端点替换后相同
+  `(source,target)` 累加并过滤 0 值 link；≤8 的列不生成合并节点。每列 ≤9、
+  四列 ≤36 个节点，文字标签恢复显示。
+- 输出节点按 source → event_type → target → asset_group 列顺序整理，每列内
+  保持 id 升序且合成合并节点排在该列最后；被合并真实节点 id 恰等于合成 id 时
+  （如资产组名 `__other__`）保留合成节点并继续引用其 link。`SankeyData` /
+  `SankeyNode` 文档注释与 `docs/openapi.json`、`web/src/lib/api/schema.ts` 同步。
+- 前端（`dashboard/{links,charts,format}.ts`、`DashboardSankey.svelte`）：
+  `isOtherSankeyNode` 精确匹配四个合成 id（不使用后缀匹配，真实
+  `group:foo:__other__` 等仍可筛选）；合并节点不可点击/不可下钻/不进入资产组
+  按钮、tooltip 不显示「点击写入对应筛选」、不设置 `eventType`、使用中性色，
+  空 label 统一回落「其他（合并）」；真实事件类型 `other`（中文「其他」）仍
+  可点击筛选；截断横幅文案改为 500，并在出现合并节点时提示「每列仅展示流量
+  前 8 个节点，其余合并为“其他（合并）”，不可点击筛选」。
+- 文档：`CONTEXT.md`（含已知限制）、`docs/USER.md`、`docs/KNOWN_ISSUES.md`、
+  `docs/PLAN.md`、`web/DESIGN_OVERVIEW.md`、`web/DESIGN_SCIFI.md`、
+  `web/README.md`。
+
+**测试与验证**
+
+- Rust：新增/更新 `api::dashboard` 单测（500/501 截断、>8 合并 Top 8+合并节点、
+  恰好 9 节点、全同值按 id tie-break 与输入顺序无关、≤8 列 0 值 link 过滤、
+  真实 `group:__other__` 尾部合并、截断+四列合并、节点列顺序与合并节点置末）；
+  `cargo test -p sentinel --lib api::` 159 passed；
+  `cargo test -p sentinel --test dashboard --test overview --test alerts_filters`
+  通过（依赖真实 ClickHouse 的 6 个用例 ignored，未执行）。
+- 前端：`charts.test.ts`（合并节点样式/无 eventType/tooltip 无点击提示、真实
+  `type:other` 可点击、后缀真实 id 不误判）、`params.test.ts`（四个精确 id 不可
+  筛选 + 真实后缀 id 可筛选）、`format.test.ts`（空 label 统一回退与真实 `other`
+  中文）；`pnpm -C web test` 89 文件 / 1112 passed，`pnpm -C web check` 0 errors /
+  0 warnings；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets
+  -- -D warnings`、`bash scripts/openapi-check.sh` 通过。
+
+**已知限制**
+
+- 真实资产组名恰为 `__other__` 等与合成 id 冲突时，该真实组与合成合并节点共用
+  一个节点/显示为不可点击的合并节点；即使某列 ≤8 未触发合并（未生成合成节点），
+  真实 id 为 `group:__other__` 的节点仍因前端精确 id 判定被视为合并节点（不可
+  点击并触发 `hasOther` 说明）；48 节点标签隐藏阈值保留为防御（新上限下真实
+  接口数据最多 36 节点）；依赖真实 ClickHouse 的 6 个 ignored 用例未在本轮
+  执行；无 `DashboardSankey` 组件/DOM 测试（Vitest 为 node 环境）。
+
 ### 协议异常解析器诊断降噪与行为检测误报过滤（2026-12-27）
 
 **背景**

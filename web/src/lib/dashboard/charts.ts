@@ -8,6 +8,7 @@ import {
 	formatDashboardTime,
 	sankeyNodeDisplayLabel
 } from './format';
+import { isOtherSankeyNode } from './links';
 
 /** ECharts click callback payload fields the dashboard actually inspects. */
 export interface ChartClickParams {
@@ -152,12 +153,13 @@ function sankeyTooltip(palette: ThemePalette, params: unknown): string {
 	const nodeKind = String(data.kind ?? '');
 	const nodeId = String(data.nodeId ?? '');
 	const clickable =
-		nodeKind === 'event_type' ||
-		(nodeKind === 'source' && nodeId.startsWith('src:')) ||
-		(nodeKind === 'target' && nodeId.startsWith('target:')) ||
-		(nodeKind === 'asset_group' &&
-			nodeId.startsWith('group:') &&
-			nodeId !== 'group:__ungrouped__');
+		!isOtherSankeyNode({ kind: nodeKind, id: nodeId }) &&
+		(nodeKind === 'event_type' ||
+			(nodeKind === 'source' && nodeId.startsWith('src:')) ||
+			(nodeKind === 'target' && nodeId.startsWith('target:')) ||
+			(nodeKind === 'asset_group' &&
+				nodeId.startsWith('group:') &&
+				nodeId !== 'group:__ungrouped__'));
 	const hint = clickable
 		? `<div style="color:${palette.axisLabel}">点击写入对应筛选</div>`
 		: '';
@@ -191,8 +193,11 @@ export function buildSankeyOption(
 		const totals = nodeTotals.get(node.id);
 		const value = totals ? Math.max(totals.incoming, totals.outgoing) : 0;
 		const ungrouped = node.kind === 'asset_group' && displayLabel === '未分组';
+		const other = isOtherSankeyNode(node);
+		const muted = other || ungrouped;
 		nodeMeta.set(node.id, { label: displayLabel, kind: node.kind });
-		const eventType = node.kind === 'event_type' ? node.id.replace(/^type:/, '') : '';
+		const eventType =
+			node.kind === 'event_type' && !other ? node.id.replace(/^type:/, '') : '';
 		return {
 			name: node.id,
 			nodeId: node.id,
@@ -203,7 +208,7 @@ export function buildSankeyOption(
 			value,
 			depth: meta.depth,
 			itemStyle: {
-				color: ungrouped ? palette.sankey.ungrouped : meta.color,
+				color: muted ? palette.sankey.ungrouped : meta.color,
 				borderColor: palette.sankey.nodeBorder,
 				borderWidth: 1
 			},

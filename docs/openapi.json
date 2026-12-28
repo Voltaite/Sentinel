@@ -15397,7 +15397,7 @@
           },
           "truncated": {
             "type": "boolean",
-            "description": "True when more than 100 `(source, event_type, target)` relations\nmatched and only the top 100 are included."
+            "description": "True when more than 500 `(source, event_type, target)` relations\nmatched and only the top 500 are aggregated."
           }
         }
       },
@@ -15437,7 +15437,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Stable node id (`src:...`, `type:...`, `target:...`, `group:...`)."
+            "description": "Stable node id (`src:...`, `type:...`, `target:...`, `group:...`).\nEach column keeps at most its top 8 nodes by flow; the rest are merged\ninto one node whose id ends with `:__other__`."
           },
           "kind": {
             "type": "string",
@@ -15445,7 +15445,7 @@
           },
           "label": {
             "type": "string",
-            "description": "Display label. The asset group label is the group name, or `未分组`\nwhen the destination matched no asset group."
+            "description": "Display label. The asset group label is the group name, or `未分组`\nwhen the destination matched no asset group. The merged node label is\n`其他（合并）`."
           }
         }
       },

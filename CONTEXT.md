@@ -542,7 +542,12 @@
 - **模块与状态**：工作台四卡（待处理、总告警、高危、处置进度，含 4 状态堆叠条
   与处置率），`triage_truncated=true` 显示 5000 条截断提示；Sankey 为
   来源 → 事件类型 → 目标 → 资产组（ECharts SVG，按 kind 分层着色，资产组空
-  标签兜底“未分组”，超 48 节点隐藏文字标签，`truncated=true` 提示仅 Top 关系）；
+  标签兜底“未分组”，关系上限 500 条，每列按节点流量保留前 8 个真实节点、
+  其余合并为每列一个「其他（合并）」节点（每列 ≤9、四列 ≤36），合并节点
+  不可点击/不可筛选且不进入资产组下钻；`truncated=true` 提示仅展示前 500 条
+  关系；超 48 节点隐藏文字标签保留为防御（新上限下真实数据最多 36 节点）；
+  存在合并节点时页脚提示「每列仅展示流量前 8 个节点，其余合并为“其他（合并）”，
+  不可点击筛选」）；
   事件类型环图 + 可点击图例 + 总数，统计表含数量/占比/高危数/处置率/环比
   （`change_rate=null` 显示“—”，悬浮显示 `previous_count`）；时间趋势为柱状
   总数 + 折线高危，轴标签按 `bucket_seconds` 选择格式；Top 10 来源/目标表；最近
@@ -731,7 +736,11 @@
   - `web/src/lib/dashboard/links.ts` 增加纯函数（排行来源→`src_ip`、目标→
     `dst_ip`+`dst_port`、Sankey 节点 id 解析→`src_ip`/`dst_ip`(+`dst_port`)/
     `asset_group`，`target:ip:port` 从最后一个冒号拆分以兼容 IPv6；
-    `group:__ungrouped__` 无筛选值返回 null）。驾驶舱点击 Top 来源/目标行与
+    `group:__ungrouped__` 无筛选值返回 null；四个合成合并节点精确 id
+    `src:__other__`/`type:__other__`/`target:__other__`/`group:__other__`
+    （`isOtherSankeyNode`，精确匹配而非后缀）同样无筛选值/不参与点击；以
+    `:__other__` 结尾的真实 id 如 `group:foo:__other__` 仍按原规则解析）。
+    驾驶舱点击 Top 来源/目标行与
     Sankey 来源/目标/资产组节点写入筛选并在本页刷新所有模块、同步 URL；事件
     类型节点/扇区/图例的切换语义保留；移除“后端暂不支持”提示，tooltip/说明
     更新；页面保留“在告警页查看当前筛选”入口。
@@ -929,7 +938,9 @@
     均无横向滚动。
   - **E2E 与单测/后端测试覆盖映射**：Sankey/asset_group 节点点击与筛选映射由
     `web/src/lib/dashboard/params.test.ts`（`withSankeyNodeFilter`/`withAssetGroupFilter`/
-    `filterFromSankeyNode` 等）及后端 `crates/sentinel/tests/dashboard.rs` 覆盖；
+    `filterFromSankeyNode`/`isOtherSankeyNode` 等）及后端
+    `crates/sentinel/src/api/dashboard.rs` 的 `sankey_*` 单测与
+    `crates/sentinel/tests/dashboard.rs` 覆盖；
     配置 apply 失败保留上一版本/记录 rejected 版本由
     `crates/sentinel/tests/settings_management.rs` 的
     `failed_apply_keeps_the_previous_version_and_records_rejection`、
@@ -3846,7 +3857,7 @@
 - `/dashboard` 重写为登录后第一眼的「总览」（h1「总览」、副标「被动监听态势」、`<title>总览 · Sentinel</title>`），移除原 `DashboardFilterBar.svelte` 筛选面板。无告警筛选参数时进入总览模式：`GET /api/v1/overview?window=1h|24h|7d`（默认 `24h`，默认值省略 URL 参数）+ 现有 `/api/v1/rules`、`/api/v1/sensor`；页头含北京时间窗口范围与数据时间分布条（告警堆叠小柱含未知级别「其他级别」中性段、流量细柱、对齐刻度）、状态 LED（采集/EVE 延迟/最新事件/入库队列）、窗口分段、刷新与自动 60s 开关（仅在标签页可见且无在途请求时刷新）；模块为 KPI 四联、告警趋势（sev1–4 堆叠柱）、级别分布+处置状态、攻击关系 Sankey、事件类型分布、Top 签名、Top 威胁来源、Top 受害目标、流量与协议、应用层信号（DNS/TLS/HTTP）、Top 目的端口、最近告警（窗口内所有级别，最多 10 条）、规则与情报源、传感器与摄取健康。空态/稀疏态/错误态分开设计；演示数据与线上当前约 7 条告警的稀疏场景仍成立。
 - 双模式判定：URL 带任一旧 14 个告警筛选参数（`q/from/to/sensor_id/signature_id/severity/event_type/asset/asset_name/src_ip/dst_ip/dst_port/asset_group/status`）或非法筛选值 → **筛选视图**：沿用 `GET /api/v1/dashboard`（契约与 `parseDashboardFilters`/`buildDashboardQuery` 保留，丢弃 `status`），`OverviewFilterBar` 显示中文 chips（可单删；`status=untriaged` chip 显示「未处置」）、「重置筛选」、「在告警页查看当前筛选」；筛选视图只显示可筛选的告警模块（KPI `DashboardWorkbench`、Sankey、趋势、事件类型、Top 来源/目标、最近事件）与规则/传感器，流量/应用层/Top 端口/最近告警只在总览显示（条内说明清除筛选后回到总览）。旧 `/dashboard?筛选参数` 书签/分享链接与前进后退仍可用；`window` 参数与旧筛选参数共存（`serializeDashboardSearch`，默认 `24h` 省略）。
 - **筛选视图窗口语义（审查修复）**：URL 无显式 `from/to` 时，用 `windowPresetRange` 把 `window` 预设从同一时刻起算换算为 RFC 3339 `[from,to]`，由 `buildDashboardWindowQuery` 发给 `/api/v1/dashboard`（24h 也显式下发）；筛选视图内切换窗口会重新请求（重载 key `dashboardFilterKey` 含 preset 与规范化筛选，含显式 from/to）。URL 显式带 `from`/`to`（任一）时显式范围优先于预设，`OverviewHeader` 隐藏窗口分段与时间轴并显示「自定义时间范围」徽标；移除「时间范围」chip 后回到预设窗口。切换窗口/筛选/视图或校验失败时清空旧 `dashboard`/`overview` 数据转错误/骨架（不会保留旧窗口数据配新预设）；仅同 key 刷新失败才保留旧数据并提示；手动刷新/切换窗口/筛选重置 60s 自动刷新计时（`autoRefreshResetKey`：viewMode|preset|filterKey|manualNonce）。
-- 点击下钻：总览点击事件类型/签名/来源/目标/端口/Sankey 节点或总览 Sankey 卡片内的资产组 DOM 下钻按钮（`DashboardSankey` 为 `asset_group` 节点渲染可聚焦按钮，`role="group" aria-label="按资产组下钻"`，仅排除合成未分组节点 `group:__ungrouped__`（`isUngroupedSankeyNode`），真实资产组同名「未分组」仍可下钻；事件类型/来源/目标通过对应排行榜 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）写对应筛选参数（复用 `dashboard/links.ts` 的 `with*Filter`）并保留当前 `window`，进入筛选视图；最近告警行跳 `/alerts?...alert_id=` 打开详情抽屉。`DashboardFilterBar.svelte` 删除，不再有筛选输入控件。
+- 点击下钻：总览点击事件类型/签名/来源/目标/端口/Sankey 节点或总览 Sankey 卡片内的资产组 DOM 下钻按钮（`DashboardSankey` 为 `asset_group` 节点渲染可聚焦按钮，`role="group" aria-label="按资产组下钻"`，排除合成未分组节点 `group:__ungrouped__`（`isUngroupedSankeyNode`）和合成合并节点精确 id `src:__other__`/`type:__other__`/`target:__other__`/`group:__other__`（`isOtherSankeyNode`），真实资产组同名「未分组」或以 `:__other__` 结尾的真实组名仍可下钻；事件类型/来源/目标通过对应排行榜 DOM 按钮下钻，Sankey 图本体仍为鼠标点击；Sankey 每列最多 8 个真实节点 + 1 个「其他（合并）」节点、关系上限 500 条）写对应筛选参数（复用 `dashboard/links.ts` 的 `with*Filter`）并保留当前 `window`，进入筛选视图；最近告警行跳 `/alerts?...alert_id=` 打开详情抽屉。`DashboardFilterBar.svelte` 删除，不再有筛选输入控件。
 - 总览显示细节（审查修复）：级别分布由 `severityDistributionRows` 在 sev1–4 之外按 `total - 已知` 追加「未知」行（占比按 total，空窗口只显示四行 0）；告警趋势图若某桶 `count` 大于 `severity_counts` 之和，用 `trendHasUnknownSeverity` 在图下加注「部分告警级别不在 sev1–sev4 内，仅计入总数，未显示在堆叠柱中」，该说明只针对趋势图（未知级别在趋势图中不单独堆叠；页头时间分布条另见下文的「其他级别」段）；`OverviewTraffic` 用 `overviewProtocolRows` 展示后端最多 12 条、不再截断为 6，标题动态「Top N 协议」；应用层 `count>0 && top 为空` 用 `appEventColumns` 分别显示「暂无有效域名/SNI/Host」，与 `count=0` 的「未采集到记录」区分。
 - 卡片等高修复（`overview-card-height`）：`OverviewRecentHigh` 根改为 `ov-panel flex h-full min-w-0 flex-col overflow-hidden`，空态容器补 `flex-1`（`py-6`、保留 `border-t`）、内容在剩余高度内垂直居中，数据容器补 `min-h-0 flex-1` 并保持 `overflow-x-auto`；`DashboardSankey` 与 `OverviewSensorHealth` 根仅补 `h-full`（`OverviewRules` 已有）。新增 `web/src/lib/components/overview/layout.test.ts`（Vitest/node 读取 Svelte 源码按 class token 断言上述根/空态/数据体，并要求定位 marker 在文件中唯一）与 `web/e2e/specs/overview-card-height.spec.ts`（`page.route` 改写 `/api/v1/overview` 的 `recent_high`、mock `/api/v1/rules`；在 1440/1080/1024/720 视口与浅/深主题下覆盖空态、1 行数据 + 多 sources（rules 更高）与 7d 10 行数据：≥1024px 同排等高、720px 堆叠不重叠、空态内容在空态容器内居中（阈值 `max(4px, body 高度 3%)`）且空态体底边贴合卡片、长列表不横向/纵向裁剪且页面无横向溢出）。已知未覆盖：规则卡片 error/loading 态、筛选视图中 `OverviewSensorHealth`/`DashboardSankey` 的浏览器级等高断言；焦点环被行按钮容器裁剪为既有技术债，本次未改 `app.css` 或行按钮样式。
 - 落地与导航：`/`（`routes/+page.svelte`）、登录成功默认与 `DEFAULT_LANDING` 均改为 `/dashboard`；导航 8 项顺序改为总览（/dashboard）、告警 Triage（/alerts）、流量、事件、规则、资产、传感器、设置；品牌链接指向 `/dashboard`。告警 Triage 功能、路由、URL 参数与测试钩子不变。影响：书签 `/` 与登录后落点变化；E2E 断言已同步更新（当时 10 个 spec，新增 `theme.spec.ts`；`auth-flow` 增加 1h/7d 下钻与筛选视图切窗口断言；`responsive` 覆盖五种视口与 KPI 网格；加入 NTP、本次顶部导航 `top-nav.spec.ts`、`overview-card-height.spec.ts` 与 `rule-source-labels.spec.ts` 后当时共 14 个 spec；2026-12-20 单行顶栏改造新增 `topbar-search.spec.ts` 后共 15 个；总览时间分布条新增 `overview-timeline.spec.ts` 后共 16 个，见文末），完整门禁见 `scripts/ci.sh`（含 `SENTINEL_TEST_CLICKHOUSE=1` 的 clickhouse/e2e 阶段），不在文档预记门禁通过数字。
@@ -4748,3 +4759,25 @@
 - **已知取舍/限制**：纯 A/NOERROR 且无 TXT/NULL/ANY、失败率 <0.25 的真实 DNS 隧道可能漏检；每流仅 2 包（1+1）的 UDP 心跳与同源同端口 >3 目的的真实周期行为被 beacon 过滤；外部失陷主机周期外联不再由 beacon 覆盖（交其它模型/规则），外部源→资产周期扫描不产生 beacon；TCP 以外非 UDP 协议同样要求响应，特殊形态可能被过滤；同一 TCP 源端口在窗口内被复用会被少计为 1 条连接、可能漏掉真实信标，`times` 仍收集全部 flow 切片，UDP 同源端口周期流仍按 flow 记录计数；资产网段加载失败/超限回退仅内网源时手工资产源 beacon 暂不告警；单回包、单向 UDP 新服务、无回包外联与只收不回的新主机（目的侧）可能漏检；非 UDP 协议按 ≥2 包处理可能过滤特殊形态；诊断聚合按事件+无序 `/16` 网段对合并，可能把同网段对不同主机/服务合并为一条告警且 raw 仅首条、无折叠计数；两个去重表各 50,000 上限，内存随流量上升、重启清空；`total_packets`/`source_destinations` 前端未展示（`packets_toclient` 复用既有「下行包数」字段展示）；scan 候选上限 2,000 有界（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，总和超 2,000 仍可能截断），60 秒窗口/300 秒轮次/`max_alerts_per_run`（默认 100、最高 200）/deferred 仍是覆盖瓶颈，`skipped_cooldown` 含前置过滤+兜底；SQL 仍先 LIMIT 2,000 再 Rust 过滤冷却（候选总数/活跃冷却超 2,000 时新源可能被 SQL LIMIT 挤出，当前规模留有 headroom，后续可下推或分页），`load_active_cooldown_keys` 每轮读 30 天全部冷却行再过滤（当前约 1.8k 行可控，规模大时需下推 `last_alert_at` 或加索引/分页），同分 `model_order` scan=1 优先可能占满默认 100 条全局额度致其它模型 deferred（当前每轮新增 scan 仅 1–12 条，后续可考虑每模型配额），SQL 排序无 tie-break 边界由 ClickHouse 决定。
 - **后续注意**：部署后补 44.160 实测（确认 17,355→约 2,162 与 behavior 过滤效果，含 beacon 二次收紧）；前端若需展示 `total_packets`/`source_destinations` 需另行改 web 与测试（本次未改；`packets_toclient` 已复用既有「下行包数」字段展示）；两表内存上限与清理语义修改时同步 `docs/ARCHITECTURE.md`/`docs/ADMIN.md`/`docs/KNOWN_ISSUES.md`。
 - **文档指针**：`docs/ADMIN.md` §2.8/§2.11；`docs/ARCHITECTURE.md` §3.2/§3.4/§6；`docs/KNOWN_ISSUES.md` §4.11/§4.14；`docs/USER.md` §2.3/§3/§7；`docs/CHANGELOG.md` 未发布条目。
+
+## 攻击关系 Sankey 聚合改造（2026-12-28）
+
+- **背景**：告警多时（24h 约 4000 条）旧实现把按告警数排序的 Top 100 关系全量建图（来源/目标列各最多 100 个节点），前端在节点总数 >48 时隐藏全部文字标签，桑基图变成线团。
+- **后端（`crates/sentinel/src/api/dashboard.rs`）**：
+  - `SANKEY_RELATION_LIMIT` 100 → 500（`SANKEY_QUERY_LIMIT` 仍为 +1 探测截断）；`SANKEY_COLUMN_TOP_N = 8`、`SANKEY_OTHER_SUFFIX = ":__other__"`、`SANKEY_OTHER_LABEL = "其他（合并）"`。
+  - `build_sankey_with` 建图后调用 `collapse_sankey_columns`：按 kind 分列，以 links 汇总的 `value = max(incoming, outgoing)` 降序、同值 id 升序取前 8；超过 8 的列其余节点合并成一个 `src:__other__` / `type:__other__` / `target:__other__` / `group:__other__` 节点（kind 保持该列 kind、label「其他（合并）」），所有 link 端点替换为该 id 后相同 `(source,target)` 累加、0 值 link 无条件过滤；≤8 的列不生成 other。
+  - 输出节点按 source → event_type → target → asset_group 列顺序整理，每列内保持 BTreeMap 的 id 升序并把合成 other 节点排在该列最后；链接仍按 `(source,target)` BTreeMap 排序，结果确定。
+  - 被合并的真实节点 id 若恰等于合成 id（如资产组名 `__other__` → `group:__other__`），删除旧节点时跳过合成 id，保证合成节点始终存在且 link 有对应节点。
+  - `SankeyData`/`SankeyNode` 文档注释与 OpenAPI（`docs/openapi.json`、`web/src/lib/api/schema.ts`）写明 500 上限、每列前 8 + `:__other__` 合并节点 label「其他（合并）」。
+- **前端（`web/src/lib/dashboard/{links,charts,format}.ts`、`DashboardSankey.svelte`）**：
+  - `links.ts` 导出 `isOtherSankeyNode`（精确匹配 4 个合法 id，不用后缀匹配，避免真实 `group:foo:__other__` 被误判）与 `SANKEY_OTHER_LABEL`；`filterFromSankeyNode` 在解析前缀前拦截 other 节点返回 null，`withSankeyNodeFilter` 返回 null。
+  - `format.ts` 对 other 节点优先返回 label，空 label 统一回落「其他（合并）」（所有 kind，不回落 id 或「未分组」）；真实事件类型 `other`（label「other」）仍走中文映射「其他」，`eventTypeLabel` 对未知「其他（合并）」回退原样。
+  - `charts.ts` 的 other 判定统一走 `isOtherSankeyNode`：other 节点复用未分组中性色、不设置 `eventType`（避免 `type:__other__` 触发事件类型筛选）、tooltip 不显示「点击写入对应筛选」；真实事件类型 `type:other` 保持可点击、`eventType='other'`、非中性色；`SANKEY_LABEL_LIMIT = 48` 不变。
+  - `DashboardSankey.svelte`：`assetGroups` 下钻按钮排除 ungrouped 与 other 节点；点击 other 直接忽略；`truncated` 横幅文案改为 500；`hasOther` 时页脚提示「每列仅展示流量前 8 个节点，其余合并为“其他（合并）”，不可点击筛选」。
+- **测试**：Rust 单测新增/更新（500/501 截断、>8 来源合并 top8+other、≤8 不生成 other、四列同时聚合与重复 link 合并、恰好 9 节点、全同值按 id tie-break 与输入顺序无关、≤8 列 0 值 link 被丢、真实 `group:__other__` 落入尾部合并时合成节点存活、截断+四列合并组合、other 排在列末）；前端 `charts.test.ts`（other 样式/无 eventType/tooltip 无点击提示、真实 `type:other` 可点击、以 `:__other__` 结尾真实 id 不误判）、`params.test.ts`（四个精确 id 不可筛选 + 真实后缀 id 可筛选、`isOtherSankeyNode` 精确匹配）、`format.test.ts`（other 空 label 四 kind 统一回退、`type:other` 中文、未知 label 原样）。既有小数据集成测试（`tests/dashboard.rs`、`tests/overview.rs`、`tests/alerts_filters.rs`）断言不变。
+- **已知限制**：
+  1. 真实资产组名恰为 `__other__` 时 id 与合成 `group:__other__` 冲突：该真实组会与合成节点合并显示/失去独立身份；即使某列 ≤8 未触发合并（未生成合成节点），真实 id 为 `group:__other__` 的节点仍因前端精确 id 判定被视为合并节点（不可点击并触发 `hasOther` 说明）。其他列同理（如事件类型名恰为 `__other__`）。
+  2. 48 标签阈值（`SANKEY_LABEL_LIMIT`）在新上限下对真实接口数据不可再达（每列 ≤9、总节点 ≤36），保留为防御；只有绕过后端上限/直接构造大图时才会隐藏标签。
+  3. 依赖真实 ClickHouse 的 6 个 ignored 用例（`tests/alerts_filters.rs` 4、`tests/dashboard.rs` 1、`tests/overview.rs` 1）本轮未执行，仅由 Rust 单测覆盖聚合逻辑。
+  4. 无 `DashboardSankey` 组件/DOM 测试（Vitest 为 node 环境），页面文案与点击拦截由 `svelte-check` 与纯函数测试覆盖。
+- **文档指针**：`docs/USER.md`、`docs/KNOWN_ISSUES.md`、`docs/PLAN.md`、`docs/CHANGELOG.md` 未发布条目、`web/DESIGN_OVERVIEW.md`、`web/DESIGN_SCIFI.md`、`web/README.md`、`docs/openapi.json`、`web/src/lib/api/schema.ts`。

@@ -1,6 +1,7 @@
 import type { AlertStateStatus, DashboardWorkbench, SankeyNode } from '../api/client';
 import { eventTypeLabel, TRIAGE_STATUS_COLORS } from '../alerts/format';
 import { formatShanghaiTimeParts, formatTimestamp } from '../utils/format';
+import { isOtherSankeyNode, SANKEY_OTHER_LABEL } from './links';
 
 export const STATUS_ORDER = ['open', 'acknowledged', 'closed', 'false_positive'] as const;
 
@@ -135,6 +136,7 @@ export function sankeyNodeDisplayLabel(
 	node: Pick<SankeyNode, 'kind' | 'label' | 'id'>
 ): string {
 	const label = (node.label ?? '').trim();
+	if (isOtherSankeyNode(node)) return label || SANKEY_OTHER_LABEL;
 	if (node.kind === 'asset_group' && (!label || label === '__ungrouped__')) {
 		return '未分组';
 	}

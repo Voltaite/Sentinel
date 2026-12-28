@@ -69,7 +69,7 @@
 | 1 | KPI 四联 | 待处理告警 / 总告警 / 高危告警 / 处置进度（保留 4 直接子卡与网格类名链，含占比/环比小字） | overview.alerts（workbench 同口径）或 dashboard.workbench | 显示 0 +「窗口内无告警」 | 同页面 |
 | 2 | 告警趋势 | 按严重级别堆叠柱（1–4），1h 用 5 分钟桶、24h 小时桶、7d 天桶；配总量/高危参考线 | overview.alerts.trend（扩展为按级别；桶宽复用 dashboard 白名单算法） | 空网格 +「窗口内没有告警，监听运行中」 | 同上 |
 | 3 | 告警级别分布 + 处置状态 | 高危/中危/低危/信息 4 行：LED、数量、占比、细条；下方待处理/已确认/已关闭/误报分段细条 | overview.alerts.severity_distribution、status_counts | 4 行 0 暗显 | 同上 |
-| 4 | 攻击关系 Sankey | 源 IP → 事件类型 → 目标 IP:端口 → 资产组（Top 100 关系，沿用现有逻辑与截断提示） | overview.alerts.sankey（复用现有 SQL） | 占位网格 + 说明 | 同上 |
+| 4 | 攻击关系 Sankey | 源 IP → 事件类型 → 目标 IP:端口 → 资产组（关系上限 500 条，每列按流量最多 8 个真实节点 + 1 个「其他（合并）」节点，合并节点不可点击/筛选，沿用现有截断提示） | overview.alerts.sankey（复用现有 SQL） | 占位网格 + 说明 | 同上 |
 | 5 | 事件类型分布 | Top 5 事件类型：数量、占比条、高危数、环比；「其他」合并 | overview.alerts.top_event_types（复用 dashboard.event_types，加 LIMIT/前 N） | 「暂无事件」 | 同上 |
 | 6 | Top 签名 | Top 5：级别点、`signature_zh`/签名、次数 | overview.alerts.top_signatures（新增 SQL，Rust 侧补中文标签） | 「暂无签名命中」 | 同上 |
 | 7 | Top 威胁来源 | Top 5 源 IP：次数、高危数、最近时间 | overview.alerts.top_sources（复用现有） | 「暂无来源」 | 同上 |
@@ -325,7 +325,7 @@ ECharts 实例数量控制：首屏最多 2–3 个（趋势、Sankey、sparklin
 - KPI 四联（`OverviewKpi`：待处理告警 / 总告警 / 高危告警 / 处置进度，保留 `grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4` 与 4 直接子卡）。
 - 告警趋势（`OverviewTrend`：按严重级别 1–4 堆叠柱，无总量/高危折线参考线；1h 5 分钟桶、24h 小时桶、7d 天桶；若存在未知级别，图下注明「部分告警的严重级别不在常规范围内，仅计入总数，未显示在堆叠柱中」，此说明只针对告警趋势图，未知级别在趋势图中**不**单独堆叠；页头时间分布条另将差额堆为「其他级别」段，见 §3.1）。
 - 告警级别分布 + 处置状态（`OverviewSeverity`：DOM 实现，四行级别 + 处置四段条；`severityDistributionRows` 对 1–4 之外按 `total - 已知` 追加「未知」行，占比按 total；空窗口只显示四行 0）。
-- 攻击关系（`DashboardSankey` 复用，标题「攻击关系」；卡片内另为 `asset_group` 节点渲染可聚焦 DOM 下钻按钮，`role="group" aria-label="按资产组下钻"`，仅排除合成未分组节点 `group:__ungrouped__`（`isUngroupedSankeyNode`），真实资产组同名「未分组」仍可下钻；键盘可写 `asset_group`。事件类型/来源/目标通过对应排行榜 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）。
+- 攻击关系（`DashboardSankey` 复用，标题「攻击关系」；关系上限 500 条，每列按流量最多 8 个真实节点 + 1 个「其他（合并）」节点，合并节点不可点击/筛选且不进入下钻按钮；卡片内另为 `asset_group` 节点渲染可聚焦 DOM 下钻按钮，`role="group" aria-label="按资产组下钻"`，排除合成未分组节点 `group:__ungrouped__`（`isUngroupedSankeyNode`）与四个合成合并节点精确 id `src:__other__`/`type:__other__`/`target:__other__`/`group:__other__`（`isOtherSankeyNode`），真实资产组同名「未分组」或以 `:__other__` 结尾的真实组名仍可下钻；键盘可写 `asset_group`。事件类型/来源/目标通过对应排行榜 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）。
 - 事件类型分布（`OverviewEventTypes`，**Top 10**，无“其他”合并/环比）。
 - 高频规则签名（`OverviewSignatures`，**Top 10**，设计稿 Top 5）。
 - Top 威胁来源（`OverviewSources`，**Top 10**）。

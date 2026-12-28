@@ -4737,8 +4737,8 @@ export interface components {
             /** @description Deduplicated nodes. */
             nodes: components["schemas"]["SankeyNode"][];
             /**
-             * @description True when more than 100 `(source, event_type, target)` relations
-             *     matched and only the top 100 are included.
+             * @description True when more than 500 `(source, event_type, target)` relations
+             *     matched and only the top 500 are aggregated.
              */
             truncated: boolean;
         };
@@ -4756,13 +4756,18 @@ export interface components {
         };
         /** @description One Sankey node. */
         SankeyNode: {
-            /** @description Stable node id (`src:...`, `type:...`, `target:...`, `group:...`). */
+            /**
+             * @description Stable node id (`src:...`, `type:...`, `target:...`, `group:...`).
+             *     Each column keeps at most its top 8 nodes by flow; the rest are merged
+             *     into one node whose id ends with `:__other__`.
+             */
             id: string;
             /** @description `source`, `event_type`, `target` or `asset_group`. */
             kind: string;
             /**
              * @description Display label. The asset group label is the group name, or `未分组`
-             *     when the destination matched no asset group.
+             *     when the destination matched no asset group. The merged node label is
+             *     `其他（合并）`.
              */
             label: string;
         };

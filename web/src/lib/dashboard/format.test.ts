@@ -143,6 +143,23 @@ describe('dashboard value formatting', () => {
 		expect(
 			sankeyNodeDisplayLabel({ id: 'type:__proto__', kind: 'event_type', label: '__proto__' })
 		).toBe('__proto__');
+		expect(
+			sankeyNodeDisplayLabel({ id: 'type:other', kind: 'event_type', label: 'other' })
+		).toBe('其他');
+		expect(
+			sankeyNodeDisplayLabel({ id: 'type:__other__', kind: 'event_type', label: '其他（合并）' })
+		).toBe('其他（合并）');
+		expect(sankeyNodeDisplayLabel({ id: 'src:__other__', kind: 'source', label: '其他（合并）' })).toBe(
+			'其他（合并）'
+		);
+		for (const [id, kind] of [
+			['src:__other__', 'source'],
+			['type:__other__', 'event_type'],
+			['target:__other__', 'target'],
+			['group:__other__', 'asset_group']
+		] as const) {
+			expect(sankeyNodeDisplayLabel({ id, kind, label: '' })).toBe('其他（合并）');
+		}
 	});
 
 	it('labels bucket granularity and chooses axis formats per bucket_seconds', () => {

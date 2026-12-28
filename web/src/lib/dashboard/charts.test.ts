@@ -258,6 +258,84 @@ describe('buildSankeyOption', () => {
 		expect((nodes[1].itemStyle as { color: string }).color).toBe('#5b6b78');
 	});
 
+	it('treats other nodes as muted, non-clickable and without an eventType', () => {
+		const option = buildSankeyOption(
+			{
+				nodes: [
+					{ id: 'src:__other__', kind: 'source', label: '其他（合并）' },
+					{ id: 'type:__other__', kind: 'event_type', label: '其他（合并）' },
+					{ id: 'target:__other__', kind: 'target', label: '其他（合并）' },
+					{ id: 'group:__other__', kind: 'asset_group', label: '其他（合并）' }
+				],
+				links: [
+					{ source: 'src:__other__', target: 'type:__other__', value: 3 },
+					{ source: 'type:__other__', target: 'target:__other__', value: 3 },
+					{ source: 'target:__other__', target: 'group:__other__', value: 3 }
+				],
+				truncated: false
+			},
+			'light'
+		);
+		const series = firstSeries(option);
+		const nodes = series.data ?? [];
+		expect(nodes).toHaveLength(4);
+		const formatter = tooltipFormatter(option);
+		for (const node of nodes) {
+			expect(node.displayLabel).toBe('其他（合并）');
+			expect(node.eventType).toBeUndefined();
+			expect(node.value).toBe(3);
+			expect((node.itemStyle as { color: string }).color).toBe('#5b6b78');
+			const html = formatter({ dataType: 'node', data: node });
+			expect(html).toContain('其他（合并）');
+			expect(html).not.toContain('点击写入对应筛选');
+		}
+	});
+
+	it('keeps the real other event type clickable and distinct from the merged bucket', () => {
+		const option = buildSankeyOption(
+			{
+				nodes: [{ id: 'type:other', kind: 'event_type', label: 'other' }],
+				links: [],
+				truncated: false
+			},
+			'light'
+		);
+		const nodes = firstSeries(option).data ?? [];
+		expect(nodes).toHaveLength(1);
+		const node = nodes[0];
+		expect(node.displayLabel).toBe('其他');
+		expect(node.eventType).toBe('other');
+		expect(node.kind).toBe('event_type');
+		expect((node.itemStyle as { color: string }).color).toBe('#1f5fbf');
+		const html = tooltipFormatter(option)({ dataType: 'node', data: node });
+		expect(html).toContain('其他');
+		expect(html).toContain('点击写入对应筛选');
+	});
+
+	it('does not treat real ids ending in :__other__ as merged buckets', () => {
+		const option = buildSankeyOption(
+			{
+				nodes: [
+					{ id: 'group:foo:__other__', kind: 'asset_group', label: 'foo:__other__' },
+					{
+						id: 'target:1.2.3.4:80:__other__',
+						kind: 'target',
+						label: '1.2.3.4:80:__other__'
+					}
+				],
+				links: [],
+				truncated: false
+			},
+			'light'
+		);
+		const nodes = firstSeries(option).data ?? [];
+		expect((nodes[0].itemStyle as { color: string }).color).toBe('#0b6e4f');
+		expect((nodes[1].itemStyle as { color: string }).color).toBe('#8a6200');
+		const formatter = tooltipFormatter(option);
+		expect(formatter({ dataType: 'node', data: nodes[0] })).toContain('点击写入对应筛选');
+		expect(formatter({ dataType: 'node', data: nodes[1] })).toContain('点击写入对应筛选');
+	});
+
 	it('keeps the independent fallback meta for unknown kinds', () => {
 		const option = buildSankeyOption({
 			nodes: [{ id: 'x:1', kind: 'mystery', label: 'Mystery' }],

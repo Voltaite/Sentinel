@@ -1640,10 +1640,13 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `applyMotionPreference` 强制 `animation: false`；级别分布对 1–4 之外追加
     「未知」行，趋势存在未知级别时加小注；流量协议展示后端最多 12 条且标题动态
     「Top N 协议」；应用层 `count>0 && top 为空` 区分「暂无有效域名/SNI/Host」；
-    总览 Sankey 提供资产组 DOM 下钻按钮（仅排除合成未分组节点
-    `group:__ungrouped__`，真实资产组同名「未分组」仍可下钻；事件类型/来源/目标
-    通过对应排行 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）；自动刷新在手动刷新/
-    切换窗口/筛选后重置 60s 计时；
+    总览 Sankey 提供资产组 DOM 下钻按钮（排除合成未分组节点
+    `group:__ungrouped__` 与四个合成合并节点精确 id `src:__other__`/
+    `type:__other__`/`target:__other__`/`group:__other__`，真实资产组同名「未分组」
+    或以 `:__other__` 结尾的真实组名仍可下钻；每列按流量最多 8 个真实节点 +
+    1 个「其他（合并）」节点、关系上限 500 条，合并节点不可点击/筛选；事件类型/
+    来源/目标通过对应排行 DOM 按钮下钻，Sankey 图本体仍为鼠标点击）；自动刷新在
+    手动刷新/切换窗口/筛选后重置 60s 计时；
   - `/screen` 安全态势大屏（2026-12-23）：三维地球依赖浏览器 WebGL；无 WebGL 或运行中 WebGL 上下文丢失（`webglcontextlost`，`data-webgl-reason="lost"`）时停止循环并显示中文降级提示（「当前环境无法渲染三维地球」/「WebGL 上下文已丢失」），其余面板仍正常；headless Chromium 需在 `screen.spec.ts` 局部以 `--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist` 启用真实 WebGL，其他 22 个 spec 不受影响。地球国家标签最多显示 10 个，按告警数排序，投影重叠时可能相互遮挡（未做标签避让/碰撞检测）；真实模式初始加载与 SSE 的连接竞态由「流首次 `open` 后补拉 + `mergeScreenAlerts` 合并」兜底，`onLag`/`onReconnectGap` 走同一单次在途去重补拉；初始加载失败/重试恢复、无国家码提示与首次 `open` 补拉用 `page.route` mock 的 E2E 覆盖，但真实网络断连后的重连缺口仍无专门 E2E；`?demo=1` 数据为静态演示（不请求告警接口与 SSE），页面可见标记「演示数据 / 非真实告警 / 演示模式」；页面为 full-screen 固定深色布局（不随主题切换，`position: fixed; inset: 0; overflow: hidden`），仅针对 1920×1080、1440×900、1280×720 布局验证，未覆盖更小屏幕；`screen.spec.ts` 的 WebGL 像素断言依赖 SwiftShader 渲染且截图时隐藏标签，真实 GPU/其他浏览器未实测；`screen.spec.ts` 三视口无溢出用例同时覆盖页头时钟两行几何（`meta` 与时间不重叠、时间/日期格式、`clock` 在 header 内且不与 `brand`/右侧控件重叠）。
   - 总览已知限制：无环比（`overview` 不返回前一窗口）；无传感器历史 sparkline
     （`/api/v1/sensor` 只返回当前值/累计值）；Top 列表最多 10 条（协议 Top 12）；
@@ -1651,7 +1654,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     窗口 24h；趋势桶名义 1h=12/24h=24/7d=7，按 epoch 对齐可能为 13/25/8（与
     `/api/v1/dashboard` 同口径，首桶为部分桶）；筛选视图 URL 显式带 `from`/`to`
     时页头不显示窗口分段，需移除「时间范围」chip 才能切换预设；总览趋势中的
-    告警趋势图中未知告警级别不单独堆叠（只计入总数并有文字注记；页头时间分布条另以「其他级别」中性段展示，见下条）；
+    告警趋势图中未知告警级别不单独堆叠（只计入总数并有文字注记；页头时间分布条另以「其他级别」中性段展示，见下条）；Sankey 聚合相关限制（真实资产组名 `__other__` 与合成 id 冲突、即使某列 ≤8 未触发合并真实 id `group:__other__` 仍被精确 id 判定视为不可点击的合并节点并触发 `hasOther` 说明、48 标签阈值不可达、依赖真实 ClickHouse 的 6 个 ignored 用例未执行、无 `DashboardSankey` 组件/DOM 测试）见 `CONTEXT.md`「攻击关系 Sankey 聚合改造（2026-12-28）」小节；
   - 总览页头时间分布条（2026-12-20）：测试覆盖包括
     `web/src/lib/overview/timeline.test.ts`（桶合并与部分桶裁剪、同网格重复点
     累加、乱序排序、窗口外点过滤、6 位微秒 RFC3339、60 桶/400 刻度防御上限、

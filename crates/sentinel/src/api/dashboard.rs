@@ -30,7 +30,7 @@
 //! chunks of 1000). When more rows exist, `workbench.triage_truncated` is true
 //! and older non-open states are counted as `open`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -55,9 +55,24 @@ const RECENT_LIMIT: u32 = 20;
 /// Maximum number of `(source, event_type, target)` relations put into the
 /// Sankey graph. Links are aggregated from these rows, keeping the payload
 /// bounded even on a busy window.
-const SANKEY_RELATION_LIMIT: usize = 100;
+const SANKEY_RELATION_LIMIT: usize = 500;
 /// One extra row detects whether the Sankey relation query was truncated.
 const SANKEY_QUERY_LIMIT: usize = SANKEY_RELATION_LIMIT + 1;
+/// Maximum number of real nodes kept per Sankey column; the rest of a column
+/// is merged into one synthetic `:__other__` node.
+const SANKEY_COLUMN_TOP_N: usize = 8;
+/// Suffix of the synthetic node that merges a column's tail nodes.
+const SANKEY_OTHER_SUFFIX: &str = ":__other__";
+/// Label of the synthetic node merging a column's tail nodes. Distinct from
+/// the real `other` event type label「其他」.
+const SANKEY_OTHER_LABEL: &str = "其他（合并）";
+/// Sankey columns in output order, as `(kind, id prefix)`.
+const SANKEY_COLUMNS: [(&str, &str); 4] = [
+    ("source", "src"),
+    ("event_type", "type"),
+    ("target", "target"),
+    ("asset_group", "group"),
+];
 /// Non-`open` triage state ids sent in one ClickHouse `IN` list.
 const STATE_CHUNK_SIZE: usize = 1000;
 /// Hard cap on ClickHouse state-join chunks per request.
@@ -249,8 +264,8 @@ pub struct SankeyData {
     pub nodes: Vec<SankeyNode>,
     /// Aggregated directed links.
     pub links: Vec<SankeyLink>,
-    /// True when more than 100 `(source, event_type, target)` relations
-    /// matched and only the top 100 are included.
+    /// True when more than 500 `(source, event_type, target)` relations
+    /// matched and only the top 500 are aggregated.
     pub truncated: bool,
 }
 
@@ -258,9 +273,12 @@ pub struct SankeyData {
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct SankeyNode {
     /// Stable node id (`src:...`, `type:...`, `target:...`, `group:...`).
+    /// Each column keeps at most its top 8 nodes by flow; the rest are merged
+    /// into one node whose id ends with `:__other__`.
     pub id: String,
     /// Display label. The asset group label is the group name, or `未分组`
-    /// when the destination matched no asset group.
+    /// when the destination matched no asset group. The merged node label is
+    /// `其他（合并）`.
     pub label: String,
     /// `source`, `event_type`, `target` or `asset_group`.
     pub kind: String,
@@ -1073,11 +1091,10 @@ where
         *links.entry((target_id, group_id)).or_insert(0) += row.alert_count;
     }
 
+    collapse_sankey_columns(&mut nodes, &mut links);
+
     SankeyData {
-        nodes: nodes
-            .into_iter()
-            .map(|(id, (label, kind))| SankeyNode { id, label, kind })
-            .collect(),
+        nodes: sankey_nodes_in_column_order(&nodes),
         links: links
             .into_iter()
             .map(|((source, target), value)| SankeyLink {
@@ -1088,6 +1105,94 @@ where
             .collect(),
         truncated,
     }
+}
+
+/// Keep at most [`SANKEY_COLUMN_TOP_N`] nodes per kind (by link flow, ties by
+/// id) and merge the rest of each column into one synthetic `:__other__` node.
+fn collapse_sankey_columns(
+    nodes: &mut BTreeMap<String, (String, String)>,
+    links: &mut BTreeMap<(String, String), u64>,
+) {
+    let mut incoming: HashMap<String, u64> = HashMap::new();
+    let mut outgoing: HashMap<String, u64> = HashMap::new();
+    for ((source, target), value) in links.iter() {
+        *outgoing.entry(source.clone()).or_insert(0) += *value;
+        *incoming.entry(target.clone()).or_insert(0) += *value;
+    }
+
+    let mut replacements: HashMap<String, String> = HashMap::new();
+    let mut synthetic_ids: HashSet<String> = HashSet::new();
+    for (kind, prefix) in SANKEY_COLUMNS {
+        let mut column: Vec<(String, u64)> = nodes
+            .iter()
+            .filter(|(_, (_, node_kind))| node_kind == kind)
+            .map(|(id, _)| {
+                let value = incoming
+                    .get(id)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(outgoing.get(id).copied().unwrap_or(0));
+                (id.clone(), value)
+            })
+            .collect();
+        if column.len() <= SANKEY_COLUMN_TOP_N {
+            continue;
+        }
+        column.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let other_id = format!("{prefix}{SANKEY_OTHER_SUFFIX}");
+        for (id, _) in column.into_iter().skip(SANKEY_COLUMN_TOP_N) {
+            replacements.insert(id, other_id.clone());
+        }
+        nodes.insert(
+            other_id.clone(),
+            (SANKEY_OTHER_LABEL.to_owned(), kind.to_owned()),
+        );
+        synthetic_ids.insert(other_id);
+    }
+
+    let mut merged_links: BTreeMap<(String, String), u64> = BTreeMap::new();
+    for ((source, target), value) in std::mem::take(links) {
+        if value == 0 {
+            continue;
+        }
+        let source = replacements.get(&source).cloned().unwrap_or(source);
+        let target = replacements.get(&target).cloned().unwrap_or(target);
+        *merged_links.entry((source, target)).or_insert(0) += value;
+    }
+    *links = merged_links;
+    for id in replacements.into_keys() {
+        if synthetic_ids.contains(&id) {
+            continue;
+        }
+        nodes.remove(&id);
+    }
+}
+
+/// Deterministic node order: columns in [`SANKEY_COLUMNS`] order, BTreeMap id
+/// order within each column, and the synthetic `:__other__` node last in its
+/// column.
+fn sankey_nodes_in_column_order(nodes: &BTreeMap<String, (String, String)>) -> Vec<SankeyNode> {
+    let mut ordered = Vec::with_capacity(nodes.len());
+    for (kind, prefix) in SANKEY_COLUMNS {
+        let other_id = format!("{prefix}{SANKEY_OTHER_SUFFIX}");
+        for (id, (label, node_kind)) in nodes.iter() {
+            if node_kind == kind && id != &other_id {
+                ordered.push(SankeyNode {
+                    id: id.clone(),
+                    label: label.clone(),
+                    kind: kind.to_owned(),
+                });
+            }
+        }
+        if let Some((label, _)) = nodes.get(&other_id) {
+            ordered.push(SankeyNode {
+                id: other_id,
+                label: label.clone(),
+                kind: kind.to_owned(),
+            });
+        }
+    }
+    ordered
 }
 
 #[cfg(test)]
@@ -1204,8 +1309,8 @@ mod tests {
 
     #[test]
     fn sankey_truncation_uses_limit_plus_one() {
-        let hundred: Vec<_> = (0..SANKEY_RELATION_LIMIT).map(sankey_row).collect();
-        let data = build_sankey_with(hundred, |_, _| "dmz".to_owned());
+        let at_limit: Vec<_> = (0..SANKEY_RELATION_LIMIT).map(sankey_row).collect();
+        let data = build_sankey_with(at_limit, |_, _| "dmz".to_owned());
         assert!(!data.truncated);
         assert_eq!(
             data.nodes
@@ -1214,11 +1319,354 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            data.nodes
+                .iter()
+                .filter(|node| node.kind == "source")
+                .count(),
+            SANKEY_COLUMN_TOP_N + 1
+        );
 
-        let over: Vec<_> = (0..=SANKEY_RELATION_LIMIT).map(sankey_row).collect();
+        let mut over: Vec<_> = (0..SANKEY_RELATION_LIMIT).map(sankey_row).collect();
+        let mut dropped = sankey_row(SANKEY_RELATION_LIMIT);
+        dropped.src_ip = "::ffff:10.99.0.1".to_owned();
+        dropped.alert_count = 10_000;
+        over.push(dropped);
         let data = build_sankey_with(over, |_, _| "dmz".to_owned());
         assert!(data.truncated);
-        assert!(!data.nodes.iter().any(|node| node.id == "src:10.0.1.101"));
+        assert!(!data.nodes.iter().any(|node| node.id == "src:10.99.0.1"));
+        assert_eq!(
+            data.links
+                .iter()
+                .filter(|link| link.source.starts_with("src:"))
+                .map(|link| link.value)
+                .sum::<u64>(),
+            SANKEY_RELATION_LIMIT as u64
+        );
+    }
+
+    #[test]
+    fn sankey_merges_sources_beyond_top_n_into_other() {
+        let rows: Vec<_> = (0..10)
+            .map(|index| {
+                let mut row = sankey_row(index);
+                row.alert_count = index as u64 + 1;
+                row
+            })
+            .collect();
+        let data = build_sankey_with(rows, |_, _| "dmz".to_owned());
+        let source_nodes: Vec<_> = data
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "source")
+            .collect();
+        assert_eq!(source_nodes.len(), SANKEY_COLUMN_TOP_N + 1);
+        let other = source_nodes
+            .iter()
+            .find(|node| node.id == "src:__other__")
+            .expect("other source node");
+        assert_eq!(other.label, SANKEY_OTHER_LABEL);
+        assert_eq!(other.kind, "source");
+        assert_eq!(
+            source_nodes.last().map(|node| node.id.as_str()),
+            Some("src:__other__")
+        );
+
+        let link_value = |source: &str, target: &str| -> u64 {
+            data.links
+                .iter()
+                .find(|link| link.source == source && link.target == target)
+                .map_or(0, |link| link.value)
+        };
+        // Rows 1 and 2 (alert counts 1 and 2) fall below the top 8.
+        assert_eq!(link_value("src:__other__", "type:scan_probe"), 3);
+        // The smallest kept source has value 3 (row 3).
+        assert_eq!(link_value("src:10.0.1.3", "type:scan_probe"), 3);
+        let mut kept: Vec<u64> = source_nodes
+            .iter()
+            .filter(|node| node.id != "src:__other__")
+            .map(|node| {
+                data.links
+                    .iter()
+                    .filter(|link| link.source == node.id)
+                    .map(|link| link.value)
+                    .sum()
+            })
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(kept, vec![3, 4, 5, 6, 7, 8, 9, 10]);
+        let total_source: u64 = data
+            .links
+            .iter()
+            .filter(|link| link.source.starts_with("src:"))
+            .map(|link| link.value)
+            .sum();
+        assert_eq!(total_source, 55);
+        assert!(data.nodes.iter().all(|node| {
+            !node.id.starts_with("type:__other__")
+                && !node.id.starts_with("target:__other__")
+                && !node.id.starts_with("group:__other__")
+        }));
+    }
+
+    #[test]
+    fn sankey_columns_at_top_n_do_not_create_other() {
+        let rows: Vec<_> = (0..SANKEY_COLUMN_TOP_N).map(sankey_row).collect();
+        let data = build_sankey_with(rows, |_, _| "dmz".to_owned());
+        assert_eq!(
+            data.nodes
+                .iter()
+                .filter(|node| node.kind == "source")
+                .count(),
+            SANKEY_COLUMN_TOP_N
+        );
+        assert!(
+            !data
+                .nodes
+                .iter()
+                .any(|node| node.id.ends_with(SANKEY_OTHER_SUFFIX))
+        );
+    }
+
+    #[test]
+    fn sankey_collapses_every_column_and_merges_duplicate_links() {
+        let rows: Vec<_> = (0..10)
+            .map(|index| SankeyRelationRow {
+                src_ip: format!("::ffff:10.0.0.{}", index + 1),
+                event_type: format!("type_{index}"),
+                dst_ip: format!("::ffff:10.1.0.{}", index + 1),
+                dest_port: 1000 + index as u16,
+                alert_count: index as u64 + 1,
+                dst_asset_name: String::new(),
+            })
+            .collect();
+        let data = build_sankey_with(rows, |ip, _| format!("group-{ip}"));
+        let kinds: Vec<&str> = data.nodes.iter().map(|node| node.kind.as_str()).collect();
+        let ranks: Vec<usize> = kinds
+            .iter()
+            .map(|kind| {
+                SANKEY_COLUMNS
+                    .iter()
+                    .position(|(column, _)| column == kind)
+                    .unwrap()
+            })
+            .collect();
+        assert!(ranks.windows(2).all(|pair| pair[0] <= pair[1]));
+        for (kind, prefix) in SANKEY_COLUMNS {
+            let column: Vec<_> = data.nodes.iter().filter(|node| node.kind == kind).collect();
+            assert_eq!(column.len(), SANKEY_COLUMN_TOP_N + 1, "{kind}");
+            let other_id = format!("{prefix}{SANKEY_OTHER_SUFFIX}");
+            let other = column
+                .iter()
+                .find(|node| node.id == other_id)
+                .unwrap_or_else(|| panic!("missing {other_id}"));
+            assert_eq!(other.label, SANKEY_OTHER_LABEL);
+            assert_eq!(other.kind, kind);
+            assert_eq!(
+                column.last().map(|node| node.id.as_str()),
+                Some(other_id.as_str())
+            );
+        }
+        // Rows 0 and 1 (counts 1 and 2) merge at every hop, so these links
+        // collapse into a single link with the summed value.
+        let other_link = |source: &str, target: &str| -> u64 {
+            data.links
+                .iter()
+                .find(|link| link.source == source && link.target == target)
+                .map_or(0, |link| link.value)
+        };
+        assert_eq!(other_link("src:__other__", "type:__other__"), 3);
+        assert_eq!(other_link("type:__other__", "target:__other__"), 3);
+        assert_eq!(other_link("target:__other__", "group:__other__"), 3);
+        let total: u64 = data.links.iter().map(|link| link.value).sum();
+        assert_eq!(total, 3 * 55);
+    }
+
+    #[test]
+    fn sankey_drops_zero_value_links_below_top_n() {
+        let mut row = sankey_row(0);
+        row.alert_count = 0;
+        let data = build_sankey_with(vec![row], |_, _| "dmz".to_owned());
+        assert_eq!(data.nodes.len(), 4);
+        assert!(data.links.is_empty());
+    }
+
+    #[test]
+    fn sankey_exactly_top_n_plus_one_keeps_top_n_and_merges_one() {
+        let rows: Vec<_> = (0..=SANKEY_COLUMN_TOP_N)
+            .map(|index| {
+                let mut row = sankey_row(index);
+                row.alert_count = index as u64 + 1;
+                row
+            })
+            .collect();
+        let data = build_sankey_with(rows, |_, _| "dmz".to_owned());
+        let sources: Vec<_> = data
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "source")
+            .collect();
+        assert_eq!(sources.len(), SANKEY_COLUMN_TOP_N + 1);
+        let other = sources
+            .iter()
+            .find(|node| node.id == "src:__other__")
+            .expect("other source node");
+        assert_eq!(other.label, SANKEY_OTHER_LABEL);
+        assert_eq!(
+            data.links
+                .iter()
+                .filter(|link| link.source == "src:__other__")
+                .map(|link| link.value)
+                .sum::<u64>(),
+            1
+        );
+        let mut kept_values: Vec<u64> = sources
+            .iter()
+            .filter(|node| node.id != "src:__other__")
+            .map(|node| {
+                data.links
+                    .iter()
+                    .filter(|link| link.source == node.id)
+                    .map(|link| link.value)
+                    .sum()
+            })
+            .collect();
+        kept_values.sort_unstable();
+        assert_eq!(kept_values, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn sankey_tie_break_is_deterministic_by_id() {
+        let rows = || -> Vec<SankeyRelationRow> { (0..10).map(sankey_row).collect() };
+        let data = build_sankey_with(rows(), |_, _| "dmz".to_owned());
+        let source_ids: Vec<&str> = data
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "source")
+            .map(|node| node.id.as_str())
+            .collect();
+        assert_eq!(
+            source_ids,
+            vec![
+                "src:10.0.1.1",
+                "src:10.0.1.10",
+                "src:10.0.1.2",
+                "src:10.0.1.3",
+                "src:10.0.1.4",
+                "src:10.0.1.5",
+                "src:10.0.1.6",
+                "src:10.0.1.7",
+                "src:__other__",
+            ]
+        );
+        assert_eq!(
+            data.links
+                .iter()
+                .filter(|link| link.source == "src:__other__")
+                .map(|link| link.value)
+                .sum::<u64>(),
+            2
+        );
+
+        let mut reversed = rows();
+        reversed.reverse();
+        let again = build_sankey_with(reversed, |_, _| "dmz".to_owned());
+        assert_eq!(
+            data.nodes
+                .iter()
+                .map(|node| (&node.id, &node.kind, &node.label))
+                .collect::<Vec<_>>(),
+            again
+                .nodes
+                .iter()
+                .map(|node| (&node.id, &node.kind, &node.label))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            data.links
+                .iter()
+                .map(|link| (&link.source, &link.target, link.value))
+                .collect::<Vec<_>>(),
+            again
+                .links
+                .iter()
+                .map(|link| (&link.source, &link.target, link.value))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn sankey_synthetic_other_survives_real_other_group_collision() {
+        let rows: Vec<_> = (0..10)
+            .map(|index| SankeyRelationRow {
+                src_ip: format!("::ffff:10.0.1.{}", index + 1),
+                event_type: "scan_probe".to_owned(),
+                dst_ip: format!("::ffff:10.1.0.{}", index + 1),
+                dest_port: 443,
+                alert_count: index as u64 + 1,
+                dst_asset_name: String::new(),
+            })
+            .collect();
+        let data = build_sankey_with(rows, |ip, _| {
+            if ip.ends_with(".1") {
+                "__other__".to_owned()
+            } else {
+                format!("g-{ip}")
+            }
+        });
+        let group_nodes: Vec<_> = data
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "asset_group")
+            .collect();
+        assert_eq!(group_nodes.len(), SANKEY_COLUMN_TOP_N + 1);
+        let other = group_nodes
+            .iter()
+            .find(|node| node.id == "group:__other__")
+            .expect("synthetic other group node");
+        assert_eq!(other.label, SANKEY_OTHER_LABEL);
+        assert_eq!(other.kind, "asset_group");
+        assert_eq!(
+            data.links
+                .iter()
+                .filter(|link| link.target == "group:__other__")
+                .map(|link| link.value)
+                .sum::<u64>(),
+            3
+        );
+    }
+
+    #[test]
+    fn sankey_truncation_combines_with_column_merging() {
+        let rows: Vec<_> = (0..=SANKEY_RELATION_LIMIT)
+            .map(|index| SankeyRelationRow {
+                src_ip: format!("::ffff:10.0.{}.{}", index / 250 + 1, index % 250 + 1),
+                event_type: format!("type_{index}"),
+                dst_ip: format!("::ffff:10.1.{}.{}", index / 250 + 1, index % 250 + 1),
+                dest_port: 1000 + index as u16,
+                alert_count: 1,
+                dst_asset_name: String::new(),
+            })
+            .collect();
+        let data = build_sankey_with(rows, |ip, _| format!("g-{ip}"));
+        assert!(data.truncated);
+        for (kind, prefix) in SANKEY_COLUMNS {
+            let column: Vec<_> = data.nodes.iter().filter(|node| node.kind == kind).collect();
+            assert_eq!(column.len(), SANKEY_COLUMN_TOP_N + 1, "{kind}");
+            let other_id = format!("{prefix}{SANKEY_OTHER_SUFFIX}");
+            assert!(column.iter().any(|node| node.id == other_id));
+        }
+        let node_ids: HashSet<&str> = data.nodes.iter().map(|node| node.id.as_str()).collect();
+        assert!(
+            data.links
+                .iter()
+                .all(|link| node_ids.contains(link.source.as_str())
+                    && node_ids.contains(link.target.as_str()))
+        );
+        assert_eq!(
+            data.links.iter().map(|link| link.value).sum::<u64>(),
+            3 * SANKEY_RELATION_LIMIT as u64
+        );
     }
 
     #[test]
