@@ -5827,7 +5827,7 @@ async fn behavior_settings_patch_validate_apply_and_need_restart() {
     assert_eq!(body["behavior_lookback_secs"], 3600);
     assert_eq!(body["behavior_cooldown_secs"], 21600);
     assert_eq!(body["behavior_query_timeout_ms"], 10000);
-    assert_eq!(body["behavior_max_alerts_per_run"], 20);
+    assert_eq!(body["behavior_max_alerts_per_run"], 100);
     assert_eq!(body["behavior_beacon_enabled"], true);
     assert_eq!(body["behavior_beacon_min_connections"], 12);
     assert_eq!(body["behavior_beacon_max_jitter"], 0.25);

@@ -510,7 +510,7 @@ pub const DEFAULT_BEHAVIOR_COOLDOWN_SECS: u64 = 21_600;
 /// Timeout for one behavior detection ClickHouse query, in milliseconds.
 pub const DEFAULT_BEHAVIOR_QUERY_TIMEOUT_MS: u64 = 10_000;
 /// Maximum alerts emitted by one behavior detection round.
-pub const DEFAULT_BEHAVIOR_MAX_ALERTS_PER_RUN: u32 = 20;
+pub const DEFAULT_BEHAVIOR_MAX_ALERTS_PER_RUN: u32 = 100;
 /// Enable the periodic beacon model.
 pub const DEFAULT_BEHAVIOR_BEACON_ENABLED: bool = true;
 /// Minimum connections for a beacon finding.
@@ -2726,7 +2726,7 @@ mod tests {
         assert_eq!(behavior.lookback_secs, 3_600);
         assert_eq!(behavior.cooldown_secs, 21_600);
         assert_eq!(behavior.query_timeout_ms, 10_000);
-        assert_eq!(behavior.max_alerts_per_run, 20);
+        assert_eq!(behavior.max_alerts_per_run, 100);
         assert!(behavior.beacon_enabled);
         assert_eq!(behavior.beacon_min_connections, 12);
         assert!((behavior.beacon_max_jitter - 0.25).abs() < f64::EPSILON);

@@ -125,7 +125,7 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		behavior_lookback_secs: 3600,
 		behavior_cooldown_secs: 21600,
 		behavior_query_timeout_ms: 10000,
-		behavior_max_alerts_per_run: 20,
+		behavior_max_alerts_per_run: 100,
 		behavior_beacon_enabled: true,
 		behavior_beacon_min_connections: 12,
 		behavior_beacon_max_jitter: 0.25,
@@ -1421,7 +1421,7 @@ describe('behavior detection settings', () => {
 		expect(draft.fields.behavior_lookback_secs).toBe('3600');
 		expect(draft.fields.behavior_cooldown_secs).toBe('21600');
 		expect(draft.fields.behavior_query_timeout_ms).toBe('10000');
-		expect(draft.fields.behavior_max_alerts_per_run).toBe('20');
+		expect(draft.fields.behavior_max_alerts_per_run).toBe('100');
 		expect(draft.fields.behavior_beacon_enabled).toBe(true);
 		expect(draft.fields.behavior_beacon_min_connections).toBe('12');
 		expect(draft.fields.behavior_beacon_max_jitter).toBe('0.25');
