@@ -17,6 +17,7 @@
 //! The handlers live in submodules; this file owns the router, the shared
 //! query helpers and the OpenAPI document.
 
+pub mod ai;
 pub mod alert_groups;
 pub mod alerts;
 pub mod assets;
@@ -103,6 +104,12 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/alerts/{alert_id}/timeline", get(alerts::alert_timeline))
         .route("/alerts/{alert_id}/export", get(alerts::export_alert))
         .route("/alerts/{alert_id}/raw", get(alerts::get_alert_raw))
+        .route(
+            "/alerts/{alert_id}/ai",
+            get(ai::get_ai_thread).delete(ai::delete_ai_thread),
+        )
+        .route("/alerts/{alert_id}/ai/analyze", post(ai::analyze_alert_ai))
+        .route("/alerts/{alert_id}/ai/messages", post(ai::ask_alert_ai))
         .route(
             "/alerts/{alert_id}/state",
             // PATCH is the documented verb; POST is kept for PLAN.md §7.4's
@@ -940,6 +947,19 @@ impl ApiError {
     pub fn field(&self) -> Option<&str> {
         self.field.as_deref()
     }
+
+    /// Serialize this error in the standard `{"error":{...}}` envelope shape.
+    /// Used by SSE `error` events which cannot reuse the HTTP error response.
+    #[must_use]
+    pub(crate) fn envelope_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "field": self.field,
+            }
+        })
+    }
 }
 
 impl std::fmt::Display for ApiError {
@@ -1085,6 +1105,10 @@ impl Modify for SecurityAddon {
         alerts::alert_timeline,
         alerts::export_alert,
         alerts::get_alert_raw,
+        ai::get_ai_thread,
+        ai::delete_ai_thread,
+        ai::analyze_alert_ai,
+        ai::ask_alert_ai,
         alerts::get_alert_state,
         alerts::set_alert_state,
         alerts::set_alert_state_post,
@@ -1194,6 +1218,13 @@ impl Modify for SecurityAddon {
         alerts::AlertExportRelated,
         alerts::AlertExportPcap,
         alerts::AlertRawResponse,
+        ai::AlertAiMessage,
+        ai::AlertAiVerdictEntry,
+        ai::AlertAiThreadResponse,
+        ai::AlertAiAnalyzeResponse,
+        ai::AlertAiAskRequest,
+        ai::AlertAiClearResponse,
+        crate::ai::verdict::AlertAiVerdict,
         dashboard::DashboardResponse,
         dashboard::DashboardWindow,
         dashboard::Workbench,
@@ -1463,6 +1494,9 @@ mod tests {
             "/api/v1/alerts/{alert_id}/timeline",
             "/api/v1/alerts/{alert_id}/export",
             "/api/v1/alerts/{alert_id}/raw",
+            "/api/v1/alerts/{alert_id}/ai",
+            "/api/v1/alerts/{alert_id}/ai/analyze",
+            "/api/v1/alerts/{alert_id}/ai/messages",
             "/api/v1/alerts/{alert_id}/state",
             "/api/v1/pcap",
             "/api/v1/pcap/{flow_id}",
@@ -1639,6 +1673,12 @@ mod tests {
             "pcap_ring_file_bytes",
             "pcap_ring_max_files",
             "pcap_ring_budget_bytes",
+            "ai_enabled",
+            "ai_base_url",
+            "ai_model",
+            "ai_timeout_secs",
+            "ai_max_output_tokens",
+            "ai_api_key",
         ] {
             assert!(
                 patch_props.get(field).is_some(),
@@ -1651,6 +1691,13 @@ mod tests {
             "pcap_ring_file_bytes",
             "pcap_ring_max_files",
             "pcap_ring_budget_bytes",
+            "ai_enabled",
+            "ai_base_url",
+            "ai_model",
+            "ai_timeout_secs",
+            "ai_max_output_tokens",
+            "ai_api_key",
+            "ai_api_key_configured",
         ] {
             assert!(
                 settings_props.get(field).is_some(),

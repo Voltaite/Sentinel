@@ -21,7 +21,9 @@ use sentinel::service_control::{
     ControlBackend, ControlError, ControlFuture, ControlGuard, ControlResult, ControlTimings,
     NtpStatusReport, RestartTicket, ServiceControl,
 };
-use sentinel::settings::{SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsRuntime};
+use sentinel::settings::{
+    SECRET_AI_API_KEY, SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsRuntime,
+};
 use sentinel::store::{ClickHouseStore, SqliteStore};
 use sentinel::telemetry::Telemetry;
 use tower::ServiceExt;
@@ -2657,6 +2659,286 @@ async fn removed_version_and_rollback_routes_return_not_found() {
             .all(|(result, object_id)| result == "success" && object_id.is_none()),
         "{apply_audits:?}"
     );
+}
+
+#[tokio::test]
+async fn ai_settings_patch_apply_export_import_masks_and_clears_secret() {
+    let test = test_app("ai", false).await;
+    let (admin, csrf) = login(&test.app, "admin1").await;
+    let secret = "sk-ai-settings-secret";
+
+    // Validation interaction: enabling AI needs a valid base URL and model;
+    // ranges are enforced even when disabled.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "ai_enabled": true,
+            "ai_base_url": "ftp://api.example.test/v1",
+            "ai_model": "gpt-4o-mini"
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "ai.base_url");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ai_timeout_secs": 4 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["field"], "ai.timeout_secs");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({
+            "ai_enabled": true,
+            "ai_base_url": "https://api.example.test/v1",
+            "ai_model": "gpt-4o-mini",
+            "ai_timeout_secs": 30,
+            "ai_max_output_tokens": 2048,
+            "ai_api_key": secret
+        })),
+    )
+    .await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["ai_enabled"], true);
+    assert_eq!(body["ai_base_url"], "https://api.example.test/v1");
+    assert_eq!(body["ai_model"], "gpt-4o-mini");
+    assert_eq!(body["ai_timeout_secs"], 30);
+    assert_eq!(body["ai_max_output_tokens"], 2048);
+    assert_eq!(body["ai_api_key"], "***");
+    assert_eq!(body["ai_api_key_configured"], true);
+    assert_settings_contract(&body);
+
+    // Neither GET nor SQLite desired state contains the key plaintext.
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(body["ai_api_key"], "***");
+    assert_eq!(body["ai_api_key_configured"], true);
+    assert_eq!(body["ai_base_url"], "https://api.example.test/v1");
+    assert_eq!(body["ai_model"], "gpt-4o-mini");
+    let desired_toml: String =
+        sqlx::query_scalar("SELECT config_toml FROM settings_desired WHERE id = 1")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert!(!desired_toml.contains(secret), "{desired_toml}");
+    assert!(desired_toml.contains("[ai]"), "{desired_toml}");
+    assert!(
+        desired_toml.contains("base_url = \"https://api.example.test/v1\""),
+        "{desired_toml}"
+    );
+    assert!(
+        !desired_toml
+            .lines()
+            .any(|line| line.trim_start().starts_with("api_key")),
+        "{desired_toml}"
+    );
+
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let apply_body = body_json(response).await;
+    let applied_runtime: Vec<&str> = apply_body["applied_runtime"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    for key in [
+        "ai.enabled",
+        "ai.base_url",
+        "ai.model",
+        "ai.api_key",
+        "ai.timeout_secs",
+        "ai.max_output_tokens",
+    ] {
+        assert!(
+            applied_runtime.contains(&key),
+            "expected {key} in applied_runtime: {apply_body}"
+        );
+    }
+    let needs_restart: Vec<&str> = apply_body["needs_restart"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert!(
+        needs_restart.iter().all(|key| !key.starts_with("ai.")),
+        "ai keys must be hot-applied, not needs_restart: {apply_body}"
+    );
+    let applied = test.runtime.applied_config();
+    assert!(applied.ai.enabled);
+    assert_eq!(applied.ai.base_url, "https://api.example.test/v1");
+    assert_eq!(applied.ai.model, "gpt-4o-mini");
+    assert_eq!(applied.ai.timeout_secs, 30);
+    assert_eq!(applied.ai.max_output_tokens, 2048);
+    assert_eq!(applied.ai.api_key, secret);
+    let active = test.root.path.join("data/secrets/active");
+    let ai_file = active.join(SecretStore::file_name(SECRET_AI_API_KEY));
+    assert_eq!(std::fs::read_to_string(&ai_file).unwrap(), secret);
+    let generated =
+        std::fs::read_to_string(test.root.path.join("data/generated/sentinel.toml")).unwrap();
+    assert!(!generated.contains(secret), "{generated}");
+    assert!(
+        !generated
+            .lines()
+            .any(|line| line.trim_start().starts_with("api_key")),
+        "{generated}"
+    );
+
+    // Export masks the key and reports the logical secret key name.
+    let response = admin_call(&test, &admin, &csrf, "GET", "/api/v1/settings/export", None).await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains(secret), "{raw}");
+    let export: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        export["secrets_configured"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == SECRET_AI_API_KEY),
+        "{export}"
+    );
+    let export_toml = export["config_toml"].as_str().unwrap().to_owned();
+    assert!(!export_toml.contains(secret), "{export_toml}");
+    assert!(export_toml.contains("api_key = \"***\""), "{export_toml}");
+
+    // Re-importing the export keeps the stored key via the inline mask.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({ "config_toml": export_toml })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(&ai_file).unwrap(), secret);
+    assert_eq!(test.runtime.applied_config().ai.api_key, secret);
+
+    // The secrets map accepts `ai.api_key` for set and keep semantics.
+    let changed_toml = export_toml.replace("model = \"gpt-4o-mini\"", "model = \"gpt-4o\"");
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "POST",
+        "/api/v1/settings/import",
+        Some(serde_json::json!({
+            "config_toml": changed_toml,
+            "secrets": { SECRET_AI_API_KEY: "sk-ai-new-secret" }
+        })),
+    )
+    .await;
+    let raw = response_text(response).await;
+    assert!(!raw.contains("sk-ai-new-secret"), "{raw}");
+    assert_eq!(test.runtime.applied_config().ai.model, "gpt-4o");
+    assert_eq!(test.runtime.applied_config().ai.api_key, "sk-ai-new-secret");
+
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ai_api_key": "***" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["ai_api_key"], "***");
+    assert_eq!(body["ai_api_key_configured"], true);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(test.runtime.applied_config().ai.api_key, "sk-ai-new-secret");
+
+    // An explicit empty value clears the key and removes the secret file.
+    let response = admin_call(
+        &test,
+        &admin,
+        &csrf,
+        "PATCH",
+        "/api/v1/settings",
+        Some(serde_json::json!({ "ai_api_key": "" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["ai_api_key"], "");
+    assert_eq!(body["ai_api_key_configured"], false);
+    let response = admin_call(&test, &admin, &csrf, "POST", "/api/v1/settings/apply", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!ai_file.exists());
+    assert_eq!(test.runtime.applied_config().ai.api_key, "");
+}
+
+#[tokio::test]
+async fn sqlite_migration_creates_alert_ai_messages() {
+    let store = SqliteStore::connect_in_memory().await.unwrap();
+    store.migrate().await.unwrap();
+    let table: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master \
+         WHERE type = 'table' AND name = 'alert_ai_messages'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(table, 1);
+    let index: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_master \
+         WHERE type = 'index' AND name = 'idx_alert_ai_messages_seq' \
+         AND tbl_name = 'alert_ai_messages'",
+    )
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(index, 1);
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('alert_ai_messages') ORDER BY cid")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        columns,
+        vec![
+            "id",
+            "alert_id",
+            "seq",
+            "kind",
+            "content",
+            "context_json",
+            "model",
+            "actor_id",
+            "complete",
+            "created_at",
+        ]
+    );
+    let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(applied, 10);
 }
 
 #[tokio::test]

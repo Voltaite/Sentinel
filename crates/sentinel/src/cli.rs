@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::Row as _;
 
 use crate::auth::{self, Role, Scope, audit};
-use crate::config::{CaptureMode, Config};
+use crate::config::{CaptureMode, Config, ConfigError};
 use crate::enrich::asset::{Asset, AssetService, NewAsset};
 use crate::enrich::geoip::{GeoIpStatus, GeoIpStore, read_status};
 use crate::enrich::{AssetType, Criticality};
@@ -966,6 +966,33 @@ async fn run_backup_verify(bundle: &Path) -> Result<ExitCode> {
     }
 }
 
+/// Safe `config check` error text: keep path/line/column and parser message
+/// without the raw offending config line, which may contain a literal secret
+/// such as `ai.api_key` or a password value.
+fn config_check_error_message(path: &Path, err: &ConfigError) -> String {
+    match err {
+        ConfigError::Parse { origin, source } => {
+            let location = source.span().and_then(|span| {
+                let text = std::fs::read_to_string(path).ok()?;
+                let prefix = text.get(..span.start.min(text.len()))?;
+                let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+                let column = prefix
+                    .rsplit('\n')
+                    .next()
+                    .map_or(0, |line| line.chars().count())
+                    + 1;
+                Some(format!(" at line {line}, column {column}"))
+            });
+            format!(
+                "failed to parse TOML from {origin}{}: {}",
+                location.unwrap_or_default(),
+                source.message()
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Load and validate `args`'s file, printing a verdict. Exit `0` when valid,
 /// `1` when the file is missing or invalid.
 fn run_config_check(args: &ConfigArgs, path: &Path) -> ExitCode {
@@ -978,6 +1005,10 @@ fn run_config_check(args: &ConfigArgs, path: &Path) -> ExitCode {
         // doing both.
         config.validate().map(|()| config)
     });
+    let safe_error = outcome
+        .as_ref()
+        .err()
+        .map(|err| config_check_error_message(path, err));
 
     if check.json {
         let payload = match &outcome {
@@ -985,17 +1016,21 @@ fn run_config_check(args: &ConfigArgs, path: &Path) -> ExitCode {
                 "valid": true,
                 "path": path.display().to_string(),
             }),
-            Err(err) => serde_json::json!({
+            Err(_) => serde_json::json!({
                 "valid": false,
                 "path": path.display().to_string(),
-                "error": err.to_string(),
+                "error": safe_error.as_deref().unwrap_or_default(),
             }),
         };
         println!("{payload}");
     } else {
         match &outcome {
             Ok(_) => println!("configuration {} is valid", path.display()),
-            Err(err) => eprintln!("configuration {} is invalid: {err}", path.display()),
+            Err(_) => eprintln!(
+                "configuration {} is invalid: {}",
+                path.display(),
+                safe_error.as_deref().unwrap_or_default()
+            ),
         }
     }
 
@@ -2989,6 +3024,37 @@ mod tests {
     }
 
     #[test]
+    fn config_check_error_does_not_echo_secret_values() {
+        let root = temp_root("config-check-secret");
+        let path = root.join("sentinel.toml");
+        // Malformed TOML: the parser's full Display would include this line
+        // (and the secret) in the error snippet.
+        std::fs::write(
+            &path,
+            "[ai]\nenabled = true\nbase_url = \"https://api.example.test/v1\"\nmodel = \"m\"\napi_key = \"super-secret-ai-key\n",
+        )
+        .unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("super-secret-ai-key"),
+            "the raw TOML error snippet is expected to contain the line: {err}"
+        );
+        let safe = config_check_error_message(&path, &err);
+        assert!(safe.contains("failed to parse TOML"), "{safe}");
+        assert!(safe.contains("line"), "{safe}");
+        assert!(safe.contains("column"), "{safe}");
+        assert!(!safe.contains("super-secret-ai-key"), "{safe}");
+
+        // Validation errors keep their normal field-oriented message.
+        let validation = Config::from_toml_str("[ai]\ntimeout_secs = 4\n").unwrap_err();
+        let safe = config_check_error_message(&path, &validation);
+        assert!(safe.contains("ai.timeout_secs"), "{safe}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn config_export_parses_format_and_output() {
         let cli = Cli::try_parse_from([
             "sentinel",
@@ -3566,14 +3632,14 @@ mod tests {
 
         let first = migrate_sqlite_component(&config).await.unwrap();
         assert_eq!(first.applied_before, Vec::<i64>::new());
-        assert_eq!(first.applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(first.newly_applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(first.migrations.len(), 9);
+        assert_eq!(first.applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(first.newly_applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(first.migrations.len(), 10);
         assert!(first.migrations.iter().all(|migration| migration.success));
 
         let second = migrate_sqlite_component(&config).await.unwrap();
-        assert_eq!(second.applied_before, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(second.applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(second.applied_before, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(second.applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         assert!(second.newly_applied.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -3629,7 +3695,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(migrations, 9);
+        assert_eq!(migrations, 10);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3756,11 +3822,11 @@ mod tests {
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         assert_eq!(status.applied_config_version, Some(1));
         assert_eq!(status.tables.get("config_versions"), Some(&1));
-        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&9));
+        assert_eq!(status.tables.get("_sqlx_migrations"), Some(&10));
 
         let _ = std::fs::remove_dir_all(&root);
     }

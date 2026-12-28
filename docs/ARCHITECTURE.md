@@ -235,7 +235,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 #### 审计 —— 已实现
 
 - SQLite 追加写表 `audit_log`（append-only）。
-- 记录：登录成功/失败/限流、登出、token 操作、用户管理、各写操作（告警状态、pcap 下载、规则更新/回滚、设置修改、NTP 应用/重同步、抑制增删等）。
+- 记录：登录成功/失败/限流、登出、token 操作、用户管理、各写操作（告警状态、告警 AI 研判/追问/清空 `alert.ai.*`、pcap 下载、规则更新/回滚、设置修改、NTP 应用/重同步、抑制增删等）。
 - `details` 为 JSON，统一脱敏并限制 2048 字节（超限存 `{"truncated":true}`）。
 - 查询接口 `GET /api/v1/audit` 仅 admin 可用。
 
@@ -346,8 +346,8 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 #### SQLite（控制面）
 
-- 默认路径 `/var/lib/sentinel/sentinel.db`；迁移内嵌于二进制，位于 `crates/sentinel/migrations/sqlite/`（`0001`–`0009`，由 sqlx `_sqlx_migrations` 跟踪；当前共 20 张业务表）。
-- 表包括：`users`、`sessions`、`api_tokens`、`config_versions`、`settings_desired`、`assets`、`asset_networks`、`alert_state`、`suppressions`、`event_type_map`、`rule_sids`、`signature_labels`、`signature_label_meta`、`audit_log`、`geoip_files`、`behavior_cooldowns`、`behavior_seen`、`watchlist_groups`、`watchlist_targets`，以及早期迁移保留的兼容表 `rule_sources`（20 张业务表，含 0008 行为检测 2 表与 0009 追踪清单 2 表）。
+- 默认路径 `/var/lib/sentinel/sentinel.db`；迁移内嵌于二进制，位于 `crates/sentinel/migrations/sqlite/`（`0001`–`0010`，由 sqlx `_sqlx_migrations` 跟踪；当前共 21 张业务表）。
+- 表包括：`alert_ai_messages`、`users`、`sessions`、`api_tokens`、`config_versions`、`settings_desired`、`assets`、`asset_networks`、`alert_state`、`suppressions`、`event_type_map`、`rule_sids`、`signature_labels`、`signature_label_meta`、`audit_log`、`geoip_files`、`behavior_cooldowns`、`behavior_seen`、`watchlist_groups`、`watchlist_targets`，以及早期迁移保留的兼容表 `rule_sources`（21 张业务表，含 0008 行为检测 2 表、0009 追踪清单 2 表与 0010 告警 AI 研判线程 1 表）。
 - 早期迁移里保留的 `rule_sources` 表定义仅作兼容，运行时规则源快照实际在 ClickHouse `rule_sources`，不要据此误判数据位置。
 
 #### 文件系统
@@ -409,7 +409,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
    - 失败记 rejected 并回滚文件、secret 与运行时状态；返回是否需要重启。
 4. 前端在需要重启时调用 `POST /api/v1/system/restart`。
 
-热生效与需重启项：syslog 部分、PCAP 策略部分热生效；`rules.sources`（含 `auth_key`）等需重启。设置页 6 个标签：配置编辑、时间同步、导入导出、用户、审计日志、API 令牌。
+热生效与需重启项：syslog 部分、PCAP 策略部分、`ai.*`（告警 AI 研判配置，apply 后新请求直接使用生效配置）热生效；`rules.sources`（含 `auth_key`）、`behavior.*`、`anomaly.*` 等需重启。设置页 6 个标签：配置编辑、时间同步、导入导出、用户、审计日志、API 令牌。
 
 #### NTP 与主机时间同步
 
@@ -454,7 +454,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - `/assets` 资产管理（「手工资产」与「被动发现」两个标签页；被动发现含五类列表与主机画像抽屉）
 - `/tracking` 追踪清单（目标/分组管理、命中筛选与统计、导入导出、详情抽屉与被动摘要）
 - `/sensor` 传感器状态
-- `/settings` 系统设置（6 个标签）
+- `/settings` 系统设置（6 个标签；配置编辑含「AI 研判」分组）
 - `/screen` 安全态势大屏
 - `/about` 关于与许可
 - `/login` 登录
@@ -468,17 +468,76 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - REST API 前缀 `/api/v1`。
 - SSE：`GET /api/v1/stream/alerts`（`text/event-stream`，事件 `alert` / `lag`，支持 `Last-Event-ID`）；当前实现每 2 秒轮询 ClickHouse 并扇出，代码注释预留后续改为 writer 钩子。
 - OpenAPI 由 utoipa 生成，仓库契约 `docs/openapi.json`（`sentinel openapi --output docs/openapi.json`）；前端类型 `web/src/lib/api/schema.ts` 由 `pnpm -C web gen:api` 从 openapi.json 生成；`scripts/openapi-check.sh` 校验两者一致。
-- 主要资源：alerts（列表支持可选 `cidr` 筛选）、flows（列表支持可选 `cidr` 筛选）、events/{event_type}、dashboard、overview、rules、assets、passive（hosts/profile/domains/urls/certificates/services）、watchlist（targets/targets/{id}/hits/groups/export/import）、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。`cidr` 参数仅 `/api/v1/alerts` 与 `/api/v1/flows` 列表端点支持（`/alerts/timeseries`、`/alerts/groups`、`/dashboard` 不接受）。
+- 主要资源：alerts（列表支持可选 `cidr` 筛选；详情下含 AI 研判 `GET/DELETE /alerts/{alert_id}/ai`、`POST /alerts/{alert_id}/ai/analyze`、`POST /alerts/{alert_id}/ai/messages`）、flows（列表支持可选 `cidr` 筛选）、events/{event_type}、dashboard、overview、rules、assets、passive（hosts/profile/domains/urls/certificates/services）、watchlist（targets/targets/{id}/hits/groups/export/import）、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。`cidr` 参数仅 `/api/v1/alerts` 与 `/api/v1/flows` 列表端点支持（`/alerts/timeseries`、`/alerts/groups`、`/dashboard` 不接受）。
 - 告警详情抽屉对 `rule_source=behavior` 与 `rule_source=protocol_anomaly` 自动按需读取 `/raw`（共享 `needsRawEvidence`）：行为检测展示「行为检测证据」区块，协议异常展示「协议异常证据」区块（`web/src/lib/alerts/anomaly.ts`，未知类型/层级映射为中文或原值，不显示内部 snake_case 字段名/上游品牌；异常类型缺失显示「未知」、事件标识缺失显示「—」、其余缺失省略，层级/事件标识/应用协议/描述超 256 字符截断加「…」，清洗控制/双向控制字符与品牌变体）；事件类型标签含「协议异常」，来源徽标含「协议异常检测」，`event_type` 筛选 datalist 自动含该类型。前端 `isUnspecifiedAddress`/`formatAlertEndpoints`/`formatGroupEndpoints` 统一把 `::`、`0.0.0.0`、`::ffff:0.0.0.0`、全零 IPv6 与空串显示为「—」（两侧均未指定时端点整体单个「—」）；组列表、原始告警行、抽屉头部/基本信息与 Geo 区块共用该规则，Geo 对未指定地址显示「—」/无可用地理信息且不渲染 IP 画像链接。
 
 #### 认证、授权与安全
 
-- RBAC 角色 `viewer < analyst < admin`：viewer 只读（追踪清单可查看/筛选/导出）；analyst 可改告警状态、批量状态与抑制规则，并可按 `AlertWrite` 写追踪清单（目标/分组/导入）；admin 可做其余操作，包括用户、设置、审计、系统操作与 NTP。`/api/v1/audit*`、`/settings*`、`/users*`、`/system/operations*`、`/system/ntp/*` 仅 admin。
+- RBAC 角色 `viewer < analyst < admin`：viewer 只读（追踪清单可查看/筛选/导出，告警 AI 线程可读）；analyst 可改告警状态、批量状态与抑制规则，可按 `AlertWrite` 写追踪清单（目标/分组/导入），并可执行告警 AI 研判/追问/清空；admin 可做其余操作，包括用户、设置、审计、系统操作与 NTP。`/api/v1/audit*`、`/settings*`、`/users*`、`/system/operations*`、`/system/ntp/*` 仅 admin。
 - API token：Bearer 前缀 `snl_...`，带 `read` / `write` scope；read 令牌权限上限为 viewer；只存哈希，支持过期。
 - 密码使用 Argon2id 哈希。
 - 会话只存哈希，使用 HttpOnly、SameSite=Lax cookie（Secure 可配）；Cookie 认证的非 GET 请求需 `X-CSRF-Token`（由 session secret 派生，Bearer 认证豁免）；登录按 `(username, client_ip)` 限流；仅 `trusted_proxies` 中的代理才信任 `X-Forwarded-For`。
 - `auth.require_auth = false` 时匿名按 admin 处理并在启动时告警（开放模式，仅建议受控环境使用）。
 - 响应安全头：CSP（当前 script/style 仍允许 `unsafe-inline`，作为已知折中）、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy`、`Permissions-Policy`；静态文件访问防路径穿越。
+
+### 3.8 告警详情 AI 研判（决策辅助）—— 已实现
+
+跨 3.4（告警/审计）、3.5（SQLite）、3.6（配置/外部 HTTP）与 3.7（WebUI）的决策辅助能力。默认关闭；开启后只向管理员配置的模型服务发送受限告警上下文，由操作员主动触发，结论仅供辅助，不会自动修改告警处置状态，也没有每日配额/自动重试。
+
+#### 模块结构（`crates/sentinel/src/ai/`）
+
+| 模块 | 职责 |
+|---|---|
+| `mod.rs` | 进程级并发闸门 `Runtime`（全局信号量 `MAX_CONCURRENT_AI_REQUESTS = 2` + 活动告警 ID 集合）、`AiPermit`（RAII 释放全局槽与告警占位）、`AiError` 错误分类与中文文案 |
+| `client.rs` | OpenAI 兼容 `POST {base_url}/chat/completions` 客户端：非流式首次结论（`stream: false`，取 `choices[0].message.content`）与流式追问（`stream: true`，解析 SSE `data:` 与 `choices[0].delta.content`）；`Authorization: Bearer <ai.api_key>`（key 为空时不发）；关闭重定向；总超时 `ai.timeout_secs` 覆盖请求、响应体与流读取；输出字符上限 `max_output_tokens * 8`，响应体字节上限按字符上限 ×4 + 64 KiB 元数据 |
+| `context.rs` | 受限上下文 JSON 组装（`build_context`/`fit_context`/`serialize_context`）：告警字段投影、处置状态、关联告警计数与每组最多 5 条样本、同传感器同签名近 7 天统计、匹配的抑制规则（最多 10 条）、行为/协议异常证据摘要；不包含原始 EVE、PCAP、时间线、主告警 `alert_id`/`flow_id`/`community_id`/`sensor_id`/`pcap_ref` |
+| `prompt.rs` | 固定中文系统/结论/追问提示词；上下文作为数据包在 `<alert_context>` 中，把 `<`/`>`/`&` 转义为 `\u003c`/`\u003e`/`\u0026` 防止伪造闭合标签；追问历史按最近最多 10 条消息、总字符 ≤20,000 裁剪 |
+| `verdict.rs` | 从模型文本中提取第一个合法 JSON 对象（扫描窗口 ≤256 KiB、最多 16 个候选 `{`），校验并收敛首次结论：`verdict` 必填且只能是 `true_positive`/`false_positive`/`uncertain`，`confidence` 截到 0..=100，`summary` ≤1000 字符，`reasons` ≤8 条/每条 ≤500 字符，`suggested_action` ≤1000 字符，`missing_context` ≤8 条/每条 ≤500 字符；非核心字段类型错误只丢弃该字段，核心 `verdict` 无效则 `parsed=null` 并保留原文 |
+| `store.rs` | SQLite `alert_ai_messages` 线程读写：按 `seq` 追加、事务内分配 `seq`、加载最新 `verdict` 与问答条目、更新流式回答 `content`/`complete`、按行删除或按告警清空 |
+
+配置与密钥（`[ai]`，`crates/sentinel/src/config.rs`）：
+
+- `enabled`（默认 `false`）、`base_url`（OpenAI 兼容前缀，应含 `/v1`；实际请求 `{base_url}/chat/completions`）、`model`、`timeout_secs`（5..=600，默认 60）、`max_output_tokens`（64..=8192，默认 1024）。启用的校验要求 `base_url` 为非空绝对 `http(s)://` URL 且 `model` 非空；任何非空 `base_url` 都拒绝内嵌 userinfo、query 与 fragment。
+- `api_key` 为 write-only 逻辑密钥 `ai.api_key`，通过设置页/secret store 写入 active secret，不写入 `sentinel.toml`；`GET /api/v1/settings` 返回 `ai_api_key: "***"`（未配置为空）与 `ai_api_key_configured`，`config export`/`GET /settings/export` 已配置时输出 `***`；不会出现在日志、审计、错误响应或 Sanitized 配置快照中；`Debug` 输出固定脱敏。
+- `ai.*` 全部为热生效字段：settings `PATCH` + `apply` 后新请求立即使用新配置，无需重启 `sentinel serve`；设置页“配置编辑”中“AI 研判”分组提供 5 个普通字段与独立的 AI API 密钥三态控件（保持不变/设置新密钥/清除）。
+- 请求通过 `reqwest` 默认代理行为，读取服务进程环境变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`；不跟随 HTTP 重定向，上下文只发往配置的 `base_url`。
+
+接口（`crates/sentinel/src/api/ai.rs`，全部继承现有认证/RBAC；`sensor_id`/`from`/`to` 与 `GET /api/v1/alerts/{alert_id}` 同语义，告警不在窗口内统一 404 且不发上游请求）：
+
+| 方法与路径 | 权限 | 行为 |
+|---|---|---|
+| `GET /api/v1/alerts/{alert_id}/ai` | `Read`（viewer+） | 校验告警存在后读取 SQLite 线程；返回 `available`（enabled 且 base_url/model 非空）、最新 `verdict`（`message_id`/`parsed`/`raw`/`model`/`created_at`）与全部 `messages`（含 verdict 行的 `context_json`）；`available=false` 时前端不渲染历史内容，仅管理员显示未配置提示 |
+| `POST /api/v1/alerts/{alert_id}/ai/analyze` | `AlertWrite`（analyst/admin） | 同步非流式首次研判：校验告警与配置、获取并发许可、组装上下文、调用上游、解析结论、写入 `kind=verdict` 行（含 `context_json` 与 `model`）；返回 `verdict`/`raw`/`message`/`context` |
+| `POST /api/v1/alerts/{alert_id}/ai/messages` | `AlertWrite`（analyst/admin） | SSE 流式追问：请求体 `{"question": "..."}`（trim 后 1..=4000 字符）；要求该告警已有 verdict（否则 409）；插入 question 行与空的 incomplete answer 行后返回 `text/event-stream`（`delta` `{"text"}`，终止 `done` `{"message"}` 或 `error` 归一化错误信封；15 秒 keep-alive；`x-accel-buffering: no`、`Cache-Control: no-cache, no-transform`） |
+| `DELETE /api/v1/alerts/{alert_id}/ai` | `AlertWrite`（analyst/admin） | 校验告警并获取同一并发槽后删除该告警全部 `alert_ai_messages` 行，返回 `{"deleted": N}`；若该告警有在途请求返回 409 |
+
+并发、超时与错误映射（`crates/sentinel/src/ai/mod.rs` + `api/ai.rs`）：
+
+- 进程级全局并发上限 2；同一 `alert_id` 同时只允许一个在途请求，重复请求立即 409 `conflict`（“该告警正在研判中，请稍后重试”）；等待全局槽最多 `ai.timeout_secs`，超时 503 `unavailable`（“AI 服务繁忙，请稍后重试”）；请求取消/断开时 RAII 自动释放全局槽与告警占位。
+- `DELETE` 与研判/追问共用同一告警占位，故清空与在途互斥（在途时 409），不会在生成中删除线程。
+- `ai.timeout_secs` 覆盖整个上游请求、响应体读取与 SSE 流读取；`401/403` 映射 503“AI 服务认证失败（上游 401/403）”，`408/429/5xx` 或网络错误映射 503“AI 服务暂时不可用（…）”，超时映射“AI 服务响应超时”，响应格式/协议错误映射“AI 服务响应格式错误，无法解析上游返回内容”；未启用/缺少 `base_url`/`model` 返回 503 中文提示；不记录也不返回上游响应体或密钥。
+- 首次研判结论不自动修改 `alert_state`/处置状态，仅作为展示与建议动作。
+
+SQLite 线程模型（迁移 `0010_ai_analysis.sql`，表 `alert_ai_messages`）：
+
+- 字段 `id`（UUID 主键）、`alert_id`、`seq`（同一告警内递增，`UNIQUE(alert_id, seq)`）、`kind`（`verdict`/`question`/`answer`）、`content`、`context_json`（仅 verdict 保存本次发送的上下文快照，追问优先复用该快照，缺失时重建）、`model`、`actor_id`（外键 `users.id ON DELETE SET NULL`，仅 question 行记录提问人，verdict/answer 为空）、`complete`（0/1；流式中断或失败的部分回答为 0）、`created_at`。
+- 线程按告警共享：刷新页面、其他用户或重新打开抽屉都会读取同一 SQLite 行；重新研判追加新的 `kind=verdict` 行，`GET` 的 `verdict` 返回最新一条，`messages` 按 `seq` 升序返回全部历史（含 verdict 行的 `context_json` 快照）；前端按 `verdict.message_id`（缺失时回退最新 verdict 行的 `seq`）从 `messages` 恢复「查看本次发送的上下文」；当前切片无自动清理/保留上限，需通过清空按钮/接口删除。
+- 追问持久化：上游正常完成更新 answer `content` 与 `complete=1`；上游在已收到部分文本后失败保存部分内容与 `complete=false`（界面标「未完成」）；上游失败且无任何文本、或空 SSE/无 delta 时删除空 answer 行；客户端断开取消上游、删除未完成 answer 行但保留 question 行。以上路径均写 failure 审计。
+
+审计（`crates/sentinel/src/api/ai.rs`，best-effort，写入失败只记日志不影响已完成操作）：
+
+- 动作为 `alert.ai.analyze`（details：`model`/`verdict`/`duration_ms`）、`alert.ai.ask`（details：`question_chars`）、`alert.ai.clear`（details：`deleted`），对象类型 `alert`、对象 ID 为告警 ID，结果 `success`/`failure`；details 不含问题/回答/上下文/密钥/原始告警文本。
+- 研判与追问处理器使用 `AiAuditGuard`：正常路径显式记录并解除；handler future 被取消时 Drop 触发 best-effort 失败审计；SSE 追问在进入后台流任务后由 `run_ask_stream` 记录终态 success/failure（客户端断开、上游中断或存储失败均为 failure）。`GET /ai` 不写审计。
+
+已知限制：
+
+- `related.counts` 是 `/related` 返回的组内行数（每组查询自身最多 200 行）；`truncated=true` 时可能小于真实总数，不是精确全局计数。
+- 仅依赖 OpenAI 兼容 `chat/completions` 的最小请求体：只发送 `model`/`messages`/`max_tokens`/`stream`，不传 `temperature`、`response_format`、tool calling 或其它供应商扩展；只按 JSON 文本/SSE 文本解析，不保证兼容所有“OpenAI 兼容”服务的差异实现。
+- 通过 `reqwest` 读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 环境变量；若经代理出网，代理可看到发送给模型服务的上下文。
+- 未提供每日配额/成本上限；每次点击研判或发送追问都会调用模型服务并可能按量计费。
+- 未在真实 ClickHouse 大数据量下验证上下文构建耗时/容量；上下文固定 24 KiB 上限与字符串/样本截断，超限按 `samples` → `evidence.summary` → `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩的顺序裁剪。
+- 线程表当前无自动清理/保留策略；重新研判累计上下文快照会占用 SQLite 空间。
+- `available=false`（未启用/配置不完整）时前端按设计不渲染已有历史结论/对话/上下文，仅管理员看到未配置提示与“前往设置”链接；线程数据仍保留在 SQLite，重新配置并 apply 后可继续读取。
 
 ## 4. 关键数据流
 
@@ -625,6 +684,45 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
   截断）。域名目标不关联告警（告警表无域名字段）；`flows` 只保留 14 天，长窗口流量
   统计缺失属预期；查询失败只降级受影响指标/小节，不回写 ClickHouse。
 
+### 4.8 告警详情 AI 研判（上下文构建、上游调用与 SSE 追问）
+
+```
+告警详情抽屉
+  ├─ GET /api/v1/alerts/{alert_id}/ai
+  │    fetch_alert（ClickHouse，按 sensor_id/from/to 校验窗口，404 优先）
+  │    → SQLite load_thread(alert_ai_messages) → {available, verdict, messages}
+  │
+  ├─ POST /api/v1/alerts/{alert_id}/ai/analyze
+  │    fetch_alert 窗口校验 → 检查 ai.* 配置 → Runtime.acquire(alert_id, timeout)
+  │    → context::build_context：
+  │         fetch_alert + fetch_alert_raw（sanitize_raw_eve）
+  │         + /related（3600s，每组计数与 ≤5 样本）
+  │         + signature_history（同传感器同签名近 7 天）
+  │         + alert_state/users（处置状态、备注、负责人用户名）
+  │         + matching_suppressions（≤10 条）
+  │         + behavior/protocol_anomaly 证据摘要（普通告警不含 raw EVE）
+  │       → fit_context/24 KiB 上限裁剪 → 固定 system prompt + 转义后的 <alert_context> 数据消息
+  │    → client::complete POST {base_url}/chat/completions（stream=false, max_tokens, Bearer）
+  │    → verdict::parse_verdict → SQLite INSERT verdict(context_json, model)
+  │    → 响应 verdict/raw/message/context + alert.ai.analyze 审计
+  │
+  ├─ POST /api/v1/alerts/{alert_id}/ai/messages（SSE）
+  │    窗口校验 + question 1..=4000 校验 → 检查配置 → acquire(alert_id)
+  │    → load_thread（必须已有 verdict）→ 复用 verdict.context_json（缺失则重建）
+  │    → prompt::answer_messages（verdict 文本 + 最近 ≤10 条/≤20k 字符历史 + 新问题）
+  │    → SQLite INSERT question + incomplete answer → spawn run_ask_stream（持有 permit）
+  │    → client::stream SSE → 转发 delta 事件 → done/error
+  │    → 完成更新 answer(complete=1)；部分失败保存 complete=0；空失败删除 answer；断开取消上游并删除未完成 answer
+  │    → alert.ai.ask 审计（success/failure）
+  │
+  └─ DELETE /api/v1/alerts/{alert_id}/ai
+       窗口校验 → acquire(alert_id)（同告警在途则 409）→ SQLite delete_thread
+       → {deleted} + alert.ai.clear 审计
+```
+
+- 模型服务只收到 `context_json` 投影（告警摘要/签名/分类/严重级别/五元组/GeoIP 国家与 ASN/资产名称与分组/关键级别/MITRE/tags/CVE、处置状态与备注/负责人用户名、关联告警样本、签名历史计数、匹配抑制、行为或协议异常证据摘要）以及固定提示词、模型名、上下文的 `max_tokens` 与 `stream` 参数；不发送原始 EVE、PCAP、时间线或 `pcap_ref`。
+- 上游响应只取 `choices[0].message.content` 或 SSE `delta.content`；错误映射为统一错误信封并隐藏上游响应体、密钥与内部细节。
+
 ## 5. 部署形态与规格
 
 ### 5.1 当前部署形态
@@ -658,6 +756,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 | ClickHouse 各事件表 | 按 3.4 节 TTL（alerts 180d、flows 14d、dns/tls/http/pcap/flows_1m 90d、sensor_stats 7d、rule_updates 180d、rule_sources 无 TTL） |
 | 被动资产测绘 | 不新增表、迁移或持久化聚合；查询时实时聚合，受上表原始 TTL 约束；列表窗口 ≤30 天、画像窗口 ≤90 天（默认 7 天）；每请求受执行时间/线程/结果行数与画像并发 ≤4 保护，超时/不可用映射 503 |
 | 追踪清单 | SQLite 0009 新增 2 张表（`watchlist_groups`/`watchlist_targets`，目标上限 1000、分组 100）；不新增 ClickHouse 表；命中统计查询时实时聚合，受原始 TTL 约束；列表窗口 ≤30 天、详情窗口 ≤90 天（默认 7 天）；每请求受执行时间/线程/结果行数、总预算与并发 ≤4 保护；查询失败按指标/小节降级 |
+| 告警 AI 研判线程 | SQLite `alert_ai_messages`（迁移 0010）按告警共享线程，持久化结论、追问与回答及结论的上下文快照（单份 ≤24 KiB）；当前无自动清理/保留上限，需手动清空或后续加清理；不落 ClickHouse |
 | 规则版本 | 最近 `rules.max_versions` 默认 5 个 |
 | PCAP flows | 90 天 / 100 GiB / 磁盘 80% 水位 |
 | PCAP ring（Suricata 自身） | `max-files` 是每 worker 上限：代码默认 2 worker × 32 文件 × 128 MiB = 8 GiB；8 核部署推荐 4 worker × 16 文件 × 128 MiB = 8 GiB，两者都与 `pcap.ring_budget_bytes` 默认 8 GiB 一致 |
@@ -703,6 +802,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 | 协议异常告警接入 | 已实现 | `[anomaly]` 7 项默认仅启用 `applayer`（decode/stream 默认关闭、默认忽略 8 项高噪声应用层事件、每分钟上限 20 条；需重启生效）；87 条已知事件中文映射 + 四类兜底，固定 SID 9200001–9200099、severity 仅 3/4；应用层解析器诊断（`parser`/`proto_parser`/`proto_detect`）固定 severity 4、附加 `解析器诊断` tag，并按事件+无序 `/16` 网段对聚合去重至少 6 小时（配置 0 禁用；仅保留首条；诊断/非诊断各自独立 50,000 条上限，无 IP 用诊断空桶键）；`AnomalyGate` 内存去重/限速与 `try_send`；replay 落 `alerts` 不套实时 gate；无新表/迁移；限制见 `docs/KNOWN_ISSUES.md` §4.14 |
 | 被动资产测绘（主机/域名/URL/证书/服务与主机画像） | 已实现 | `/api/v1/passive/*` 查询时只读聚合，不新增表/迁移、不写 `assets`；前端 `/assets` 被动发现标签页与主机画像抽屉；限制见 `docs/KNOWN_ISSUES.md` §4.12 |
 | 追踪清单（watchlist） | 已实现 | SQLite 0009 两表维护目标/分组；ClickHouse 实时聚合命中统计与详情样本（无缓存/无后台刷新）；`/api/v1/watchlist/*` 读写按 `AlertWrite`，前端 `/tracking`（导航 9 项中第 7 项）；域名不关联告警、flows 保留 14 天等限制见 `docs/KNOWN_ISSUES.md` §4.13；仍不做自动发现/主动扫描 |
+| 告警详情 AI 研判（决策辅助） | 已实现 | `crates/sentinel/src/ai/*` + `api/ai.rs`；OpenAI 兼容 `chat/completions`，默认关闭、`[ai]` apply 后无需重启；全局并发 2、同告警串行、超时 `ai.timeout_secs`；SQLite 迁移 0010 `alert_ai_messages` 共享线程；告警详情抽屉结论/上下文/SSE 追问/清空；结论不自动修改处置状态；无每日配额；限制见 §3.8 与 `CONTEXT.md` |
 | 威胁情报查询/匹配 | 待定 | 当前仅规则源与中文标签 |
 | 文件提取 | 待定 | 当前不做 |
 | 多传感器中心化管理 | 待定（PLAN §16） | 见 6.3 节方向说明，协议选型仍待评估 |
@@ -720,6 +820,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 - **行为分析引擎（已实现）**：在 `sentinel serve` 内可选运行周期统计检测（原有四类：周期信标、DNS 隧道/隐蔽信道、疑似挖矿、内网新主机/新服务发现与端口/主机扫描；新增五个未知威胁基线：新增域名、新增外联 ASN、新增 TLS 指纹、自签证书、长连接大流量外传），读取 `flows`/`dns`/`tls`/`http` 原始表并产生 `rule_source=behavior` 告警（6 种行为事件类型、固定 SID 9100001–9100011）；DNS 隧道仅分析内网源或手工资产网段来源（目的不限，公网资产网段含在内；手工资产每轮读取、SQL 在聚合/LIMIT 前下推过滤，读取失败或合并区间超过 256 个时回退内网源），熵只算子域且要求 TXT/NULL/ANY 或失败率≥0.25；beacon 与 DNS 隧道共享 `DnsSourceScope`（内网源 + 手工资产网段，`g`/`s` 两个派生表 WHERE 均带 `dns_source_predicate`，每轮只加载一次；读取失败或合并超 256 区间时回退仅内网源，外部源周期连接不再告警）；SQL 与模型双口径过滤每流总包<3（SQL 用 `sum(packets_toserver) + sum(packets_toclient)` 聚合后相加）、同源同端口目的数>3，以及非 UDP 协议 `sum(packets_toclient) >= connections`（模型侧复核 `packets_toclient >= connections`；UDP 不要求回包）；`g` 表保留 `count() AS flow_records`，`connections = if(upper(trimBoth(proto)) = 'UDP', count(), uniqExact(src_port))`，连接上下限、包数与非 UDP 回包门槛均按该真实连接数计（避免长连接被流超时切片误报；同一 TCP 源端口窗口内复用会被少计为 1 条连接、`times` 仍收全部切片）；证据新增 `total_packets`、`source_destinations`、`packets_toclient`（`packets_toclient` 复用既有「下行包数」前端字段展示；`total_packets` 与 `source_destinations` 前端证据区不展示，仅 raw/导出可见）；new_service/new_asn（seed/detect）与 new_host 目的侧要求同一协议区分的服务器响应证据（`packets_toclient > 0 AND packets_toserver >= if(upper(trimBoth(proto)) = 'UDP', 1, 2)`，TCP SYN+RST 被过滤；非 UDP 协议按 ≥2 包放宽），new_host 源侧不限回包；内网发现 SQL 排除周期基础流量、回环、自环、链路本地与临时端口（`>= 32768`），空基线写入 `__baseline__` 标记（new_asn 空 seed 也写标记，避免吞首条有响应 ASN），基线后新主机需在同一回看窗口内 ≥3 条有效流，新服务按 `ip|port` 合并协议并兼容旧 `ip|port|proto` seen 键；端口/主机扫描使用独立候选上限 `MAX_SCAN_CANDIDATES_PER_MODEL = 2,000`（`SCAN_CANDIDATE_LIMIT`；共享 100 仅用于其它模型），`run_round` 在查询/`analyze_scan` 前用 `load_active_cooldown_keys` 过滤活跃 scan 冷却（`scan_dedup_key`，不计入 2,000 名额并计入 `skipped_cooldown`；加载失败 warn 回退空集，发送循环 `in_cooldown` 保底），`analyze_scan` 按 score 降序、dedup_key 升序排序；超 2,000 仍可能截断，60 秒窗口/300 秒轮次/`max_alerts_per_run`（默认 100、最高 200）/deferred 仍是覆盖瓶颈；`[behavior]` 共 27 项配置，默认关闭，全部修改重启生效，新增过滤为内置常量、不新增配置键且旧快照兼容；新增模型复用 SQLite `behavior_seen`（kind `domain`/`asn`/`fingerprint`，无新迁移/表/物化视图），首次按 `baseline_seed_window_secs` 静默播种后检测新值。查询上限、种子/检测 LIMIT 截断、启发式误报、首轮基线、状态表逐条 upsert 与大流量长尾限制见 `docs/KNOWN_ISSUES.md` §4.11；`flows_1m` 仍为后续预聚合优化位（当前无写入方/物化视图），EVE `anomaly` 已接入协议异常告警（见下条）。
 - **协议异常接入（已实现）**：consumer 在既有 EVE 管线上接入 `anomaly` 事件，经纯函数 `AnomalyGate`（总开关/分层开关（默认仅 applayer）/默认忽略 8 项高噪声应用层事件（预计算集合）/固定窗口去重（默认 300 秒；非诊断与诊断使用两个独立有界表、各上限 50,000 条，应用层解析器诊断 `parser`/`proto_parser`/`proto_detect` 按事件+无序 `/16` 网段对聚合、窗口至少 6 小时且配置 0 禁用、无 IP 用诊断空桶键）/60 秒固定窗口限速（默认 20 条/分钟），状态在进程内存）过滤后映射为 `event_type=rule_source="protocol_anomaly"` 告警并 `try_send` 写入 `alerts`（队列满丢弃并计数，不阻塞规则告警）；固定 SID 9200001–9200099（87 条已知事件 + 4 个兜底）、severity 仅 3/4（解析器诊断固定 4 并覆盖已知表）、解析器诊断附加 `解析器诊断` tag、聚合窗口只保留首条 `raw`；`[anomaly]` 7 项全部重启生效并在设置页/设置 API 暴露，默认只影响缺省配置、诊断行为为内置规则无新配置键且旧快照自动生效，`/api/v1/sensor` `ingest` 增加 5 个计数；replay（含 `--mode suricata` 内嵌 `replay.yaml` 显式开启三类 anomaly）同样落 `alerts` 但保留全部输入 anomaly（不套 gate），摘要新增 `anomaly=<n>`；前端把未指定地址统一显示为「—」（含 Geo 不渲染画像链接），空 `proto` 组可展开/分页/整组处置，`/related` 对零元组不串联，抽屉展示「协议异常证据」区块（缺失默认值与 256 字符截断）；不新增表/迁移。Suricata 8 模板仍显式开启 decode/stream/applayer anomaly 类型，Sentinel 默认只收 applayer（decode/stream 被 gate 过滤计入 `anomaly_filtered_total`）；限制见 `docs/KNOWN_ISSUES.md` §4.14、`docs/USER.md` §2.3/§7、`docs/ADMIN.md` §2.11。
 - **被动资产测绘（已实现）**：在既有事件表上提供查询时只读聚合与主机画像（6 个 `/api/v1/passive/*` 端点），前端 `/assets` 新增「被动发现」标签页与主机画像抽屉、告警详情地理信息区可跳转 IP 画像；不新增表/迁移、探针或主动扫描，不自动注册手工资产。GeoIP 使用单一共享 `GeoIpStore`（启动监听前加载一次），city 只在画像返回；列表 ≤30 天、画像 ≤90 天，带窗口/数量/超时/并发保护与 503 降级；限制见 `docs/KNOWN_ISSUES.md` §4.12。
+- **告警详情 AI 研判（已实现）**：`crates/sentinel/src/ai/{mod,client,context,prompt,verdict,store}.rs` 与 `api/ai.rs` 提供四个 `/api/v1/alerts/{alert_id}/ai*` 接口；默认关闭，OpenAI 兼容 `POST {base_url}/chat/completions`（`base_url` 含 `/v1`，请求只带 `model`/`messages`/`max_tokens`/`stream`，不传 `temperature`/`response_format`，无 tool calling）；上下文只投影允许字段并包在数据标签 `<alert_context>`（转义标签边界、24 KiB 上限与裁剪顺序），不发送原始 EVE/PCAP/时间线；`ai.api_key` 走 write-only 密钥库（GET/导出 `***`，不落日志/审计/错误）；SQLite `alert_ai_messages` 按告警共享线程，结论同步、追问 SSE 流式、清空删行并审计，结论不自动改处置状态；全局并发 2/同告警串行/清空与在途互斥，审计动作 `alert.ai.{analyze,ask,clear}` best-effort（取消路径由 guard 写 failure）；限制（`related.counts` 截断口径、OpenAI 兼容差异、代理环境变量、无每日配额、未做真实 ClickHouse 大数据量耗时验证等）见 §3.8 与 `CONTEXT.md` 文末。
 
 ### 6.3 多传感器方向（待定，仅方向）
 
@@ -766,7 +867,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 
 ### 7.4 安全边界
 
-- Settings secrets 写入时脱敏：GET 只返回 `***` 或 configured 标记；PATCH 中 `***` 保持原值、空值清除。
+- Settings secrets 写入时脱敏：GET 只返回 `***` 或 configured 标记，导出时 `storage.clickhouse.password`/`ai.api_key` 等已配置密钥显示 `***`；PATCH 中 `***` 保持原值、空值清除。AI API Key（逻辑键 `ai.api_key`）与 ClickHouse 密码、规则源 `auth_key` 同走 active secret 文件，不写入 SQLite 快照、日志、审计、错误或脱敏导出。
 - secret 文件位于 `<data_dir>/secrets/{active,pending}`，目录 0700、文件 0600；不写入 SQLite、日志、审计或 TOML 导出。
 - 配置 Debug 输出脱敏 URL userinfo 与 password；CLI 报错脱敏；审计 details 脱敏并限 2048 字节。
 - root helper 仅接受固定命令，不拼 shell；control socket 0600 且由 socket 激活，helper 使用 `flock`。

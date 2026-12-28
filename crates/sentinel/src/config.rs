@@ -2,7 +2,7 @@
 //!
 //! The configuration is a TOML document with one table per concern (server,
 //! sensor, capture, ingest, pcap, syslog, storage, paths, suricata, auth,
-//! geoip, rules, behavior, anomaly, ntp, doctor). Every table is optional: a
+//! geoip, rules, behavior, anomaly, ai, ntp, doctor). Every table is optional: a
 //! missing table, or a missing key inside it, falls back to the built-in
 //! defaults below, so an empty file is a valid configuration.
 //!
@@ -590,6 +590,21 @@ pub const MAX_ANOMALY_ALERTS_PER_MINUTE: u32 = 100_000;
 pub const MAX_ANOMALY_IGNORE_EVENTS: usize = 256;
 /// Maximum trimmed length of one ignored anomaly event name.
 pub const MAX_ANOMALY_IGNORE_EVENT_LENGTH: usize = 128;
+/// Alert detail AI analysis is off by default; enabling it must be explicit
+/// because it sends alert context to an external provider.
+pub const DEFAULT_AI_ENABLED: bool = false;
+/// Default timeout for one AI provider request, in seconds.
+pub const DEFAULT_AI_TIMEOUT_SECS: u64 = 60;
+/// Default maximum output tokens requested from the AI provider.
+pub const DEFAULT_AI_MAX_OUTPUT_TOKENS: u32 = 1024;
+/// Lower bound for `ai.timeout_secs`.
+pub const MIN_AI_TIMEOUT_SECS: u64 = 5;
+/// Upper bound for `ai.timeout_secs`.
+pub const MAX_AI_TIMEOUT_SECS: u64 = 600;
+/// Lower bound for `ai.max_output_tokens`.
+pub const MIN_AI_MAX_OUTPUT_TOKENS: u32 = 64;
+/// Upper bound for `ai.max_output_tokens`.
+pub const MAX_AI_MAX_OUTPUT_TOKENS: u32 = 8192;
 
 /// Root configuration document.
 ///
@@ -625,6 +640,8 @@ pub struct Config {
     pub behavior: BehaviorConfig,
     /// Suricata protocol anomaly alert ingestion.
     pub anomaly: AnomalyConfig,
+    /// Alert detail AI analysis (decision assistance).
+    pub ai: AiConfig,
     /// Host NTP configuration settings.
     pub ntp: NtpConfig,
     /// Preflight checks run by `sentinel doctor`.
@@ -1202,7 +1219,7 @@ impl std::fmt::Debug for ClickHouseConfig {
 }
 
 /// Remove a `user:password@` (or `user@`) authority from `url`.
-fn redact_userinfo(url: &str) -> String {
+pub(crate) fn redact_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_owned();
     };
@@ -1212,6 +1229,41 @@ fn redact_userinfo(url: &str) -> String {
         Some((_, host)) => format!("{scheme}://{host}{}", &rest[authority_end..]),
         None => url.to_owned(),
     }
+}
+
+/// Safety checks for any non-empty AI provider base URL, even while AI is
+/// disabled: no embedded credentials, query string or fragment.
+fn validate_ai_base_url_safety(url: &str) -> Result<(), &'static str> {
+    if url_has_userinfo(url) {
+        return Err("must not embed credentials; set ai.api_key instead");
+    }
+    if url.contains('?') {
+        return Err("must not include a query string");
+    }
+    if url.contains('#') {
+        return Err("must not include a fragment");
+    }
+    Ok(())
+}
+
+/// Validate the AI provider base URL when enabled: an absolute `http://` or
+/// `https://` URL with a host, no embedded userinfo, query string or fragment.
+fn validate_ai_base_url(url: &str) -> Result<(), &'static str> {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return Err("must start with http:// or https://");
+    };
+    if url.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("must not contain whitespace or control characters");
+    }
+    validate_ai_base_url_safety(url)?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("must be an absolute URL with a host");
+    }
+    Ok(())
 }
 
 /// Whether the URL's authority carries `user[:password]@`.
@@ -1631,6 +1683,58 @@ impl Default for AnomalyConfig {
             dedupe_window_secs: DEFAULT_ANOMALY_DEDUPE_WINDOW_SECS,
             max_alerts_per_minute: DEFAULT_ANOMALY_MAX_ALERTS_PER_MINUTE,
         }
+    }
+}
+
+/// Alert detail AI analysis (decision assistance) settings.
+///
+/// `api_key` is write-only: it lives in the secret store as `ai.api_key` and
+/// is never written to `config.toml`. The provider must be OpenAI-compatible:
+/// `base_url` is the chat-completions prefix (including `/v1`, for example
+/// `https://api.example.com/v1`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct AiConfig {
+    /// Whether AI analysis requests may leave the host. Off by default.
+    pub enabled: bool,
+    /// OpenAI-compatible chat-completions prefix (including `/v1`).
+    pub base_url: String,
+    /// Model name sent in the chat-completions request.
+    pub model: String,
+    /// Write-only provider API key; configured through the secret store.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+    /// Timeout for one provider request, in seconds (5..=600).
+    pub timeout_secs: u64,
+    /// Maximum output tokens requested from the provider (64..=8192).
+    pub max_output_tokens: u32,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: DEFAULT_AI_ENABLED,
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            timeout_secs: DEFAULT_AI_TIMEOUT_SECS,
+            max_output_tokens: DEFAULT_AI_MAX_OUTPUT_TOKENS,
+        }
+    }
+}
+
+/// The API key is redacted so a `{:?}` of the configuration never leaks it.
+impl std::fmt::Debug for AiConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AiConfig")
+            .field("enabled", &self.enabled)
+            .field("base_url", &redact_userinfo(&self.base_url))
+            .field("model", &self.model)
+            .field("api_key", &"***")
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .finish()
     }
 }
 
@@ -2383,6 +2487,44 @@ impl Config {
             }
         }
 
+        if self.ai.api_key.len() > MAX_SECRET_LENGTH {
+            problems.push(format!(
+                "ai.api_key: must be at most {MAX_SECRET_LENGTH} characters"
+            ));
+        }
+        if !(MIN_AI_TIMEOUT_SECS..=MAX_AI_TIMEOUT_SECS).contains(&self.ai.timeout_secs) {
+            problems.push(format!(
+                "ai.timeout_secs: {} must be between {MIN_AI_TIMEOUT_SECS} and {MAX_AI_TIMEOUT_SECS}",
+                self.ai.timeout_secs
+            ));
+        }
+        if !(MIN_AI_MAX_OUTPUT_TOKENS..=MAX_AI_MAX_OUTPUT_TOKENS)
+            .contains(&self.ai.max_output_tokens)
+        {
+            problems.push(format!(
+                "ai.max_output_tokens: {} must be between {MIN_AI_MAX_OUTPUT_TOKENS} and {MAX_AI_MAX_OUTPUT_TOKENS}",
+                self.ai.max_output_tokens
+            ));
+        }
+        let base_url = &self.ai.base_url;
+        if !base_url.trim().is_empty() {
+            if let Err(message) = validate_ai_base_url_safety(base_url) {
+                problems.push(format!("ai.base_url: {message}"));
+            } else if self.ai.enabled
+                && let Err(message) = validate_ai_base_url(base_url)
+            {
+                problems.push(format!("ai.base_url: {message}"));
+            }
+        }
+        if self.ai.enabled {
+            if base_url.trim().is_empty() {
+                problems.push("ai.base_url: must not be empty when ai.enabled is true".to_owned());
+            }
+            if self.ai.model.trim().is_empty() {
+                problems.push("ai.model: must not be empty when ai.enabled is true".to_owned());
+            }
+        }
+
         if self.ntp.servers.len() > MAX_NTP_SERVERS {
             problems.push(format!(
                 "ntp.servers: too many servers (max {MAX_NTP_SERVERS})"
@@ -2799,6 +2941,126 @@ mod tests {
             let err = Config::from_toml_str(snippet).unwrap_err();
             assert!(err.to_string().contains("behavior."), "{snippet}: {err}");
         }
+    }
+
+    #[test]
+    fn ai_defaults_validation_and_roundtrip() {
+        let ai = Config::default().ai;
+        assert!(!ai.enabled);
+        assert_eq!(ai.base_url, "");
+        assert_eq!(ai.model, "");
+        assert_eq!(ai.api_key, "");
+        assert_eq!(ai.timeout_secs, DEFAULT_AI_TIMEOUT_SECS);
+        assert_eq!(ai.max_output_tokens, DEFAULT_AI_MAX_OUTPUT_TOKENS);
+        assert_eq!(ai, AiConfig::default());
+        Config::default()
+            .validate()
+            .expect("AI defaults must validate");
+
+        // Disabled: base_url/model are not required, only ranges are checked.
+        let disabled = Config::from_toml_str(
+            "[ai]\nenabled = false\nbase_url = \"not a url\"\nmodel = \"\"\n",
+        )
+        .unwrap();
+        assert!(!disabled.ai.enabled);
+
+        // Non-empty base_url always rejects credentials/query/fragment, even
+        // while AI is disabled.
+        for (field, snippet) in [
+            (
+                "ai.base_url",
+                "[ai]\nenabled = false\nbase_url = \"https://user:pass@api.example.test/v1\"\n",
+            ),
+            (
+                "ai.base_url",
+                "[ai]\nenabled = false\nbase_url = \"https://api.example.test/v1?key=1\"\n",
+            ),
+            (
+                "ai.base_url",
+                "[ai]\nenabled = false\nbase_url = \"https://api.example.test/v1#frag\"\n",
+            ),
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(err.to_string().contains(field), "{snippet}: {err}");
+        }
+
+        for (field, snippet) in [
+            ("ai.timeout_secs", "[ai]\ntimeout_secs = 4\n"),
+            ("ai.timeout_secs", "[ai]\ntimeout_secs = 601\n"),
+            ("ai.max_output_tokens", "[ai]\nmax_output_tokens = 63\n"),
+            ("ai.max_output_tokens", "[ai]\nmax_output_tokens = 8193\n"),
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(err.to_string().contains(field), "{snippet}: {err}");
+        }
+
+        // Enabled requires an absolute http(s) base URL without userinfo/query
+        // and a non-empty model.
+        let enabled = Config::from_toml_str(
+            "[ai]\nenabled = true\nbase_url = \"https://api.example.test/v1\"\nmodel = \"gpt-4o-mini\"\ntimeout_secs = 5\nmax_output_tokens = 64\n",
+        )
+        .unwrap();
+        assert!(enabled.ai.enabled);
+        assert_eq!(enabled.ai.timeout_secs, 5);
+        assert_eq!(enabled.ai.max_output_tokens, 64);
+
+        let http = Config::from_toml_str(
+            "[ai]\nenabled = true\nbase_url = \"http://127.0.0.1:11434/v1\"\nmodel = \"local\"\n",
+        )
+        .unwrap();
+        assert!(http.ai.enabled);
+
+        for (field, snippet) in [
+            (
+                "ai.base_url",
+                "[ai]\nenabled = true\nbase_url = \"\"\nmodel = \"m\"\n",
+            ),
+            (
+                "ai.base_url",
+                "[ai]\nenabled = true\nbase_url = \"api.example.test/v1\"\nmodel = \"m\"\n",
+            ),
+            (
+                "ai.base_url",
+                "[ai]\nenabled = true\nbase_url = \"ftp://api.example.test/v1\"\nmodel = \"m\"\n",
+            ),
+            (
+                "ai.base_url",
+                "[ai]\nenabled = true\nbase_url = \"https://user:pass@api.example.test/v1\"\nmodel = \"m\"\n",
+            ),
+            (
+                "ai.base_url",
+                "[ai]\nenabled = true\nbase_url = \"https://api.example.test/v1?key=1\"\nmodel = \"m\"\n",
+            ),
+            (
+                "ai.base_url",
+                "[ai]\nenabled = true\nbase_url = \"https://\"\nmodel = \"m\"\n",
+            ),
+            (
+                "ai.model",
+                "[ai]\nenabled = true\nbase_url = \"https://api.example.test/v1\"\nmodel = \"  \"\n",
+            ),
+        ] {
+            let err = Config::from_toml_str(snippet).unwrap_err();
+            assert!(err.to_string().contains(field), "{snippet}: {err}");
+        }
+
+        // The API key is never echoed by Debug and can round-trip through TOML.
+        let mut with_key = Config::default();
+        with_key.ai.enabled = true;
+        with_key.ai.base_url = "https://api.example.test/v1".to_owned();
+        with_key.ai.model = "m".to_owned();
+        with_key.ai.api_key = "sk-secret".to_owned();
+        let debug = format!("{with_key:?}");
+        assert!(debug.contains("api_key: \"***\""), "{debug}");
+        assert!(!debug.contains("sk-secret"), "{debug}");
+        let mut with_userinfo = with_key.clone();
+        with_userinfo.ai.base_url = "https://user:pass@api.example.test/v1".to_owned();
+        let debug = format!("{with_userinfo:?}");
+        assert!(debug.contains("https://api.example.test/v1"), "{debug}");
+        assert!(!debug.contains("user:pass"), "{debug}");
+        let toml = with_key.to_toml_string().unwrap();
+        assert!(toml.contains("[ai]"), "{toml}");
+        assert_eq!(Config::from_toml_str(&toml).unwrap(), with_key);
     }
 
     #[test]

@@ -34,6 +34,7 @@ const BOOLEAN_GROUPS = [
 			'setting-anomaly-applayer-enabled'
 		]
 	},
+	{ label: 'AI 研判', testIds: ['setting-ai-enabled'] },
 	{ label: '规则调度', testIds: ['setting-rules-enabled'] },
 	{ label: '认证与安全', testIds: ['setting-auth-require-auth'] }
 ] as const;

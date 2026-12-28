@@ -390,6 +390,21 @@ dedupe_window_secs = 300
 # 15 为更保守的现场调优值（applied v7 实测只忽略 2 项 + 上限 15 仍约 14 条/分钟）。
 max_alerts_per_minute = 20
 
+[ai]
+# 告警详情页 AI 研判（决策辅助）。默认关闭；关闭时不发起任何外部请求。
+enabled = false
+# OpenAI 兼容的 chat/completions 前缀（含 /v1），例如
+# "https://api.example.com/v1" 或本地 Ollama "http://127.0.0.1:11434/v1"。
+base_url = ""
+# 模型名称，例如 "gpt-4o-mini"。
+model = ""
+# 单次请求超时（秒，5..600）。
+timeout_secs = 60
+# 单次请求最大输出 token（64..8192）。
+max_output_tokens = 1024
+# 供应商 API Key 走密钥库（settings 页面或 secret store，逻辑键 ai.api_key），
+# 不写入本文件。
+
 [ntp]
 # Manage host NTP configuration through Sentinel (systemd-timesyncd or chrony).
 enabled = true

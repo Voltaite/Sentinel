@@ -40,7 +40,9 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use crate::config::Config;
-use crate::settings::{self, SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsExport};
+use crate::settings::{
+    self, SECRET_AI_API_KEY, SECRET_CLICKHOUSE_PASSWORD, SecretStore, SettingsExport,
+};
 use crate::store::{ClickHouseStore, SqliteStore};
 use crate::timefmt::format_rfc3339_or_original;
 
@@ -1149,11 +1151,26 @@ fn check_sanitized_config(
                     "{label} ClickHouse password must be {expected:?} (masked or empty)"
                 ));
             }
+            let expected_ai = if keys.iter().any(|key| key == SECRET_AI_API_KEY) {
+                settings::SECRET_MASK
+            } else {
+                ""
+            };
+            if config.ai.api_key != expected_ai {
+                problems.push(format!(
+                    "{label} AI API key must be {expected_ai:?} (masked or empty)"
+                ));
+            }
         }
         None => {
             if !config.storage.clickhouse.password.is_empty() {
                 problems.push(format!(
                     "{label} contains a ClickHouse password (must be sanitized)"
+                ));
+            }
+            if !config.ai.api_key.is_empty() {
+                problems.push(format!(
+                    "{label} contains an AI API key (must be sanitized)"
                 ));
             }
             if config.storage.clickhouse.url.contains('@') {
@@ -4832,6 +4849,28 @@ mod tests {
         problems.clear();
         check_sanitized_config(&config, Some(&keys), "export", &mut problems);
         assert!(problems.iter().any(|item| item.contains("password")));
+
+        // AI API key follows the same export mask / copy empty rules.
+        let mut ai_config = Config::default();
+        ai_config.ai.api_key = "plaintext-ai-key".to_owned();
+        problems.clear();
+        check_sanitized_config(&ai_config, None, "copy", &mut problems);
+        assert!(
+            problems.iter().any(|item| item.contains("AI API key")),
+            "{problems:?}"
+        );
+        ai_config.ai.api_key = settings::SECRET_MASK.to_owned();
+        problems.clear();
+        let ai_keys = vec![SECRET_AI_API_KEY.to_owned()];
+        check_sanitized_config(&ai_config, Some(&ai_keys), "export", &mut problems);
+        assert!(problems.is_empty(), "{problems:?}");
+        ai_config.ai.api_key.clear();
+        problems.clear();
+        check_sanitized_config(&ai_config, Some(&ai_keys), "export", &mut problems);
+        assert!(
+            problems.iter().any(|item| item.contains("AI API key")),
+            "{problems:?}"
+        );
 
         let mut with_url = Config::default();
         with_url.rules.sources = vec![crate::config::RuleSourceConfig {

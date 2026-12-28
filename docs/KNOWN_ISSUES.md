@@ -1501,6 +1501,53 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   与关联查询上的专用展示，以及告警签名全文检索/`rule_source` 筛选；均非当前发布
   阻塞项。
 
+### 4.15 告警详情 AI 研判限制（限制）
+
+- **现状**：告警详情抽屉的 AI 研判（SQLite 迁移 0010 `alert_ai_messages`，默认关闭，
+  `ai.*` apply 后热生效）按需调用管理员配置的 OpenAI 兼容模型服务；结论写入线程但
+  不自动修改 `alert_state`/处置状态，无每日配额。线程按告警共享并持久化（verdict 行的
+  `context_json` 随 `GET /ai` 的 `messages` 返回，刷新/重新打开抽屉仍可恢复上下文）；
+  `available=false`（未启用或缺少 `base_url`/`model`）时前端按设计不渲染历史内容，
+  仅管理员显示未配置提示，历史行仍保留在 SQLite。
+- **限制**：
+  - `related.counts` 是 `/related` 返回的组内行数（每组查询上限 200），`truncated=true`
+    时可能小于真实总数而非精确全局计数；`signature_history` 查询失败时返回 null。
+  - OpenAI 兼容差异：仅 `POST {base_url}/chat/completions` + `max_tokens`/`stream`，
+    不传 `temperature`/`response_format`/tool calling；只解析
+    `choices[0].message.content` 与 SSE `delta.content`，不保证兼容所有供应商扩展；
+    `base_url` 需自行包含 `/v1`（服务端仅校验绝对 `http(s)` URL、禁止
+    userinfo/query/fragment，不强制路径）；不跟随 HTTP 重定向；`max_output_tokens * 8`
+    字符上限是近似保护，不是精确 token 计量。
+  - 代理与数据出网：`reqwest` 读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，
+    经代理出网时上下文对代理可见；请求包含固定提示词与受限告警上下文（告警摘要、
+    五元组/IP、国家与 ASN、资产名称/分组/关键级别、关联告警样本、处置状态/备注/
+    负责人用户名、匹配抑制、行为/协议异常证据摘要），追问还会发送问题与历史问答；
+    **不发送原始 EVE/PCAP/时间线或 `pcap_ref`**。启用前需评估数据出网合规与模型服务
+    条款。
+  - 无每日配额/费用上限/自动重试；每次研判或追问都会调用上游并可能按 token 计费。
+    全局并发 2、`ai.timeout_secs`（5..=600，默认 60）与 `max_output_tokens`
+    （64..=8192，默认 1024）只是资源保护；同告警串行、清空与在途互斥（在途 409）。
+  - 上下文整体上限 24 KiB，超限按 `related.samples` → `evidence.summary` →
+    `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩裁剪；字符串段
+    ≤512 字符（`triage.note` ≤1024）、每组样本 ≤5、tags ≤20、CVE ≤50、证据深度/数组/
+    键有界；裁剪会丢失部分关联或证据信息。
+  - 流式追问持久化：上游部分失败保存部分回答并标 `complete=false`（界面「未完成」）；
+    上游失败且无文本或空 SSE 删除空 answer；客户端断开取消上游并删除未完成 answer、
+    保留 question。`alert.ai.analyze`/`ask`/`clear` 审计为 best-effort（写失败只记
+    日志，不含问题/回答/上下文/密钥），请求取消时由 guard 写 failure。
+  - 线程表当前无自动清理/保留上限；重复研判累计上下文快照（单份 ≤24 KiB）占用 SQLite
+    空间，需手动清空单告警线程或后续加清理。
+  - 未做真实 ClickHouse 大数据量下的上下文构建耗时/容量验证；上下文构建包含 `/related`
+    与 7 天签名历史等查询，依赖既有查询超时与 503 降级。
+- **规避**：`truncated=true` 时不要把 `related.counts` 当作精确总数；选择真正兼容
+  `chat/completions` 的服务并按需通过网关转换参数；使用独立 API Key、供应商额度/
+  预算告警与受控出网（或内网模型）；用抽屉「清空」或
+  `DELETE /api/v1/alerts/{alert_id}/ai` 清理线程；确认配置并 apply 后再启用，避免
+  `available=false` 隐藏已有结论；大流量场景先对关联/签名历史查询成本做评估。
+- **后续阶段**：可选的线程清理/保留策略、每日配额/成本控制、更多 OpenAI 参数/
+  结构化输出兼容、上下文查询性能优化及真实 ClickHouse 大数据量验证；均非当前发布
+  阻塞项。
+
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
 - **现状**：`cargo test -p sentinel --test api_surface` 中

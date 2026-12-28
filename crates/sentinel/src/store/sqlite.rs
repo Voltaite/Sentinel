@@ -122,10 +122,12 @@ mod tests {
     /// Tables from PLAN.md §7.2 plus `rule_sids` (migration 0002), the
     /// signature label tables `signature_labels`/`signature_label_meta`
     /// (migration 0005), the behavior detection state tables
-    /// `behavior_cooldowns`/`behavior_seen` (migration 0008) and the watchlist
-    /// tables `watchlist_groups`/`watchlist_targets` (migration 0009); the
+    /// `behavior_cooldowns`/`behavior_seen` (migration 0008), the watchlist
+    /// tables `watchlist_groups`/`watchlist_targets` (migration 0009) and the
+    /// alert AI analysis table `alert_ai_messages` (migration 0010); the
     /// migrations must create exactly these.
-    const EXPECTED_TABLES: [&str; 20] = [
+    const EXPECTED_TABLES: [&str; 21] = [
+        "alert_ai_messages",
         "alert_state",
         "api_tokens",
         "asset_networks",
@@ -195,7 +197,7 @@ mod tests {
             .fetch_one(store.pool())
             .await
             .unwrap();
-        assert_eq!(applied, 9, "each migration file must be recorded once");
+        assert_eq!(applied, 10, "each migration file must be recorded once");
     }
 
     #[tokio::test]
@@ -719,6 +721,89 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(group_id, None, "ON DELETE SET NULL must clear group_id");
+    }
+
+    #[tokio::test]
+    async fn migration_0010_alert_ai_messages_constraints_unique_and_set_null() {
+        let store = migrated_memory_store().await;
+        let pool = store.pool();
+
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, role) \
+             VALUES ('0193a5b0-0000-7000-8000-000000000101', 'ai-actor', '$argon2id$hash', 'admin')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO alert_ai_messages \
+             (id, alert_id, seq, kind, content, context_json, model, actor_id, complete) \
+             VALUES ('m-1', 'alert-1', 1, 'verdict', 'benign?', '{}', 'm', \
+              '0193a5b0-0000-7000-8000-000000000101', 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO alert_ai_messages (id, alert_id, seq, kind, content) \
+             VALUES ('m-2', 'alert-1', 2, 'question', 'why?')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // UNIQUE(alert_id, seq): the same alert may not repeat a sequence
+        // number, while a different alert may reuse it.
+        assert!(
+            sqlx::query(
+                "INSERT INTO alert_ai_messages (id, alert_id, seq, kind, content) \
+                 VALUES ('m-dup', 'alert-1', 1, 'answer', 'dup')",
+            )
+            .execute(pool)
+            .await
+            .is_err()
+        );
+        sqlx::query(
+            "INSERT INTO alert_ai_messages (id, alert_id, seq, kind, content) \
+             VALUES ('m-3', 'alert-2', 1, 'answer', 'other alert')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        for invalid in [
+            "INSERT INTO alert_ai_messages (id, alert_id, seq, kind, content) \
+             VALUES ('bad-1', 'alert-1', 3, 'system', 'x')",
+            "INSERT INTO alert_ai_messages (id, alert_id, seq, kind, content, complete) \
+             VALUES ('bad-2', 'alert-1', 4, 'verdict', 'x', 2)",
+            "INSERT INTO alert_ai_messages (id, alert_id, seq, kind, content, actor_id) \
+             VALUES ('bad-3', 'alert-1', 5, 'verdict', 'x', 'missing-user')",
+        ] {
+            assert!(
+                sqlx::query(invalid).execute(pool).await.is_err(),
+                "must reject: {invalid}"
+            );
+        }
+
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'alert_ai_messages' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(indexes, vec!["idx_alert_ai_messages_seq"]);
+
+        sqlx::query("DELETE FROM users WHERE id = '0193a5b0-0000-7000-8000-000000000101'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let actor_id: Option<String> =
+            sqlx::query_scalar("SELECT actor_id FROM alert_ai_messages WHERE id = 'm-1'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(actor_id, None, "ON DELETE SET NULL must clear actor_id");
     }
 
     fn temp_name(tag: &str) -> String {

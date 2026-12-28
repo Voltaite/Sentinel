@@ -38,6 +38,7 @@ export type SettingsGroupId =
 	| 'geoip'
 	| 'behavior'
 	| 'anomaly'
+	| 'ai'
 	| 'rules'
 	| 'auth';
 
@@ -62,6 +63,11 @@ export const SETTINGS_GROUPS: SettingsGroupDef[] = [
 		id: 'anomaly',
 		label: '协议异常',
 		description: '协议异常告警开关、分层收录、忽略事件与告警去重限流'
+	},
+	{
+		id: 'ai',
+		label: 'AI 研判',
+		description: '告警详情 AI 研判的模型服务与调用参数；调用会按模型服务计费'
 	},
 	{ id: 'rules', label: '规则调度', description: '每日规则更新与规则版本目录' },
 	{ id: 'auth', label: '认证与安全', description: '认证开关与凭据有效期' }
@@ -95,6 +101,8 @@ export interface SettingsFieldDef {
 	min?: number;
 	max?: number;
 	step?: number;
+	/** Text fields that may be left blank (for example optional model endpoints). */
+	allowEmpty?: boolean;
 }
 
 export const CAPTURE_MODE_OPTIONS: SelectOption[] = [
@@ -865,6 +873,56 @@ export const SETTINGS_FIELDS = [
 		help: '每分钟最多入库的协议异常告警条数，默认 20；填 0 表示不限制；修改后需重启 Sentinel 服务。'
 	},
 
+	// --- ai ---
+	{
+		key: 'ai_enabled',
+		configKey: 'ai.enabled',
+		label: '启用 AI 研判',
+		group: 'ai',
+		kind: 'boolean',
+		help: '开启后可在告警详情页发起 AI 研判与追问；调用会按模型服务计费。保存并应用后生效。'
+	},
+	{
+		key: 'ai_base_url',
+		configKey: 'ai.base_url',
+		label: '模型服务地址（Base URL）',
+		group: 'ai',
+		kind: 'text',
+		allowEmpty: true,
+		placeholder: 'https://api.example.com/v1',
+		help: 'OpenAI 兼容的 chat/completions 前缀，需包含 /v1；不能内嵌凭据、查询参数或片段。调用会按模型服务计费。'
+	},
+	{
+		key: 'ai_model',
+		configKey: 'ai.model',
+		label: '模型名称',
+		group: 'ai',
+		kind: 'text',
+		allowEmpty: true,
+		placeholder: '例如 gpt-4o-mini',
+		help: '发送给模型服务的模型名；启用 AI 研判时不能为空。调用会按模型服务计费。'
+	},
+	{
+		key: 'ai_timeout_secs',
+		configKey: 'ai.timeout_secs',
+		label: '模型请求超时（秒）',
+		group: 'ai',
+		kind: 'number',
+		min: 5,
+		max: 600,
+		help: '单次模型请求的超时时间，默认 60 秒，取值范围 5 到 600。'
+	},
+	{
+		key: 'ai_max_output_tokens',
+		configKey: 'ai.max_output_tokens',
+		label: '最大输出 Token 数',
+		group: 'ai',
+		kind: 'number',
+		min: 64,
+		max: 8192,
+		help: '向模型请求的最大输出 Token 数，默认 1024，取值范围 64 到 8192。'
+	},
+
 	// --- rules ---
 	{
 		key: 'rules_enabled',
@@ -917,6 +975,8 @@ export type FieldValue = string | boolean;
 
 export const PASSWORD_FIELD_KEY = 'storage_clickhouse_password' as const;
 export const PASSWORD_CONFIG_KEY = 'storage.clickhouse.password' as const;
+export const AI_API_KEY_FIELD_KEY = 'ai_api_key' as const;
+export const AI_API_KEY_CONFIG_KEY = 'ai.api_key' as const;
 
 export const SETTINGS_FIELD_BY_KEY: Record<string, SettingsFieldDef> = Object.fromEntries(
 	SETTINGS_FIELDS.map((field) => [field.key, field])
@@ -961,6 +1021,8 @@ export interface SettingsDraft {
 	fields: Record<FormFieldKey, FieldValue>;
 	passwordMode: PasswordMode;
 	passwordValue: string;
+	aiApiKeyMode: PasswordMode;
+	aiApiKeyValue: string;
 	ruleAuthKeyValues: Record<string, string>;
 	ruleAuthKeyClear: Record<string, boolean>;
 }
@@ -978,6 +1040,8 @@ export function emptyDraft(): SettingsDraft {
 		fields,
 		passwordMode: 'keep',
 		passwordValue: '',
+		aiApiKeyMode: 'keep',
+		aiApiKeyValue: '',
 		ruleAuthKeyValues: {},
 		ruleAuthKeyClear: {}
 	};
@@ -989,6 +1053,8 @@ export function resetDraftToInitial(initial: SettingsDraft): SettingsDraft {
 		fields: { ...initial.fields },
 		passwordMode: 'keep',
 		passwordValue: '',
+		aiApiKeyMode: 'keep',
+		aiApiKeyValue: '',
 		ruleAuthKeyValues: { ...initial.ruleAuthKeyValues },
 		ruleAuthKeyClear: { ...initial.ruleAuthKeyClear }
 	};
@@ -1022,6 +1088,8 @@ export function settingsToDraft(settings: SettingsSummary): SettingsDraft {
 		fields,
 		passwordMode: 'keep',
 		passwordValue: '',
+		aiApiKeyMode: 'keep',
+		aiApiKeyValue: '',
 		ruleAuthKeyValues,
 		ruleAuthKeyClear
 	};
@@ -1202,6 +1270,7 @@ export function dirtyFieldsByGroup(
 		geoip: 0,
 		behavior: 0,
 		anomaly: 0,
+		ai: 0,
 		rules: 0,
 		auth: 0
 	};
@@ -1211,6 +1280,7 @@ export function dirtyFieldsByGroup(
 		}
 	}
 	if (draft.passwordMode !== 'keep') counts.storage += 1;
+	if (draft.aiApiKeyMode !== 'keep') counts.ai += 1;
 	for (const name of ruleAuthKeyNames(initial, draft)) {
 		if (isRuleAuthKeyDirty(name, initial, draft)) counts.rules += 1;
 	}
@@ -1313,6 +1383,7 @@ export function validateFieldValue(
 		return { value: normalized };
 	}
 	if (normalized === '') {
+		if (field.allowEmpty) return { value: normalized };
 		return { error: '不能为空。' };
 	}
 	if (field.key === 'storage_clickhouse_url') {
@@ -1322,6 +1393,10 @@ export function validateFieldValue(
 		if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#]*@/.test(normalized)) {
 			return { error: '不能在 URL 中内嵌 user:pass@ 凭据，请改用用户名与密码字段。' };
 		}
+	}
+	if (field.key === 'ai_base_url') {
+		const safety = validateAiBaseUrlSafety(normalized);
+		if (safety) return { error: safety };
 	}
 	if (field.key === 'storage_database' && !/^[A-Za-z0-9_]+$/.test(normalized)) {
 		return { error: '只能包含字母、数字和下划线。' };
@@ -1333,6 +1408,82 @@ export function validateFieldValue(
 		return { error: '长度不能超过 4096 个字符。' };
 	}
 	return { value: normalized };
+}
+
+/**
+ * Safety rules applied by Rust to every non-empty `ai.base_url`, regardless
+ * of `ai.enabled`: no embedded userinfo, query string or fragment.
+ */
+export function validateAiBaseUrlSafety(url: string): string | null {
+	const trimmed = url.trim();
+	const schemeIndex = trimmed.indexOf('://');
+	if (schemeIndex >= 0) {
+		const rest = trimmed.slice(schemeIndex + 3);
+		const authorityEnd = rest.search(/[/?#]/);
+		const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+		if (authority.includes('@')) return '不能内嵌凭据；请改用 AI API 密钥字段。';
+	}
+	if (trimmed.includes('?')) return '不能包含查询参数（?）。';
+	if (trimmed.includes('#')) return '不能包含片段（#）。';
+	return null;
+}
+
+/**
+ * Local validation mirroring `validate_ai_base_url` in Rust: absolute
+ * http(s) URL with a host and no whitespace/control characters, embedded
+ * credentials, query string or fragment. Empty is handled by the caller
+ * because it is only required when `ai.enabled` is true.
+ */
+export function validateAiBaseUrl(url: string): string | null {
+	const trimmed = url.trim();
+	const rest = trimmed.startsWith('https://')
+		? trimmed.slice('https://'.length)
+		: trimmed.startsWith('http://')
+			? trimmed.slice('http://'.length)
+			: null;
+	if (rest === null) return '必须以 http:// 或 https:// 开头。';
+	for (const char of trimmed) {
+		const code = char.codePointAt(0) ?? 0;
+		if (/\s/.test(char) || code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+			return '不能包含空白或控制字符。';
+		}
+	}
+	const safety = validateAiBaseUrlSafety(trimmed);
+	if (safety) return safety;
+	const authorityEnd = rest.search(/[/?#]/);
+	const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+	if (authority === '') return '必须是包含主机名的绝对 URL。';
+	return null;
+}
+
+export function validateAiApiKeyDraft(
+	draft: Pick<SettingsDraft, 'aiApiKeyMode' | 'aiApiKeyValue'>,
+	aiApiKeyConfigured: boolean
+): { value?: string; error?: string; changed: boolean } {
+	const mode = draft.aiApiKeyMode ?? 'keep';
+	if (mode === 'keep') {
+		return { changed: false };
+	}
+	if (mode === 'clear') {
+		if (!aiApiKeyConfigured) {
+			return { changed: true, error: '当前未配置 AI API 密钥，无需清除。' };
+		}
+		return { value: '', changed: true };
+	}
+	const value = draft.aiApiKeyValue ?? '';
+	if (value === '') {
+		return { changed: true, error: '请输入新的 API 密钥；如需清除已有密钥请选择“清除”。' };
+	}
+	if (value === SECRET_MASK) {
+		return {
+			changed: true,
+			error: '新 API 密钥不能是 ***；如需保持现有密钥请选择“保持不变”。'
+		};
+	}
+	if (value.length > MAX_SECRET_LENGTH) {
+		return { changed: true, error: `API 密钥长度不能超过 ${MAX_SECRET_LENGTH} 个字符。` };
+	}
+	return { value, changed: true };
 }
 
 export function validatePasswordDraft(
@@ -1403,6 +1554,7 @@ export interface PatchBuildResult {
 
 export interface BuildPatchOptions {
 	passwordConfigured: boolean;
+	aiApiKeyConfigured?: boolean;
 	ruleSources?: ReadonlyArray<
 		Pick<SettingsRuleSource, 'name' | 'auth_key_configured'> & { url?: string }
 	>;
@@ -1538,6 +1690,21 @@ export function buildPatch(
 		}
 	}
 
+	if (draft.fields.ai_enabled === true) {
+		const baseUrl = String(draft.fields.ai_base_url ?? '').trim();
+		const baseUrlProblem =
+			baseUrl === '' ? '启用 AI 研判时模型服务地址不能为空。' : validateAiBaseUrl(baseUrl);
+		if (baseUrlProblem) {
+			errors.ai_base_url = baseUrlProblem;
+			delete patch.ai_base_url;
+		}
+		const model = String(draft.fields.ai_model ?? '').trim();
+		if (model === '') {
+			errors.ai_model = '启用 AI 研判时模型名称不能为空。';
+			delete patch.ai_model;
+		}
+	}
+
 	const password = validatePasswordDraft(draft, options.passwordConfigured);
 	if (password.changed) {
 		changed.push(PASSWORD_FIELD_KEY);
@@ -1545,6 +1712,16 @@ export function buildPatch(
 			errors[PASSWORD_FIELD_KEY] = password.error;
 		} else {
 			patch.storage_clickhouse_password = password.value ?? '';
+		}
+	}
+
+	const aiApiKey = validateAiApiKeyDraft(draft, options.aiApiKeyConfigured === true);
+	if (aiApiKey.changed) {
+		changed.push(AI_API_KEY_FIELD_KEY);
+		if (aiApiKey.error) {
+			errors[AI_API_KEY_FIELD_KEY] = aiApiKey.error;
+		} else {
+			patch.ai_api_key = aiApiKey.value ?? '';
 		}
 	}
 
@@ -1651,6 +1828,9 @@ export function settingsFieldKeyForError(
 	if (raw === 'storage.clickhouse.password' || raw === PASSWORD_FIELD_KEY) {
 		return PASSWORD_FIELD_KEY;
 	}
+	if (raw === AI_API_KEY_CONFIG_KEY || raw === AI_API_KEY_FIELD_KEY) {
+		return AI_API_KEY_FIELD_KEY;
+	}
 	if (raw === 'syslog.tls_cert and syslog.tls_key') {
 		return 'syslog_tls_cert';
 	}
@@ -1706,6 +1886,34 @@ const validationRules: Array<{
 	{
 		pattern: /^(.+?): must not be empty when set$/i,
 		format: (match) => `${labelAndKey(match[1])}设置时不能为空。`
+	},
+	{
+		pattern: /^ai\.model: must not be empty when ai\.enabled is true$/i,
+		format: () => '启用 AI 研判时模型名称不能为空。'
+	},
+	{
+		pattern: /^ai\.base_url: must not be empty when ai\.enabled is true$/i,
+		format: () => '启用 AI 研判时模型服务地址不能为空。'
+	},
+	{
+		pattern: /^(.+?): must not contain whitespace or control characters$/i,
+		format: (match) => `${labelAndKey(match[1])}不能包含空白或控制字符。`
+	},
+	{
+		pattern: /^(.+?): must not include a query string$/i,
+		format: (match) => `${labelAndKey(match[1])}不能包含查询参数（?）。`
+	},
+	{
+		pattern: /^(.+?): must not include a fragment$/i,
+		format: (match) => `${labelAndKey(match[1])}不能包含片段（#）。`
+	},
+	{
+		pattern: /^(.+?): must be an absolute URL with a host$/i,
+		format: (match) => `${labelAndKey(match[1])}必须是包含主机名的绝对 URL。`
+	},
+	{
+		pattern: /^ai\.base_url: must not embed credentials; set ai\.api_key instead$/i,
+		format: () => '模型服务地址（Base URL）不能内嵌凭据；请改用 AI API 密钥字段。'
 	},
 	{
 		pattern: /^(.+?):\s*(?:(.+?)\s+)?must not be \. or \.\. when the URL contains \{auth_key\}$/i,
@@ -1896,6 +2104,12 @@ function labelAndKey(key: string): string {
 export function translateValidationDetail(detail: string): string {
 	const trimmed = detail.trim();
 	if (!trimmed) return '配置校验未通过。';
+	if (/^ai\.base_url: must not embed credentials; set ai\.api_key instead$/i.test(trimmed)) {
+		return '模型服务地址（Base URL）不能内嵌凭据；请改用 AI API 密钥字段。';
+	}
+	if (/^ai\.base_url: must not be empty when ai\.enabled is true$/i.test(trimmed)) {
+		return '启用 AI 研判时模型服务地址不能为空。';
+	}
 	if (/is a bootstrap-only key/i.test(trimmed)) {
 		const match = /^([a-z0-9_.]+)\s+is a bootstrap-only key/i.exec(trimmed);
 		const key = match?.[1];

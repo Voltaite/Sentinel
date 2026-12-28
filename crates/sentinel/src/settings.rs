@@ -46,6 +46,8 @@ use crate::telemetry::Telemetry;
 pub const SECRET_MASK: &str = "***";
 /// Logical secret key for the ClickHouse password.
 pub const SECRET_CLICKHOUSE_PASSWORD: &str = "storage.clickhouse.password";
+/// Logical secret key for the AI provider API key.
+pub const SECRET_AI_API_KEY: &str = "ai.api_key";
 /// Grace period for draining an old syslog sender when the target changes.
 const SYSLOG_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Maximum accepted import TOML size.
@@ -656,6 +658,7 @@ pub fn active_rule_source_auth_key(config: &Config, source_name: &str) -> Option
 #[must_use]
 pub fn is_supported_secret_key(key: &str) -> bool {
     key == SECRET_CLICKHOUSE_PASSWORD
+        || key == SECRET_AI_API_KEY
         || key
             .strip_prefix("rules.sources.")
             .and_then(|rest| rest.strip_suffix(".auth_key"))
@@ -673,6 +676,9 @@ fn secret_keys_from_config(config: &Config) -> Vec<String> {
     let mut keys = Vec::new();
     if !config.storage.clickhouse.password.is_empty() {
         keys.push(SECRET_CLICKHOUSE_PASSWORD.to_owned());
+    }
+    if !config.ai.api_key.is_empty() {
+        keys.push(SECRET_AI_API_KEY.to_owned());
     }
     for source in &config.rules.sources {
         if source
@@ -695,6 +701,13 @@ fn apply_secrets(config: &mut Config, store: &SecretStore, keys: &[String], incl
         .read_effective(
             SECRET_CLICKHOUSE_PASSWORD,
             configured.contains(SECRET_CLICKHOUSE_PASSWORD),
+            include_pending,
+        )
+        .unwrap_or_default();
+    config.ai.api_key = store
+        .read_effective(
+            SECRET_AI_API_KEY,
+            configured.contains(SECRET_AI_API_KEY),
             include_pending,
         )
         .unwrap_or_default();
@@ -721,6 +734,8 @@ fn encode_secret_keys(keys: &[String]) -> Result<String, SettingsError> {
 pub fn sanitized_config(config: &Config) -> Config {
     let mut clone = config.clone();
     clone.storage.clickhouse.password.clear();
+    clone.ai.api_key.clear();
+    clone.ai.base_url = crate::config::redact_userinfo(&clone.ai.base_url);
     for source in &mut clone.rules.sources {
         let auth_key = source.auth_key.clone();
         source.url = crate::config::sanitize_rule_source_url(&source.url, auth_key.as_deref());
@@ -789,6 +804,7 @@ impl SecretRedaction {
         keys.extend(desired_keys.iter().cloned());
         keys.extend(secret_keys_from_config(file_config));
         keys.insert(SECRET_CLICKHOUSE_PASSWORD.to_owned());
+        keys.insert(SECRET_AI_API_KEY.to_owned());
         for source in &file_config.rules.sources {
             keys.insert(rule_auth_key_secret(&source.name));
         }
@@ -808,6 +824,9 @@ impl SecretRedaction {
         }
         if !file_config.storage.clickhouse.password.is_empty() {
             values.push(file_config.storage.clickhouse.password.clone());
+        }
+        if !file_config.ai.api_key.is_empty() {
+            values.push(file_config.ai.api_key.clone());
         }
         for source in &file_config.rules.sources {
             if let Some(key) = source.auth_key.as_deref().filter(|key| !key.is_empty()) {
@@ -1218,9 +1237,9 @@ pub fn sanitized_toml(config: &Config) -> Result<String, SettingsError> {
     })
 }
 
-/// Export form: like [`sanitized_toml`] but configured ClickHouse password is
-/// replaced by `"***"` so a round-trip through import keeps it (the import
-/// rules treat `"***"` as keep, `""` as clear).
+/// Export form: like [`sanitized_toml`] but configured ClickHouse password
+/// and AI API key are replaced by `"***"` so a round-trip through import keeps
+/// them (the import rules treat `"***"` as keep, `""` as clear).
 pub fn export_toml(config: &Config, secret_keys: &[String]) -> Result<String, SettingsError> {
     let mut clone = sanitized_config(config);
     if secret_keys
@@ -1228,6 +1247,9 @@ pub fn export_toml(config: &Config, secret_keys: &[String]) -> Result<String, Se
         .any(|key| key == SECRET_CLICKHOUSE_PASSWORD)
     {
         clone.storage.clickhouse.password = SECRET_MASK.to_owned();
+    }
+    if secret_keys.iter().any(|key| key == SECRET_AI_API_KEY) {
+        clone.ai.api_key = SECRET_MASK.to_owned();
     }
     clone.to_toml_string().map_err(|err| {
         tracing::error!(target: "sentinel::settings", "cannot serialise export TOML: {err}");
@@ -1462,6 +1484,9 @@ pub struct SettingsRuntime {
     syslog: AsyncMutex<Option<SyslogService>>,
     control: RwLock<Option<Arc<dyn ControlBackend>>>,
     ntp_gate: RwLock<Option<Arc<tokio::sync::Mutex<()>>>>,
+    /// Shared per-process AI concurrency gate (global limit 2, per-alert
+    /// serialisation).
+    ai: Arc<crate::ai::Runtime>,
 }
 
 struct HotHooks {
@@ -1533,6 +1558,7 @@ impl SettingsRuntime {
             syslog: AsyncMutex::new(None),
             control: RwLock::new(None),
             ntp_gate: RwLock::new(None),
+            ai: Arc::new(crate::ai::Runtime::new()),
         }
     }
 
@@ -1600,6 +1626,22 @@ impl SettingsRuntime {
     #[must_use]
     pub fn forwarder(&self) -> Arc<HotAlertForwarder> {
         Arc::clone(&self.forwarder)
+    }
+
+    /// Shared AI request concurrency gate.
+    #[must_use]
+    pub fn ai_runtime(&self) -> Arc<crate::ai::Runtime> {
+        Arc::clone(&self.ai)
+    }
+
+    /// Acquire the AI request gate for `alert_id`, waiting at most the applied
+    /// `ai.timeout_secs`.
+    pub async fn acquire_ai(
+        &self,
+        alert_id: &str,
+    ) -> Result<crate::ai::AiPermit, crate::ai::AiError> {
+        let timeout = std::time::Duration::from_secs(self.applied_config().ai.timeout_secs.max(1));
+        self.ai.acquire(alert_id, timeout).await
     }
 
     /// Current syslog sender, if forwarding is enabled.
@@ -1773,7 +1815,7 @@ impl SettingsRuntime {
     /// Whether a hot-classified key has a live runtime hook attached.
     #[must_use]
     pub fn can_hot(&self, key: &str) -> bool {
-        if key.starts_with("ntp.") {
+        if key.starts_with("ntp.") || key.starts_with("ai.") {
             return true;
         }
         if key.starts_with("syslog.") {
@@ -2510,6 +2552,22 @@ fn changed_keys(old: &Config, new: &Config) -> Vec<(&'static str, bool)> {
         false,
         old.anomaly.max_alerts_per_minute,
         new.anomaly.max_alerts_per_minute
+    );
+    check!("ai.enabled", true, old.ai.enabled, new.ai.enabled);
+    check!("ai.base_url", true, old.ai.base_url, new.ai.base_url);
+    check!("ai.model", true, old.ai.model, new.ai.model);
+    check!("ai.api_key", true, old.ai.api_key, new.ai.api_key);
+    check!(
+        "ai.timeout_secs",
+        true,
+        old.ai.timeout_secs,
+        new.ai.timeout_secs
+    );
+    check!(
+        "ai.max_output_tokens",
+        true,
+        old.ai.max_output_tokens,
+        new.ai.max_output_tokens
     );
     check!("ntp.enabled", true, old.ntp.enabled, new.ntp.enabled);
     check!("ntp.servers", true, old.ntp.servers, new.ntp.servers);
@@ -3621,6 +3679,8 @@ async fn ensure_initialized(
         for key in &keys {
             let value = if key == SECRET_CLICKHOUSE_PASSWORD {
                 file_config.storage.clickhouse.password.as_str()
+            } else if key == SECRET_AI_API_KEY {
+                file_config.ai.api_key.as_str()
             } else {
                 let name = key
                     .strip_prefix("rules.sources.")
@@ -4016,6 +4076,22 @@ pub struct SettingsPatch {
     pub anomaly_dedupe_window_secs: Option<u64>,
     /// `anomaly.max_alerts_per_minute`.
     pub anomaly_max_alerts_per_minute: Option<u32>,
+    /// `ai.enabled`: allow alert detail AI analysis (off by default).
+    pub ai_enabled: Option<bool>,
+    /// `ai.base_url`: OpenAI-compatible chat/completions prefix (including `/v1`).
+    pub ai_base_url: Option<String>,
+    /// `ai.model`: provider model name.
+    pub ai_model: Option<String>,
+    /// `ai.timeout_secs` (5..=600).
+    pub ai_timeout_secs: Option<u64>,
+    /// `ai.max_output_tokens` (64..=8192).
+    pub ai_max_output_tokens: Option<u32>,
+    /// Write-only provider API key (`ai.api_key`). `"***"` keeps the stored
+    /// value, `""` clears it and any other value sets or replaces it. GET
+    /// returns only `"***"` when configured or `""` otherwise and never the
+    /// plaintext; the key is never stored in SQLite, versions, exports, diffs
+    /// or generated files.
+    pub ai_api_key: Option<String>,
 }
 
 impl std::fmt::Debug for SettingsPatch {
@@ -4040,6 +4116,10 @@ impl std::fmt::Debug for SettingsPatch {
                     .map(|_| SECRET_MASK),
             )
             .field("rule_source_auth_keys", &masked_auth_keys)
+            .field(
+                "ai_api_key",
+                &self.ai_api_key.as_deref().map(|_| SECRET_MASK),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -4458,6 +4538,43 @@ fn apply_patch(
     if let Some(value) = patch.anomaly_max_alerts_per_minute {
         config.anomaly.max_alerts_per_minute = value;
     }
+    if let Some(value) = patch.ai_enabled {
+        config.ai.enabled = value;
+    }
+    if let Some(value) = &patch.ai_base_url {
+        config.ai.base_url = value.trim().to_owned();
+    }
+    if let Some(value) = &patch.ai_model {
+        config.ai.model = value.trim().to_owned();
+    }
+    if let Some(value) = patch.ai_timeout_secs {
+        config.ai.timeout_secs = value;
+    }
+    if let Some(value) = patch.ai_max_output_tokens {
+        config.ai.max_output_tokens = value;
+    }
+    if let Some(value) = &patch.ai_api_key
+        && value != SECRET_MASK
+    {
+        let key = SECRET_AI_API_KEY;
+        if value.is_empty() {
+            config.ai.api_key.clear();
+            secret_keys.retain(|existing| existing != key);
+            actions.push(SecretAction::Clear {
+                key: key.to_owned(),
+            });
+        } else {
+            config.ai.api_key = value.clone();
+            if !secret_keys.iter().any(|existing| existing == key) {
+                secret_keys.push(key.to_owned());
+                secret_keys.sort();
+            }
+            actions.push(SecretAction::Set {
+                key: key.to_owned(),
+                value: value.clone(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -4732,12 +4849,14 @@ pub struct SettingsImportRequest {
     /// Complete configuration TOML (snapshot from export). Bootstrap keys
     /// (`paths.*`, `server.*`, `storage.sqlite.*`, `suricata.*`, `doctor.*`)
     /// must match the configuration file and are rejected when changed.
-    /// Inline `storage.clickhouse.password` and `rules.sources[].auth_key`
-    /// follow the same mask rules as `secrets`: `"***"` keeps the current
-    /// value, `""` clears it and anything else sets it.
+    /// Inline `storage.clickhouse.password`, `ai.api_key` and
+    /// `rules.sources[].auth_key` follow the same mask rules as `secrets`:
+    /// `"***"` keeps the current value, `""` clears it and anything else sets
+    /// it.
     pub config_toml: String,
     /// Write-only secret overrides/additions keyed by logical name, e.g.
-    /// `storage.clickhouse.password` or `rules.sources.<name>.auth_key`.
+    /// `storage.clickhouse.password`, `ai.api_key` or
+    /// `rules.sources.<name>.auth_key`.
     /// `"***"` keeps the current value, `""` clears it, anything else sets it.
     #[serde(default)]
     pub secrets: BTreeMap<String, String>,
@@ -4773,9 +4892,9 @@ fn parse_import_config(text: &str) -> Result<Config, SettingsError> {
     })
 }
 
-fn inline_secret_values(
-    text: &str,
-) -> Result<(Option<String>, BTreeMap<usize, String>), SettingsError> {
+type InlineSecretValues = (Option<String>, Option<String>, BTreeMap<usize, String>);
+
+fn inline_secret_values(text: &str) -> Result<InlineSecretValues, SettingsError> {
     let value: toml::Value = toml::from_str::<toml::Value>(text).map_err(|err| {
         warn!(
             target: "sentinel::settings",
@@ -4793,6 +4912,11 @@ fn inline_secret_values(
         .and_then(|value| value.get("password"))
         .and_then(toml::Value::as_str)
         .map(str::to_owned);
+    let ai_api_key = value
+        .get("ai")
+        .and_then(|value| value.get("api_key"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
     let mut auth_keys = BTreeMap::new();
     if let Some(sources) = value
         .get("rules")
@@ -4805,7 +4929,7 @@ fn inline_secret_values(
             }
         }
     }
-    Ok((password, auth_keys))
+    Ok((password, ai_api_key, auth_keys))
 }
 
 fn plan_secret_action(
@@ -4887,7 +5011,8 @@ pub async fn import_config(
     }
     let parsed = parse_import_config(&request.config_toml)?;
     ensure_bootstrap_unchanged(&parsed, file_config)?;
-    let (inline_password, inline_auth_keys) = inline_secret_values(&request.config_toml)?;
+    let (inline_password, inline_ai_key, inline_auth_keys) =
+        inline_secret_values(&request.config_toml)?;
     let (_current, _toml, initial_keys) = read_desired_effective(pool, file_config, true).await?;
     let initial_set: BTreeSet<String> = initial_keys.iter().cloned().collect();
     let mut keys = initial_set.clone();
@@ -4899,6 +5024,15 @@ pub async fn import_config(
             &mut keys,
             &initial_set,
             SECRET_CLICKHOUSE_PASSWORD,
+            raw,
+        )?;
+    }
+    if let Some(raw) = &inline_ai_key {
+        plan_secret_action(
+            &mut actions,
+            &mut keys,
+            &initial_set,
+            SECRET_AI_API_KEY,
             raw,
         )?;
     }
@@ -4958,7 +5092,7 @@ pub async fn import_config(
             })
             .map(|source| source.url.as_str())
             .unwrap_or_default();
-        if key != SECRET_CLICKHOUSE_PASSWORD
+        if key.starts_with("rules.sources.")
             && raw != SECRET_MASK
             && !raw.is_empty()
             && let Err(message) =
@@ -4987,6 +5121,15 @@ pub async fn import_config(
     } else {
         String::new()
     };
+    let effective_ai_key = if keys.contains(SECRET_AI_API_KEY) {
+        match actions.get(SECRET_AI_API_KEY) {
+            Some(SecretAction::Set { value, .. }) => value.clone(),
+            Some(SecretAction::Clear { .. }) => String::new(),
+            None => existing(SECRET_AI_API_KEY).unwrap_or_default(),
+        }
+    } else {
+        String::new()
+    };
     let mut effective_auth = BTreeMap::new();
     for source in &parsed.rules.sources {
         let key = rule_auth_key_secret(&source.name);
@@ -5006,6 +5149,7 @@ pub async fn import_config(
     // silently stripped by sanitization.
     let mut validation = parsed.clone();
     validation.storage.clickhouse.password = effective_password.clone();
+    validation.ai.api_key = effective_ai_key.clone();
     for source in &mut validation.rules.sources {
         source.auth_key = effective_auth.get(&source.name).cloned().flatten();
     }
@@ -5014,6 +5158,7 @@ pub async fn import_config(
     }
     let mut candidate = sanitized_config(&validation);
     candidate.storage.clickhouse.password = effective_password;
+    candidate.ai.api_key = effective_ai_key;
     for source in &mut candidate.rules.sources {
         source.auth_key = effective_auth.get(&source.name).cloned().flatten();
     }
@@ -5358,9 +5503,173 @@ mod tests {
     #[test]
     fn supported_secret_keys_are_whitelisted() {
         assert!(is_supported_secret_key(SECRET_CLICKHOUSE_PASSWORD));
+        assert!(is_supported_secret_key(SECRET_AI_API_KEY));
         assert!(is_supported_secret_key("rules.sources.et/open.auth_key"));
         assert!(!is_supported_secret_key("auth.password"));
         assert!(!is_supported_secret_key("rules.sources..auth_key"));
+    }
+
+    #[test]
+    fn ai_patch_secret_mask_keep_set_clear_and_export() {
+        let (mut config, root) = temp_config("ai-patch");
+        let secret = "sk-ai-secret-value";
+
+        let mut actions = Vec::new();
+        let mut keys = Vec::new();
+        let set_patch = SettingsPatch {
+            ai_enabled: Some(true),
+            ai_base_url: Some(" https://api.example.test/v1 ".to_owned()),
+            ai_model: Some(" gpt-4o-mini ".to_owned()),
+            ai_timeout_secs: Some(30),
+            ai_max_output_tokens: Some(2048),
+            ai_api_key: Some(secret.to_owned()),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &set_patch, &mut actions, &mut keys).unwrap();
+        assert!(config.ai.enabled);
+        assert_eq!(config.ai.base_url, "https://api.example.test/v1");
+        assert_eq!(config.ai.model, "gpt-4o-mini");
+        assert_eq!(config.ai.timeout_secs, 30);
+        assert_eq!(config.ai.max_output_tokens, 2048);
+        assert_eq!(config.ai.api_key, secret);
+        assert_eq!(keys, vec![SECRET_AI_API_KEY.to_owned()]);
+        assert_eq!(
+            actions,
+            vec![SecretAction::Set {
+                key: SECRET_AI_API_KEY.to_owned(),
+                value: secret.to_owned(),
+            }]
+        );
+        config.validate().unwrap();
+
+        let debug_patch = format!("{set_patch:?}");
+        assert!(!debug_patch.contains(secret), "{debug_patch}");
+
+        let sanitized = sanitized_config(&config);
+        assert!(sanitized.ai.api_key.is_empty());
+        let sanitized_toml = sanitized_toml(&config).unwrap();
+        assert!(!sanitized_toml.contains(secret), "{sanitized_toml}");
+        assert!(
+            !sanitized_toml
+                .lines()
+                .any(|line| line.trim_start().starts_with("api_key")),
+            "{sanitized_toml}"
+        );
+        let exported = export_toml(&config, &keys).unwrap();
+        assert!(!exported.contains(secret), "{exported}");
+        assert!(exported.contains("api_key = \"***\""), "{exported}");
+        assert!(exported.contains("enabled = true"), "{exported}");
+        assert!(
+            exported.contains("base_url = \"https://api.example.test/v1\""),
+            "{exported}"
+        );
+        assert!(
+            Config::from_toml_str(&exported).unwrap().validate().is_ok(),
+            "{exported}"
+        );
+        let mut unsafe_url = config.clone();
+        unsafe_url.ai.enabled = false;
+        unsafe_url.ai.base_url = "https://user:pass@api.example.test/v1".to_owned();
+        let redacted_toml = crate::settings::sanitized_toml(&unsafe_url).unwrap();
+        assert!(!redacted_toml.contains("user:pass"), "{redacted_toml}");
+        assert!(
+            redacted_toml.contains("base_url = \"https://api.example.test/v1\""),
+            "{redacted_toml}"
+        );
+
+        // `***` keeps the stored value and plans no action.
+        let mut actions = Vec::new();
+        let keep_patch = SettingsPatch {
+            ai_api_key: Some(SECRET_MASK.to_owned()),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &keep_patch, &mut actions, &mut keys).unwrap();
+        assert_eq!(config.ai.api_key, secret);
+        assert_eq!(keys, vec![SECRET_AI_API_KEY.to_owned()]);
+        assert!(actions.is_empty());
+
+        // Empty string clears the value and retires the secret key.
+        let clear_patch = SettingsPatch {
+            ai_api_key: Some(String::new()),
+            ..SettingsPatch::default()
+        };
+        apply_patch(&mut config, &clear_patch, &mut actions, &mut keys).unwrap();
+        assert!(config.ai.api_key.is_empty());
+        assert!(keys.is_empty());
+        assert_eq!(
+            actions,
+            vec![SecretAction::Clear {
+                key: SECRET_AI_API_KEY.to_owned(),
+            }]
+        );
+        config.validate().unwrap();
+
+        // Inline export/import parsing recognizes ai.api_key masks.
+        let (_, ai_key, _) = inline_secret_values("[ai]\napi_key = \"***\"\n").unwrap();
+        assert_eq!(ai_key.as_deref(), Some(SECRET_MASK));
+
+        // Validation interaction: enabling AI requires a valid base URL and
+        // model; ranges are always enforced.
+        let mut invalid = Config::default();
+        let mut actions = Vec::new();
+        let mut keys = Vec::new();
+        apply_patch(
+            &mut invalid,
+            &SettingsPatch {
+                ai_enabled: Some(true),
+                ..SettingsPatch::default()
+            },
+            &mut actions,
+            &mut keys,
+        )
+        .unwrap();
+        let err = invalid.validate().unwrap_err().to_string();
+        assert!(err.contains("ai.base_url"), "{err}");
+        assert!(err.contains("ai.model"), "{err}");
+
+        let mut invalid_url = Config::default();
+        let mut actions = Vec::new();
+        let mut keys = Vec::new();
+        apply_patch(
+            &mut invalid_url,
+            &SettingsPatch {
+                ai_enabled: Some(true),
+                ai_base_url: Some("https://user:pass@api.example.test/v1".to_owned()),
+                ai_model: Some("m".to_owned()),
+                ..SettingsPatch::default()
+            },
+            &mut actions,
+            &mut keys,
+        )
+        .unwrap();
+        let err = invalid_url.validate().unwrap_err().to_string();
+        assert!(err.contains("ai.base_url"), "{err}");
+
+        for (patch, field) in [
+            (
+                SettingsPatch {
+                    ai_timeout_secs: Some(4),
+                    ..SettingsPatch::default()
+                },
+                "ai.timeout_secs",
+            ),
+            (
+                SettingsPatch {
+                    ai_max_output_tokens: Some(8193),
+                    ..SettingsPatch::default()
+                },
+                "ai.max_output_tokens",
+            ),
+        ] {
+            let mut range = Config::default();
+            let mut actions = Vec::new();
+            let mut keys = Vec::new();
+            apply_patch(&mut range, &patch, &mut actions, &mut keys).unwrap();
+            let err = range.validate().unwrap_err().to_string();
+            assert!(err.contains(field), "{err}");
+        }
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

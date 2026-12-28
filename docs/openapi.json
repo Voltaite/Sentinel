@@ -1281,6 +1281,548 @@
         ]
       }
     },
+    "/api/v1/alerts/{alert_id}/ai": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Current AI thread for one alert (viewer+ readable; validates the alert window, then reads the SQLite thread).",
+        "operationId": "get_ai_thread",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Optional alert lookup scope (consistent with GET /alerts/{alert_id})",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional alert lookup lower bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional alert lookup upper bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stored AI verdict and conversation thread",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertAiThreadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid alert id or query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this alert",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alert not found in the query window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite/ClickHouse read failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Delete the stored AI thread for one alert (analyst+).",
+        "operationId": "delete_ai_thread",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Optional alert lookup scope (consistent with GET /alerts/{alert_id})",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Optional alert lookup lower bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Optional alert lookup upper bound, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stored AI thread cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertAiClearResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid alert id or query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an analyst or admin may clear AI analysis",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alert not found in the query window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The alert already has an AI request in flight",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "SQLite write failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse unavailable or SQLite busy; retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/ai/analyze": {
+      "post": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Run the non-streaming first AI verdict for one alert (analyst+).",
+        "operationId": "analyze_alert_ai",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the alert lookup to one sensor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the alert ts, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the alert ts, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "First verdict stored and returned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertAiAnalyzeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid alert id or query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an analyst or admin may run AI analysis",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alert not found in the query window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The alert already has an AI request in flight",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "AI disabled/unconfigured, busy or upstream unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/alerts/{alert_id}/ai/messages": {
+      "post": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Ask a streaming follow-up question about an existing AI verdict (analyst+).",
+        "operationId": "ask_alert_ai",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the alert lookup to one sensor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the alert ts, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the alert ts, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlertAiAskRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "SSE stream: `delta` {\"text\"}, then one `done` {\"message\"} or `error` {\"error\"} event",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "400": {
+            "description": "Invalid alert id, query parameter or question",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only an analyst or admin may ask AI questions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Alert not found in the query window",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The alert already has an AI request in flight, or no verdict exists yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal failure",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "AI disabled/unconfigured, busy or upstream unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/alerts/{alert_id}/export": {
       "get": {
         "tags": [
@@ -8937,6 +9479,259 @@
           }
         }
       },
+      "AlertAiAnalyzeResponse": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/{alert_id}/ai/analyze` response.",
+        "required": [
+          "raw",
+          "message",
+          "context"
+        ],
+        "properties": {
+          "context": {
+            "description": "Exact context JSON sent to the provider."
+          },
+          "message": {
+            "$ref": "#/components/schemas/AlertAiMessage",
+            "description": "Stored verdict message row."
+          },
+          "raw": {
+            "type": "string",
+            "description": "Raw model output text."
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlertAiVerdict",
+                "description": "Parsed verdict, `null` when the raw output could not be parsed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "AlertAiAskRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/alerts/{alert_id}/ai/messages` body.",
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "Follow-up question (1..=4000 characters after trimming)."
+          }
+        }
+      },
+      "AlertAiClearResponse": {
+        "type": "object",
+        "description": "`DELETE /api/v1/alerts/{alert_id}/ai` response.",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of stored rows removed.",
+            "minimum": 0
+          }
+        }
+      },
+      "AlertAiMessage": {
+        "type": "object",
+        "description": "One AI conversation message returned by the API.",
+        "required": [
+          "id",
+          "alert_id",
+          "seq",
+          "kind",
+          "content",
+          "complete",
+          "created_at"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor user id, when known."
+          },
+          "actor_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Actor username joined from `users`, when known."
+          },
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as decimal text."
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "Whether generation finished."
+          },
+          "content": {
+            "type": "string",
+            "description": "Message text."
+          },
+          "context_json": {
+            "description": "Stored context JSON snapshot, when present."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "Creation time, RFC 3339."
+          },
+          "id": {
+            "type": "string",
+            "description": "Row UUID."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`verdict`, `question` or `answer`."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Model name, when known."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Sequence number within the alert thread."
+          }
+        }
+      },
+      "AlertAiThreadResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/alerts/{alert_id}/ai` response.",
+        "required": [
+          "alert_id",
+          "available",
+          "messages"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as decimal text."
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Whether AI analysis is enabled and `base_url`/`model` are configured."
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AlertAiMessage"
+            },
+            "description": "All messages for the alert (`verdict`, `question`, `answer`) in\nascending `seq` order."
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlertAiVerdictEntry",
+                "description": "Latest verdict entry, when one exists."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "AlertAiVerdict": {
+        "type": "object",
+        "description": "Validated first-verdict payload.\n\n`verdict` is the only mandatory field. Other fields whose JSON type is\nwrong are discarded (falling back to empty / 0), and accepted values are\nclamped/truncated to the documented bounds.",
+        "required": [
+          "verdict",
+          "confidence",
+          "summary",
+          "reasons",
+          "suggested_action",
+          "missing_context"
+        ],
+        "properties": {
+          "confidence": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Confidence in 0..=100 (clamped).",
+            "minimum": 0
+          },
+          "missing_context": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Missing context notes (at most 8, each at most 500 chars)."
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Supporting reasons (at most 8, each at most 500 chars)."
+          },
+          "suggested_action": {
+            "type": "string",
+            "description": "Suggested next check for the operator (not a triage state change)."
+          },
+          "summary": {
+            "type": "string",
+            "description": "Short conclusion summary (at most 1000 chars)."
+          },
+          "verdict": {
+            "type": "string",
+            "description": "`true_positive`, `false_positive` or `uncertain`."
+          }
+        }
+      },
+      "AlertAiVerdictEntry": {
+        "type": "object",
+        "description": "The latest stored verdict entry: raw model text plus its parsed verdict.",
+        "required": [
+          "message_id",
+          "raw",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Creation time, RFC 3339."
+          },
+          "message_id": {
+            "type": "string",
+            "description": "Stored verdict message row id."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Model name, when known."
+          },
+          "parsed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlertAiVerdict",
+                "description": "Parsed verdict, `null` when the raw text could not be parsed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "raw": {
+            "type": "string",
+            "description": "Raw model output text."
+          }
+        }
+      },
       "AlertBatchStateRequest": {
         "type": "object",
         "description": "`POST /api/v1/alerts/batch-state` body.",
@@ -15834,11 +16629,11 @@
         "properties": {
           "config_toml": {
             "type": "string",
-            "description": "Complete configuration TOML (snapshot from export). Bootstrap keys\n(`paths.*`, `server.*`, `storage.sqlite.*`, `suricata.*`, `doctor.*`)\nmust match the configuration file and are rejected when changed.\nInline `storage.clickhouse.password` and `rules.sources[].auth_key`\nfollow the same mask rules as `secrets`: `\"***\"` keeps the current\nvalue, `\"\"` clears it and anything else sets it."
+            "description": "Complete configuration TOML (snapshot from export). Bootstrap keys\n(`paths.*`, `server.*`, `storage.sqlite.*`, `suricata.*`, `doctor.*`)\nmust match the configuration file and are rejected when changed.\nInline `storage.clickhouse.password`, `ai.api_key` and\n`rules.sources[].auth_key` follow the same mask rules as `secrets`:\n`\"***\"` keeps the current value, `\"\"` clears it and anything else sets\nit."
           },
           "secrets": {
             "type": "object",
-            "description": "Write-only secret overrides/additions keyed by logical name, e.g.\n`storage.clickhouse.password` or `rules.sources.<name>.auth_key`.\n`\"***\"` keeps the current value, `\"\"` clears it, anything else sets it.",
+            "description": "Write-only secret overrides/additions keyed by logical name, e.g.\n`storage.clickhouse.password`, `ai.api_key` or\n`rules.sources.<name>.auth_key`.\n`\"***\"` keeps the current value, `\"\"` clears it, anything else sets it.",
             "additionalProperties": {
               "type": "string"
             },
@@ -15892,6 +16687,58 @@
         "type": "object",
         "description": "Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`.",
         "properties": {
+          "ai_api_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Write-only provider API key (`ai.api_key`). `\"***\"` keeps the stored\nvalue, `\"\"` clears it and any other value sets or replaces it. GET\nreturns only `\"***\"` when configured or `\"\"` otherwise and never the\nplaintext; the key is never stored in SQLite, versions, exports, diffs\nor generated files.",
+            "default": null
+          },
+          "ai_base_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ai.base_url`: OpenAI-compatible chat/completions prefix (including `/v1`).",
+            "default": null
+          },
+          "ai_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`ai.enabled`: allow alert detail AI analysis (off by default).",
+            "default": null
+          },
+          "ai_max_output_tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "`ai.max_output_tokens` (64..=8192).",
+            "default": null,
+            "minimum": 0
+          },
+          "ai_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ai.model`: provider model name.",
+            "default": null
+          },
+          "ai_timeout_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`ai.timeout_secs` (5..=600).",
+            "default": null,
+            "minimum": 0
+          },
           "anomaly_applayer_enabled": {
             "type": [
               "boolean",
@@ -16827,11 +17674,50 @@
           "anomaly_ignore_events",
           "anomaly_dedupe_window_secs",
           "anomaly_max_alerts_per_minute",
+          "ai_enabled",
+          "ai_base_url",
+          "ai_model",
+          "ai_timeout_secs",
+          "ai_max_output_tokens",
+          "ai_api_key",
+          "ai_api_key_configured",
           "drift",
           "drift_files",
           "needs_restart"
         ],
         "properties": {
+          "ai_api_key": {
+            "type": "string",
+            "description": "Write-only AI provider API key placeholder: `***` when configured,\n`\"\"` otherwise."
+          },
+          "ai_api_key_configured": {
+            "type": "boolean",
+            "description": "Whether a write-only AI provider API key is configured."
+          },
+          "ai_base_url": {
+            "type": "string",
+            "description": "OpenAI-compatible chat/completions prefix (including `/v1`)."
+          },
+          "ai_enabled": {
+            "type": "boolean",
+            "description": "Whether alert detail AI analysis is enabled."
+          },
+          "ai_max_output_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum output tokens requested from the provider.",
+            "minimum": 0
+          },
+          "ai_model": {
+            "type": "string",
+            "description": "Provider model name."
+          },
+          "ai_timeout_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Provider request timeout in seconds.",
+            "minimum": 0
+          },
           "anomaly_applayer_enabled": {
             "type": "boolean",
             "description": "Accept Suricata `applayer` anomaly events."

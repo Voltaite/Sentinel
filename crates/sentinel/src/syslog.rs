@@ -324,14 +324,60 @@ fn alert_ip(bytes: [u8; 16]) -> IpAddr {
     }
 }
 
+/// Alert fields needed by suppression matching.
+///
+/// Shared by the syslog forwarder (from [`AlertRow`]) and the alert AI context
+/// builder (from the API alert row plus its raw EVE line) so both use exactly
+/// the same `matches_kind` and time-window semantics.
+#[derive(Debug, Clone)]
+pub(crate) struct SuppressionTarget<'a> {
+    pub(crate) ts: DateTime<Utc>,
+    pub(crate) category: &'a str,
+    pub(crate) signature: &'a str,
+    pub(crate) signature_id: u32,
+    pub(crate) tags: &'a [String],
+    pub(crate) mitre_tactic_id: &'a str,
+    pub(crate) mitre_tactic_name: &'a str,
+    pub(crate) src_ip: IpAddr,
+    pub(crate) dst_ip: IpAddr,
+    pub(crate) dest_port: u16,
+    pub(crate) raw: &'a str,
+}
+
+impl<'a> SuppressionTarget<'a> {
+    fn from_alert(alert: &'a AlertRow) -> Self {
+        Self {
+            ts: alert.ts,
+            category: &alert.category,
+            signature: &alert.signature,
+            signature_id: alert.signature_id,
+            tags: &alert.tags,
+            mitre_tactic_id: &alert.mitre_tactic_id,
+            mitre_tactic_name: &alert.mitre_tactic_name,
+            src_ip: alert_ip(alert.src_ip),
+            dst_ip: alert_ip(alert.dest_ip),
+            dest_port: alert.dest_port,
+            raw: &alert.raw,
+        }
+    }
+}
+
+/// One active suppression that matched an alert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SuppressionMatch {
+    pub(crate) match_type: String,
+    pub(crate) match_value: String,
+    pub(crate) expires_at: Option<String>,
+}
+
 /// Domains Suricata/EVE attached to an alert row, normalized for exact match.
 ///
 /// Alert rows carry no dedicated domain column, so candidates come only from
 /// the raw EVE line when it has `dns.queries[].rrname`, legacy `dns.rrname`,
 /// `tls.sni` or `http.hostname`. An alert without any of those has no domain
 /// and never matches a `domain` suppression.
-fn alert_domains(alert: &AlertRow) -> Vec<String> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&alert.raw) else {
+fn alert_domains(raw: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
         return Vec::new();
     };
     let mut raw = Vec::new();
@@ -357,8 +403,11 @@ fn alert_domains(alert: &AlertRow) -> Vec<String> {
 
 #[derive(Debug, Clone)]
 struct SuppressionRule {
+    match_type: String,
+    match_value: String,
     kind: SuppressionKind,
     expires_at: Option<DateTime<Utc>>,
+    expires_at_text: Option<String>,
     weekday_mask: u8,
     start_minute: Option<u16>,
     end_minute: Option<u16>,
@@ -367,40 +416,46 @@ struct SuppressionRule {
 impl SuppressionRule {
     #[cfg(test)]
     fn matches(&self, alert: &AlertRow, now: DateTime<Utc>, timezone: Tz) -> bool {
-        if !self.applicable(alert, now, timezone) {
+        let target = SuppressionTarget::from_alert(alert);
+        if !self.applicable(&target, now, timezone) {
             return false;
         }
         let mut domains = None;
-        self.matches_kind(alert, &mut domains)
+        self.matches_kind(&target, &mut domains)
     }
 
-    fn applicable(&self, alert: &AlertRow, now: DateTime<Utc>, timezone: Tz) -> bool {
+    fn applicable(&self, target: &SuppressionTarget<'_>, now: DateTime<Utc>, timezone: Tz) -> bool {
         if self.expires_at.is_some_and(|expires| expires <= now) {
             return false;
         }
-        self.matches_window(alert.ts, timezone)
+        self.matches_window(target.ts, timezone)
     }
 
     /// Match the rule kind. `domains` caches the alert's raw-EVE domain
     /// candidates across every domain rule in one `is_suppressed` call, so
     /// the raw JSON line is parsed at most once per alert.
-    fn matches_kind(&self, alert: &AlertRow, domains: &mut Option<Vec<String>>) -> bool {
+    fn matches_kind(
+        &self,
+        target: &SuppressionTarget<'_>,
+        domains: &mut Option<Vec<String>>,
+    ) -> bool {
         match &self.kind {
-            SuppressionKind::Category(value) => alert.category == *value,
-            SuppressionKind::Tag(value) => alert.tags.iter().any(|tag| tag == value),
+            SuppressionKind::Category(value) => target.category == value.as_str(),
+            SuppressionKind::Tag(value) => target.tags.iter().any(|tag| tag == value),
             SuppressionKind::MitreTactic(value) => {
-                alert.mitre_tactic_id == *value || alert.mitre_tactic_name == *value
+                target.mitre_tactic_id == value.as_str()
+                    || target.mitre_tactic_name == value.as_str()
             }
-            SuppressionKind::SignatureId(id) => alert.signature_id == *id,
-            SuppressionKind::Signature(value) => alert.signature == *value,
-            SuppressionKind::SrcIp(ip) => alert_ip(alert.src_ip) == *ip,
-            SuppressionKind::DstIp(ip) => alert_ip(alert.dest_ip) == *ip,
+            SuppressionKind::SignatureId(id) => target.signature_id == *id,
+            SuppressionKind::Signature(value) => target.signature == value.as_str(),
+            SuppressionKind::SrcIp(ip) => target.src_ip == *ip,
+            SuppressionKind::DstIp(ip) => target.dst_ip == *ip,
             SuppressionKind::Cidr(cidr) => {
-                cidr.contains(alert_ip(alert.src_ip)) || cidr.contains(alert_ip(alert.dest_ip))
+                cidr.contains(target.src_ip) || cidr.contains(target.dst_ip)
             }
-            SuppressionKind::Port(port) => alert.dest_port == *port,
+            SuppressionKind::Port(port) => target.dest_port == *port,
             SuppressionKind::Domain(domain) => {
-                let candidates = domains.get_or_insert_with(|| alert_domains(alert));
+                let candidates = domains.get_or_insert_with(|| alert_domains(target.raw));
                 candidates.iter().any(|candidate| candidate == domain)
             }
         }
@@ -540,6 +595,7 @@ impl SuppressionFilter {
                             return None;
                         }
                     };
+                    let expires_at_text = expires_at.clone();
                     let expires_at = match expires_at {
                         None => None,
                         Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
@@ -554,8 +610,11 @@ impl SuppressionFilter {
                         },
                     };
                     Some(SuppressionRule {
+                        match_type,
+                        match_value,
                         kind,
                         expires_at,
+                        expires_at_text,
                         weekday_mask,
                         start_minute,
                         end_minute,
@@ -569,18 +628,67 @@ impl SuppressionFilter {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = rules;
         Ok(())
     }
+
+    /// All active rules matching `target` at `now`, newest-loaded order, at
+    /// most `limit` entries.
+    pub(crate) fn matching_rules(
+        &self,
+        target: &SuppressionTarget<'_>,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Vec<SuppressionMatch> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let rules = self
+            .rules
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut domains: Option<Vec<String>> = None;
+        let mut matches = Vec::new();
+        for rule in rules.iter() {
+            if rule.applicable(target, now, self.timezone)
+                && rule.matches_kind(target, &mut domains)
+            {
+                matches.push(SuppressionMatch {
+                    match_type: rule.match_type.clone(),
+                    match_value: rule.match_value.clone(),
+                    expires_at: rule.expires_at_text.clone(),
+                });
+                if matches.len() >= limit {
+                    break;
+                }
+            }
+        }
+        matches
+    }
+}
+
+/// Load active suppressions from `pool` and return those matching `target`.
+///
+/// Used by the AI alert context; failure to load rows is returned so callers
+/// can decide whether to degrade to an empty list.
+pub(crate) async fn matching_suppressions(
+    pool: SqlitePool,
+    timezone: &str,
+    target: &SuppressionTarget<'_>,
+    limit: usize,
+) -> Result<Vec<SuppressionMatch>, sqlx::Error> {
+    let filter = SuppressionFilter::load_with_timezone(pool, timezone).await?;
+    Ok(filter.matching_rules(target, Utc::now(), limit))
 }
 
 impl AlertFilter for SuppressionFilter {
     fn is_suppressed(&self, alert: &AlertRow) -> bool {
         let now = Utc::now();
+        let target = SuppressionTarget::from_alert(alert);
         let rules = self
             .rules
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut domains: Option<Vec<String>> = None;
         rules.iter().any(|rule| {
-            rule.applicable(alert, now, self.timezone) && rule.matches_kind(alert, &mut domains)
+            rule.applicable(&target, now, self.timezone) && rule.matches_kind(&target, &mut domains)
         })
     }
 }
@@ -1769,8 +1877,11 @@ mod tests {
 
     fn suppression_rule(kind: SuppressionKind) -> SuppressionRule {
         SuppressionRule {
+            match_type: String::new(),
+            match_value: String::new(),
             kind,
             expires_at: None,
+            expires_at_text: None,
             weekday_mask: SUPPRESSION_ALL_WEEKDAYS,
             start_minute: None,
             end_minute: None,
@@ -1793,8 +1904,11 @@ mod tests {
         let now = Utc::now();
         let utc_tz = tz("UTC");
         let rule = |kind: SuppressionKind, expires_at: Option<DateTime<Utc>>| SuppressionRule {
+            match_type: String::new(),
+            match_value: String::new(),
             kind,
             expires_at,
+            expires_at_text: None,
             weekday_mask: SUPPRESSION_ALL_WEEKDAYS,
             start_minute: None,
             end_minute: None,
@@ -1958,14 +2072,16 @@ mod tests {
         // share the parsed list rather than re-parsing raw EVE each time.
         let alias = suppression_rule(SuppressionKind::Domain("old.shape.example.test".to_owned()));
         let mut cache = None;
+        let old_target = SuppressionTarget::from_alert(&old_dns);
         assert!(
             suppression_rule(SuppressionKind::Domain("old.shape.example.test".to_owned()))
-                .matches_kind(&old_dns, &mut cache)
+                .matches_kind(&old_target, &mut cache)
         );
         assert!(cache.is_some());
         old_dns.raw = "{}".to_owned();
+        let old_target = SuppressionTarget::from_alert(&old_dns);
         assert!(
-            alias.matches_kind(&old_dns, &mut cache),
+            alias.matches_kind(&old_target, &mut cache),
             "a second domain rule reuses the cached domain list"
         );
         // Exact match only: subdomains do not match their parent.
@@ -2049,8 +2165,11 @@ mod tests {
         let mut alert = alert_row(1);
         let now = Utc::now();
         let rule = |mask: u8, start: Option<u16>, end: Option<u16>| SuppressionRule {
+            match_type: String::new(),
+            match_value: String::new(),
             kind: SuppressionKind::SignatureId(alert.signature_id),
             expires_at: None,
+            expires_at_text: None,
             weekday_mask: mask,
             start_minute: start,
             end_minute: end,
@@ -2197,6 +2316,12 @@ mod tests {
             .unwrap();
         let alert = alert_row(1);
         assert!(filter.is_suppressed(&alert), "valid src_ip rule matches");
+        let target = SuppressionTarget::from_alert(&alert);
+        let matched = filter.matching_rules(&target, Utc::now(), 10);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].match_type, "src_ip");
+        assert_eq!(matched[0].match_value, "192.0.2.10");
+        assert_eq!(matched[0].expires_at, None);
         let mut signature_only = alert.clone();
         signature_only.src_ip = std::net::Ipv4Addr::new(203, 0, 113, 77)
             .to_ipv6_mapped()

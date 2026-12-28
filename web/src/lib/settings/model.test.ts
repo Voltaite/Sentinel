@@ -2,7 +2,11 @@ import { describe, expect, it } from 'vitest';
 
 import { ApiError, type SettingsPatch, type SettingsSummary } from '../api/client';
 import {
+	AI_API_KEY_FIELD_KEY,
 	RULE_AUTH_KEY_INTENT_LABELS,
+	validateAiApiKeyDraft,
+	validateAiBaseUrl,
+	validateAiBaseUrlSafety,
 	canAccessSettings,
 	canManageTokens,
 	dirtyFieldsByGroup,
@@ -28,7 +32,7 @@ import {
 	validateRuleAuthKeyValue,
 	type SettingsDraft
 } from './model';
-import { settingKeyLabel } from './labels';
+import { configKeyLabel, settingKeyLabel } from './labels';
 
 function withRuleAuthKeyValues(
 	initial: SettingsDraft,
@@ -154,6 +158,13 @@ function makeSettings(overrides: Partial<Record<string, unknown>> = {}): Setting
 		anomaly_ignore_events: DEFAULT_ANOMALY_IGNORE_EVENTS,
 		anomaly_dedupe_window_secs: 300,
 		anomaly_max_alerts_per_minute: 20,
+		ai_enabled: false,
+		ai_base_url: '',
+		ai_model: '',
+		ai_timeout_secs: 60,
+		ai_max_output_tokens: 1024,
+		ai_api_key: '',
+		ai_api_key_configured: false,
 		applied_version: 3,
 		last_apply: {
 			version: 3,
@@ -258,6 +269,8 @@ describe('buildPatch', () => {
 			},
 			passwordMode: 'keep',
 			passwordValue: '',
+			aiApiKeyMode: 'keep',
+			aiApiKeyValue: '',
 			ruleAuthKeyValues: {},
 			ruleAuthKeyClear: {}
 		};
@@ -292,6 +305,8 @@ describe('buildPatch', () => {
 			},
 			passwordMode: 'keep',
 			passwordValue: '',
+			aiApiKeyMode: 'keep',
+			aiApiKeyValue: '',
 			ruleAuthKeyValues: {},
 			ruleAuthKeyClear: {}
 		};
@@ -317,6 +332,8 @@ describe('buildPatch', () => {
 			},
 			passwordMode: 'keep',
 			passwordValue: '',
+			aiApiKeyMode: 'keep',
+			aiApiKeyValue: '',
 			ruleAuthKeyValues: {},
 			ruleAuthKeyClear: {}
 		};
@@ -401,6 +418,8 @@ describe('dirtyFieldsByGroup', () => {
 			fields: { ...initial.fields, capture_promisc: true, syslog_enabled: true },
 			passwordMode: 'clear',
 			passwordValue: '',
+			aiApiKeyMode: 'keep',
+			aiApiKeyValue: '',
 			ruleAuthKeyValues: {},
 			ruleAuthKeyClear: {}
 		};
@@ -1129,6 +1148,8 @@ describe('additional local validation', () => {
 				fields: { ...initial.fields, pcap_per_flow_max_bytes: '2000000000' },
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1144,6 +1165,8 @@ describe('additional local validation', () => {
 				fields: { ...initial.fields, pcap_max_bytes: '100' },
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1161,6 +1184,8 @@ describe('additional local validation', () => {
 				fields: { ...initial.fields, pcap_mode: 'bogus' },
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1180,6 +1205,8 @@ describe('additional local validation', () => {
 				},
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1198,6 +1225,8 @@ describe('additional local validation', () => {
 				fields: { ...initial.fields, pcap_ring_file_bytes: '500000000' },
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1213,6 +1242,8 @@ describe('additional local validation', () => {
 				fields: { ...initial.fields, pcap_ring_max_files: '100' },
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1228,6 +1259,8 @@ describe('additional local validation', () => {
 				fields: { ...initial.fields, pcap_ring_budget_bytes: '4194304' },
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1249,6 +1282,8 @@ describe('additional local validation', () => {
 				},
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1273,6 +1308,8 @@ describe('additional local validation', () => {
 				},
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1295,6 +1332,8 @@ describe('additional local validation', () => {
 				},
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1314,6 +1353,8 @@ describe('additional local validation', () => {
 				},
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1330,6 +1371,8 @@ describe('additional local validation', () => {
 				},
 				passwordMode: 'keep',
 				passwordValue: '',
+				aiApiKeyMode: 'keep',
+				aiApiKeyValue: '',
 				ruleAuthKeyValues: {},
 				ruleAuthKeyClear: {}
 			},
@@ -1904,6 +1947,269 @@ describe('protocol anomaly settings', () => {
 				})
 			)
 		).toEqual({ anomaly_dedupe_window_secs: '必须在 0 到 86400 之间。' });
+	});
+});
+
+describe('AI analysis settings group', () => {
+	const aiKeys = [
+		'ai_enabled',
+		'ai_base_url',
+		'ai_model',
+		'ai_timeout_secs',
+		'ai_max_output_tokens'
+	] as const;
+
+	function draftWith(
+		initial: SettingsDraft,
+		fields: Partial<Record<string, string | boolean>>,
+		extra: Partial<SettingsDraft> = {}
+	): SettingsDraft {
+		return {
+			...initial,
+			fields: { ...initial.fields, ...fields } as SettingsDraft['fields'],
+			...extra
+		};
+	}
+
+	it('defines the AI group with labeled fields, defaults and billing help', () => {
+		const fields = fieldsForGroup('ai');
+		expect(fields.map((field) => field.key)).toEqual([...aiKeys]);
+		for (const field of fields) {
+			expect(field.configKey, field.key).toBe(`ai.${field.key.slice('ai_'.length)}`);
+			expect(field.label, field.key).toMatch(/[\u4e00-\u9fff]/);
+			expect(field.help, field.key).toBeTruthy();
+		}
+		expect(fields[1]?.help).toContain('计费');
+		expect(SETTINGS_FIELD_BY_KEY.ai_enabled).toMatchObject({
+			label: '启用 AI 研判',
+			kind: 'boolean'
+		});
+		expect(SETTINGS_FIELD_BY_KEY.ai_base_url.help).toContain('/v1');
+		expect(SETTINGS_FIELD_BY_KEY.ai_timeout_secs).toMatchObject({ min: 5, max: 600 });
+		expect(SETTINGS_FIELD_BY_KEY.ai_max_output_tokens).toMatchObject({ min: 64, max: 8192 });
+		const draft = settingsToDraft(makeSettings());
+		expect(draft.fields.ai_enabled).toBe(false);
+		expect(draft.fields.ai_base_url).toBe('');
+		expect(draft.fields.ai_model).toBe('');
+		expect(draft.fields.ai_timeout_secs).toBe('60');
+		expect(draft.fields.ai_max_output_tokens).toBe('1024');
+		expect(draft.aiApiKeyMode).toBe('keep');
+		expect(draft.aiApiKeyValue).toBe('');
+		expect(JSON.stringify(draft)).not.toContain('***');
+	});
+
+	it('builds typed AI patches and enforces backend ranges', () => {
+		const settings = makeSettings();
+		const initial = settingsToDraft(settings);
+		const valid = buildPatch(
+			initial,
+			draftWith(initial, {
+				ai_enabled: true,
+				ai_base_url: ' https://api.example.test/v1 ',
+				ai_model: ' gpt-test ',
+				ai_timeout_secs: '60',
+				ai_max_output_tokens: '2048'
+			}),
+			{ passwordConfigured: false }
+		);
+		expect(valid.errors).toEqual({});
+		expect(valid.patch).toEqual({
+			ai_enabled: true,
+			ai_base_url: 'https://api.example.test/v1',
+			ai_model: 'gpt-test',
+			ai_max_output_tokens: 2048
+		});
+		expect(dirtyFieldsByGroup(initial, draftWith(initial, {
+			ai_enabled: true,
+			ai_base_url: 'https://api.example.test/v1',
+			ai_model: 'gpt-test',
+			ai_timeout_secs: '60',
+			ai_max_output_tokens: '2048'
+		})).ai).toBe(4);
+
+		for (const [key, value, boundary] of [
+			['ai_timeout_secs', '4', '5'],
+			['ai_timeout_secs', '601', '600'],
+			['ai_max_output_tokens', '63', '64'],
+			['ai_max_output_tokens', '8193', '8192']
+		] as const) {
+			const result = buildPatch(initial, draftWith(initial, { [key]: value }), {
+				passwordConfigured: false
+			});
+			expect(result.errors[key], `${key}=${value}`).toContain(boundary);
+			expect((result.patch as Record<string, unknown>)[key]).toBeUndefined();
+		}
+	});
+
+	it('requires a valid base_url and model when AI is enabled, but allows blanks while disabled', () => {
+		const settings = makeSettings({
+			ai_base_url: 'https://api.example.test/v1',
+			ai_model: 'gpt-test'
+		});
+		const initial = settingsToDraft(settings);
+
+		const enabledBlank = buildPatch(
+			initial,
+			draftWith(initial, { ai_enabled: true, ai_base_url: '', ai_model: '' }),
+			{ passwordConfigured: false }
+		);
+		expect(enabledBlank.errors.ai_base_url).toBe('启用 AI 研判时模型服务地址不能为空。');
+		expect(enabledBlank.errors.ai_model).toBe('启用 AI 研判时模型名称不能为空。');
+
+		const disabledBlank = buildPatch(
+			initial,
+			draftWith(initial, { ai_enabled: false, ai_base_url: '', ai_model: '' }),
+			{ passwordConfigured: false }
+		);
+		expect(disabledBlank.errors).toEqual({});
+
+		const badUrl = buildPatch(
+			initial,
+			draftWith(initial, {
+				ai_enabled: true,
+				ai_base_url: 'https://user:pass@api.example.test/v1',
+				ai_model: 'm'
+			}),
+			{ passwordConfigured: false }
+		);
+		expect(badUrl.errors.ai_base_url).toContain('凭据');
+		expect(badUrl.patch.ai_base_url).toBeUndefined();
+	});
+
+	it('validates base_url rules the same way as the backend', () => {
+		expect(validateAiBaseUrl('https://api.example.test/v1')).toBeNull();
+		expect(validateAiBaseUrl('http://127.0.0.1:8080/v1')).toBeNull();
+		expect(validateAiBaseUrl('ftp://api.example.test/v1')).toContain('http://');
+		expect(validateAiBaseUrl('https://api.example.test/v1 a')).toContain('空白');
+		expect(validateAiBaseUrl('https://user@api.example.test/v1')).toContain('凭据');
+		expect(validateAiBaseUrl('https://api.example.test/v1?x=1')).toContain('查询参数');
+		expect(validateAiBaseUrl('https://api.example.test/v1#frag')).toContain('片段');
+		expect(validateAiBaseUrl('https:///v1')).toContain('主机名');
+		expect(validateAiBaseUrlSafety('not-a-url')).toBeNull();
+		expect(validateAiBaseUrlSafety('ftp://user@host/v1')).toContain('凭据');
+		expect(validateAiBaseUrlSafety('https://api.example.test/v1?x=1')).toContain('查询参数');
+		expect(validateAiBaseUrlSafety('https://api.example.test/v1#frag')).toContain('片段');
+	});
+
+	it('blocks userinfo, query and fragment even while AI is disabled', () => {
+		const settings = makeSettings({
+			ai_enabled: false,
+			ai_base_url: 'https://api.example.test/v1',
+			ai_model: 'gpt-test'
+		});
+		const initial = settingsToDraft(settings);
+		for (const [value, expected] of [
+			['https://user:pass@api.example.test/v1', '凭据'],
+			['https://api.example.test/v1?x=1', '查询参数'],
+			['https://api.example.test/v1#frag', '片段']
+		] as const) {
+			const result = buildPatch(initial, draftWith(initial, { ai_base_url: value }), {
+				passwordConfigured: false
+			});
+			expect(result.errors.ai_base_url, value).toContain(expected);
+			expect(result.patch.ai_base_url, value).toBeUndefined();
+			expect(dirtyFieldsByGroup(initial, draftWith(initial, { ai_base_url: value })).ai).toBe(1);
+		}
+	});
+
+	it('implements keep/set/clear semantics for the write-only AI API key', () => {
+		const configured = makeSettings({
+			ai_api_key: '***',
+			ai_api_key_configured: true
+		});
+		const initial = settingsToDraft(configured);
+		expect(JSON.stringify(initial)).not.toContain('***');
+		expect(initial.aiApiKeyMode).toBe('keep');
+		expect(initial.aiApiKeyValue).toBe('');
+		const keep = buildPatch(initial, initial, {
+			passwordConfigured: false,
+			aiApiKeyConfigured: true
+		});
+		expect(keep.patch).toEqual({});
+		expect(keep.changed).toEqual([]);
+		expect(Object.hasOwn(keep.patch, 'ai_api_key')).toBe(false);
+
+		const set = buildPatch(
+			initial,
+			draftWith(initial, {}, { aiApiKeyMode: 'set', aiApiKeyValue: 'sk-secret' }),
+			{ passwordConfigured: false, aiApiKeyConfigured: true }
+		);
+		expect(set.errors).toEqual({});
+		expect(set.patch.ai_api_key).toBe('sk-secret');
+		expect(set.changed).toEqual([AI_API_KEY_FIELD_KEY]);
+		expect(dirtyFieldsByGroup(initial, { ...initial, aiApiKeyMode: 'set', aiApiKeyValue: 'sk-secret' }).ai).toBe(1);
+
+		const clear = buildPatch(
+			initial,
+			draftWith(initial, {}, { aiApiKeyMode: 'clear', aiApiKeyValue: '' }),
+			{ passwordConfigured: false, aiApiKeyConfigured: true }
+		);
+		expect(clear.errors).toEqual({});
+		expect(clear.patch.ai_api_key).toBe('');
+
+		const invalid = [
+			{ draft: { aiApiKeyMode: 'set' as const, aiApiKeyValue: '' }, error: '请输入新的 API 密钥' },
+			{ draft: { aiApiKeyMode: 'set' as const, aiApiKeyValue: '***' }, error: '不能是 ***' },
+			{
+				draft: { aiApiKeyMode: 'set' as const, aiApiKeyValue: 'x'.repeat(4097) },
+				error: '4096'
+			}
+		];
+		for (const item of invalid) {
+			const result = buildPatch(
+				initial,
+				draftWith(initial, {}, item.draft),
+				{ passwordConfigured: false, aiApiKeyConfigured: false }
+			);
+			expect(result.errors[AI_API_KEY_FIELD_KEY], item.error).toContain(item.error);
+			expect(result.patch.ai_api_key).toBeUndefined();
+		}
+		const clearMissing = buildPatch(
+			initial,
+			draftWith(initial, {}, { aiApiKeyMode: 'clear', aiApiKeyValue: '' }),
+			{ passwordConfigured: false, aiApiKeyConfigured: false }
+		);
+		expect(clearMissing.errors[AI_API_KEY_FIELD_KEY]).toContain('未配置');
+		expect(validateAiApiKeyDraft({ aiApiKeyMode: 'set', aiApiKeyValue: 'k' }, true).value).toBe(
+			'k'
+		);
+	});
+
+	it('maps AI error fields and validation messages to Chinese', () => {
+		expect(settingsFieldKeyForError('ai.api_key')).toBe(AI_API_KEY_FIELD_KEY);
+		expect(settingsFieldKeyForError('ai_api_key')).toBe(AI_API_KEY_FIELD_KEY);
+		expect(settingsFieldKeyForError('ai.base_url')).toBe('ai_base_url');
+		expect(settingsFieldKeyForError('ai.timeout_secs')).toBe('ai_timeout_secs');
+		expect(configKeyLabel('ai')).toBe('AI 研判');
+		expect(configKeyLabel('ai.api_key')).toContain('密钥');
+		expect(
+			translateValidationDetail('ai.base_url: must start with http:// or https://')
+		).toContain('http:// 或 https://');
+		expect(
+			translateValidationDetail('ai.base_url: must not embed credentials; set ai.api_key instead')
+		).toBe('模型服务地址（Base URL）不能内嵌凭据；请改用 AI API 密钥字段。');
+		expect(
+			translateValidationDetail('ai.base_url: must not include a query string')
+		).toContain('查询参数');
+		expect(
+			translateValidationDetail('ai.model: must not be empty when ai.enabled is true')
+		).toBe('启用 AI 研判时模型名称不能为空。');
+		expect(
+			translateValidationDetail('ai.base_url: must not be empty when ai.enabled is true')
+		).toBe('启用 AI 研判时模型服务地址不能为空。');
+		expect(
+			translateValidationDetail('ai.timeout_secs: 4 must be between 5 and 600')
+		).toBe('模型请求超时（秒）必须在 5 到 600 之间。');
+		expect(
+			translateValidationDetail('ai.max_output_tokens: 63 must be between 64 and 8192')
+		).toBe('最大输出 Token 数必须在 64 到 8192 之间。');
+		expect(
+			errorFieldErrors(
+				new ApiError(400, 'invalid_argument', 'ai.api_key: must be at most 4096 characters', {
+					field: 'ai.api_key'
+				})
+			)
+		).toEqual({ ai_api_key: 'AI API 密钥长度不能超过 4096 个字符。' });
 	});
 });
 

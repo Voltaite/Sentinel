@@ -153,6 +153,10 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 - `[anomaly]`：协议异常告警接入，默认 `enabled = true`，7 个配置项及各层开关、
   忽略列表、去重/限速语义见 §2.11；所有 `anomaly.*` 字段均为重启生效
   （`needs_restart`），不支持热更新。
+- `[ai]`：告警详情 AI 研判（决策辅助），默认 `enabled = false`；字段为
+  `enabled`/`base_url`/`model`/`timeout_secs`/`max_output_tokens`（API Key 只走
+  密钥库 `ai.api_key`，不写 TOML），语义与排障见 §2.12；`ai.*` 为热生效配置，
+  apply 后无需重启。
 - `[ntp]`：`enabled`（默认 `true`）与 `servers`（默认
   `["ntp.aliyun.com","ntp.tencent.com","cn.pool.ntp.org","time.cloudflare.com"]`，
   最多 8 个，启用时至少 1 个；合法主机名/IPv4/IPv6 字面量，不接受端口、空格、
@@ -172,9 +176,10 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
 项保存后自动重启。
 
 1. **编辑与暂存**：按“采集与传感器 / 抓包提取 / 数据存储 / syslog 外发 /
-   GeoIP / 行为检测 / 协议异常 / 规则调度 / 认证安全”分组修改可编辑字段（行为检测分组含
+   GeoIP / 行为检测 / 协议异常 / AI 研判 / 规则调度 / 认证安全”分组修改可编辑字段（行为检测分组含
    27 个字段，默认关闭，见 §2.8；协议异常分组含 7 个字段，默认仅启用应用层
-   （decode/stream 默认关闭），见 §2.11；
+   （decode/stream 默认关闭），见 §2.11；AI 研判分组含 5 个普通字段与独立的
+   AI API 密钥三态只写控件，默认关闭，见 §2.12；
    NTP 字段为 `ntp_enabled`/`ntp_servers`，位于
    设置页“时间同步”标签页，可查看主机状态并显式下发，见 §2.7）；修改即时加入
    仅浏览器内存的待保存队列（不持久化、不立即发写请求），
@@ -186,7 +191,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    （`POST /settings/apply`，由保存管线自动调用）。响应 `applied_runtime` 列出
    已热生效的字段（`syslog.*`、部分 `pcap.*`：`retention_days`/`max_bytes`/
    `ring_budget_bytes`/`disk_high_watermark`/`per_flow_max_bytes`/
-   `extract_before_sec`/`extract_after_sec`，以及相对上次生效/基线发生变化的
+   `extract_before_sec`/`extract_after_sec`、发生变化的 `ai.*`，以及相对上次生效/基线发生变化的
    `ntp.enabled`/`ntp.servers`），`needs_restart` 中的字段需重启 `sentinel serve`
    （`pcap.mode`、`pcap.ring_file_bytes`、`pcap.ring_max_files`、`pcap.ring_dir`、
    `pcap.flows_dir`、`rules.sources`（含规则源访问密钥）、全部 `behavior.*` 27 个
@@ -209,7 +214,9 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
    不再暴露 `/api/v1/settings/versions*` 与 `/api/v1/settings/rollback`。
 3. **导入/导出**：`GET /settings/export` 导出当前生效配置的脱敏 TOML（`***`，
    响应不再含 `version` 字段）为只读即时操作；界面展示经清洗，复制/下载保留原始
-   上游地址（仅密钥脱敏）的既有语义不变，导出文件名不带版本号。导入校验通过并
+   上游地址（仅密钥脱敏）的既有语义不变，导出文件名不带版本号。已配置的
+   `storage.clickhouse.password`、`ai.api_key` 与规则源访问密钥导出为 `***`
+   （导入时 `***` 保持、空串清除），不导出明文。导入校验通过并
    确认后作为整份替换项入队（替换暂存
    字段），点击顶栏保存后执行 `POST /settings/import` 并自动 apply（需要重启时自动
    重启）；TOML 上限 256 KiB、secrets 上限 128 项。secrets 行使用 `名称=值`，支持
@@ -330,8 +337,9 @@ WebUI 的中文显示分两层，未命中都回退英文/原始值，不隐藏�
 #### 表结构与命中规则
 
 SQLite migration 0005（`crates/sentinel/migrations/sqlite/0005_signature_labels.sql`；
-当前迁移为 SQLite 0001–0009，共 20 张业务表，含 0008 的 `behavior_cooldowns`/
-`behavior_seen` 与 0009 的 `watchlist_groups`/`watchlist_targets`）新增：
+当前迁移为 SQLite 0001–0010，共 21 张业务表，含 0008 的 `behavior_cooldowns`/
+`behavior_seen`、0009 的 `watchlist_groups`/`watchlist_targets` 与 0010 的
+`alert_ai_messages`）新增：
 
 - `signature_labels(id, signature_id, signature, label_zh, source, created_at,
   updated_at)`，`UNIQUE(signature_id, signature)`；`source` 取 `seed`（内嵌种子）、
@@ -1087,7 +1095,8 @@ ClickHouse 表或迁移；目标/分组保存在 SQLite，命中统计与详情�
 ClickHouse。
 
 - **数据与迁移**：SQLite 迁移 `0009_watchlist.sql` 新增 `watchlist_groups` 与
-  `watchlist_targets` 两表（SQLite 迁移编号到 0009，共 20 张业务表）。`watchlist_groups`
+  `watchlist_targets` 两表；当前 SQLite 迁移编号到 0010（0010 新增
+  `alert_ai_messages`，见 §2.12），共 21 张业务表。`watchlist_groups`
   字段 `id`/`name`（大小写不敏感唯一）/`description`/`created_at`/`updated_at`；
   `watchlist_targets` 字段 `id`/`target_type`（`ip|cidr|port|domain`）/`value`
   （规范化值）/`name`/`note`/`group_id`（外键 `ON DELETE SET NULL`，删组不删目标）/
@@ -1414,6 +1423,53 @@ Suricata 8 EVE 配置要求与模板同步：
 用户界面说明见 `docs/USER.md` §2.1/§2.3/§7，架构位置见
 `docs/ARCHITECTURE.md` §3.2/§3.4/§4.1。
 
+### 2.12 告警详情 AI 研判（决策辅助）
+
+在告警详情抽屉中按需调用管理员配置的 OpenAI 兼容模型服务，给出结构化研判结论并支持追问。该功能**默认关闭**；结论仅供值班人员辅助判断，不会自动修改告警处置状态，也没有每日配额/自动重试。实现与接口见 `docs/ARCHITECTURE.md` §3.8/§4.8，用户操作见 `docs/USER.md` §2.4，关键取舍与限制见 `CONTEXT.md` 文末。SQLite 迁移 `0010_ai_analysis.sql` 新增 `alert_ai_messages` 保存按告警共享的线程（当前 SQLite 迁移为 `0001`–`0010`、共 21 张业务表）。
+
+配置（`[ai]`，示例见 `config/sentinel.example.toml`）：
+
+```toml
+[ai]
+enabled = false
+# OpenAI 兼容 chat/completions 前缀，需包含 /v1，例如 https://api.example.com/v1
+base_url = ""
+model = ""
+timeout_secs = 60        # 5..=600
+max_output_tokens = 1024 # 64..=8192
+```
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `ai.enabled` | `false` | 总开关；关闭时不发起外部请求，`available=false` 时抽屉不渲染历史内容，仅管理员显示未配置提示与“前往设置”链接 |
+| `ai.base_url` | `""` | 绝对 `http(s)://` 前缀，需含 `/v1`；实际请求 `{base_url}/chat/completions`；禁止内嵌 userinfo、query string、fragment；不跟随 HTTP 重定向 |
+| `ai.model` | `""` | 发送给模型服务的模型名；启用时不能为空 |
+| `ai.timeout_secs` | `60` | 单次请求（含响应体与 SSE 流读取）总超时 5..=600 秒 |
+| `ai.max_output_tokens` | `1024` | 上游 `max_tokens`，64..=8192；客户端输出字符安全上限为 `max_output_tokens * 8` |
+| `ai.api_key`（密钥库） | 未配置 | write-only 逻辑密钥，通过设置页“AI 研判”分组三态控件（保持不变/设置新密钥/清除）或 secret store 配置；**不要写入 `sentinel.toml`** |
+
+- **设置页与生效**：WebUI「设置 → 配置编辑 → AI 研判」分组含 5 个普通字段（`ai_enabled`/`ai_base_url`/`ai_model`/`ai_timeout_secs`/`ai_max_output_tokens`）与独立的「AI API 密钥」只写控件（`ai_api_key`/`ai_api_key_configured`；已配置只显示“已配置 API 密钥”，不回显）。本地校验 `base_url` 绝对 URL/禁止凭据/query/fragment 与区间。保存并 apply 后 `ai.*` 属于热生效字段，**无需重启** `sentinel serve`，新请求直接使用新配置。`GET /api/v1/settings` 与导出对已配置密钥只返回 `***`（导入时 `***` 保持、空串清除）；密钥不写入 SQLite 快照、日志、审计或错误响应。历史线程与上下文快照保留在 SQLite `alert_ai_messages`，刷新/重新打开抽屉仍可恢复；若 `ai.enabled=false` 或缺少 `base_url`/`model`（`available=false`），前端按设计不渲染历史内容，仅管理员看到未配置提示，修正配置并 apply 后恢复可见。
+- **请求方式与限制**：只用 `POST {base_url}/chat/completions`，请求体仅 `model`/`messages`/`max_tokens`/`stream`（不传 `temperature`/`response_format`/tool calling）；API Key 非空时作为 `Authorization: Bearer`；按 OpenAI 兼容 `choices[0].message.content`（非流式首次研判）与 SSE `choices[0].delta.content`（追问）解析。进程级全局并发上限 2，同一告警同时只允许一个在途请求（重复请求 409），等待全局槽超时也会 503；清空与在途互斥（在途时 409）；`ai.timeout_secs` 覆盖整个上游请求/响应体/流读取。
+- **上下文与数据出网（合规必读）**：首次研判会向 `base_url` 对应模型服务发送固定提示词与受限告警上下文 JSON，包括告警签名/分类/严重级别/五元组/国家与 ASN、资产名称/分组/关键级别、MITRE/tags/CVE、处置状态/备注/负责人用户名、近 1 小时关联告警的计数与紧凑样本、同传感器同签名近 7 天统计、匹配的抑制规则、行为或协议异常证据摘要；追问还会发送问题、历史问答与结论。**不发送原始 EVE、PCAP、时间线或 `pcap_ref`**。启用前管理员需评估外部云 API 的数据处理/合规要求；如不允许出网，可使用受控内网模型（`http://`/`https://`）并限制出向访问。`reqwest` 默认读取服务环境变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，经代理出网时代理同样可见上下文；systemd 部署如需代理应在 unit 环境配置。
+- **计费与配额**：Sentinel 不提供每日配额、月度预算或自动限流计费；每次点击「AI 研判」/「重新研判」或发送追问都会发起一次上游请求，可能按模型服务的 token 用量计费。并发 2、超时与 `max_output_tokens` 只是资源保护，不是费用上限。建议使用受控密钥/额度并向供应商设置预算告警。
+- **排障**：
+
+| 现象/错误 | 排查与处理 |
+|---|---|
+| 503“AI 研判尚未启用”/“配置不完整：缺少 base_url/model” | 管理员在设置页启用并填写 `base_url`/`model`，保存并 apply（无需重启）；`GET /settings` 返回 `ai_enabled`/`ai_base_url`/`ai_model` |
+| 503“AI 服务认证失败（上游 401/403）” | 检查 API Key 是否正确、是否被清除或已过期；在设置页 AI 研判分组重新设置新密钥并保存应用；上游响应体不会显示在错误中 |
+| 503“AI 服务暂时不可用（上游 429/408/5xx）”/“（网络错误）” | 检查上游服务状态、限流与额度、`base_url`/出网/防火墙与代理环境变量；稍后重试 |
+| 503“AI 服务响应超时” | 调大 `ai.timeout_secs`（5..=600，默认 60）；确认上游可达、未经过慢代理；流式回答期间总超时包含整个流读取 |
+| 503“AI 服务繁忙，请稍后重试”/409“该告警正在研判中” | 全局已有 2 个在途请求或同一告警已有在途请求；等待完成后重试，无需改配置 |
+| 409“该告警尚未完成首次 AI 研判，请先执行研判” | 该告警尚无 verdict 行；先点击「AI 研判」再追问；清空后同理 |
+| 404“告警不存在或不在查询窗口内” | 与 `GET /api/v1/alerts/{alert_id}` 同语义；核对告警 ID/`sensor_id`/`from`/`to` 窗口，404 检查发生在上游调用之前 |
+| 503“AI 服务响应格式错误，无法解析上游返回内容” | 确认供应商实现真正兼容 OpenAI `chat/completions`（返回 `choices[0].message.content` 或 SSE `delta.content`）；不兼容的 `response_format`/工具调用差异不在支持范围 |
+| 上游 404 或请求路径错误 | 检查 `ai.base_url` 是否包含 `/v1` 等供应商要求的前缀；实际请求为 `{base_url}/chat/completions` |
+| 线程数据增长 | `alert_ai_messages` 当前无自动清理/保留上限；可在抽屉/`DELETE /api/v1/alerts/{alert_id}/ai` 清空单告警线程，或后续通过维护窗口清理；结论中的上下文快照单份 ≤24 KiB |
+
+- **备份与导出**：备份包包含 active secret 明文（因此含 `ai.api_key`，目录/文件权限 0700/0600），备份介质必须访问受控且当前不加密；脱敏配置导出与 `GET /settings` 中密钥显示 `***`，不泄露明文。恢复后如需更换密钥，在设置页重新设置并保存应用。
+- **审计与日志**：`alert.ai.analyze`/`alert.ai.ask`/`alert.ai.clear` 记录操作者、告警 ID、结果与最小 details（模型/结论/耗时、问题字符数、删除行数），不含问题原文、回答、上下文、密钥或原始告警；审计与日志写入失败不影响主流程（best-effort；请求取消时由 guard 写 failure）。上游错误只保留映射后的中文分类/状态码。
+
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
@@ -1433,7 +1489,8 @@ Suricata 8 EVE 配置要求与模板同步：
   `trusted_proxies`，否则审计里是代理 IP。
 - 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用/角色
   更新/管理员重置口令、令牌创建/删除、设置操作、NTP 主机控制
-  `system.ntp_apply`/`system.ntp_resync`、资产/规则写、追踪清单写
+  `system.ntp_apply`/`system.ntp_resync`、资产/规则写、告警 AI 研判
+  `alert.ai.analyze`/`alert.ai.ask`/`alert.ai.clear`、追踪清单写
   `watchlist.target.create`/`watchlist.target.update`/`watchlist.target.delete`/
   `watchlist.target.import`/`watchlist.group.create`/`watchlist.group.update`/
   `watchlist.group.delete`、服务控制 `system.restart_sentinel`/`system.reload_suricata`
@@ -1496,8 +1553,9 @@ systemctl status sentinel.service
 - `/var/log/sentinel`（`paths.log_dir`）用于 Suricata 渲染配置与 `suricata -T`
   校验输出；`suricata-log/` 下的日志取决于 Suricata 配置。Sentinel 自身的结构化
   日志不写该目录，请以 journald 为准。
-- 日志中不会打印 ClickHouse 密码、规则源 `auth_key`、自定义 secret 值或 SQLite
-  内的口令哈希；但排障命令仍不要把 secret 拼进命令行参数。
+- 日志中不会打印 ClickHouse 密码、AI API 密钥（`ai.api_key`）、规则源 `auth_key`、
+  自定义 secret 值或 SQLite 内的口令哈希；AI 上游错误只记录分类/状态码，不记录
+  响应体、问题/回答或上下文；但排障命令仍不要把 secret 拼进命令行参数。
 
 ## 6. 备份与恢复
 
@@ -1518,8 +1576,8 @@ sudo /usr/lib/sentinel/scripts/backup.sh \
 ```
 
 备份包目录 `0700`、文件 `0600`，含 SQLite 一致性快照、脱敏配置导出、active
-secrets（**明文**）、ClickHouse 原生 `BACKUP` zip 与可选 PCAP，`manifest.json`
-记录全部哈希、行数/校验和及一致性模式。`backup verify <bundle>` 不需要配置文件。
+secrets（**明文**，含已配置的 ClickHouse 密码、`ai.api_key` 与规则源访问密钥）、
+ClickHouse 原生 `BACKUP` zip 与可选 PCAP，`manifest.json` 记录全部哈希、行数/校验和及一致性模式。`backup verify <bundle>` 不需要配置文件。备份介质需按密钥文件同等保护；当前备份不加密、不签名。
 
 ### 6.2 恢复
 
@@ -1628,7 +1686,10 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   `rules.emergingthreats.net`、`sslbl.abuse.ch`，以及 v2 导出需要的
   `urlhaus-api.abuse.ch`、`threatfox-api.abuse.ch`；Auth-Key 在
   <https://auth.abuse.ch/> 免费注册；若启用可选 IPsum 示例源还需访问
-  `raw.githubusercontent.com`）、syslog 收集端与 ClickHouse；NTP 同步需允许到
+  `raw.githubusercontent.com`）、syslog 收集端与 ClickHouse；启用 AI 研判后还需
+  允许 Sentinel 进程访问所配置 `ai.base_url` 的模型服务（HTTPS，或内网/本机模型的
+  HTTP）；`reqwest` 默认会读取进程环境变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/
+  `NO_PROXY`，经代理出网时需同时放通代理且代理可见发送的告警上下文；NTP 同步需允许到
   所选 NTP 服务器的 UDP 123 出向（默认列表见 §2.7；仅使用可信 NTP 源，因为经典
   NTP 无认证、可被欺骗）；不需要
   Sentinel 自身抓包权限（无 `CAP_NET_RAW`/`CAP_NET_ADMIN`）。注意 abuse.ch
@@ -1646,13 +1707,16 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   `0600`，可用 `SENTINEL_SECRET_DIR` 重定位）；待生效暂存在 `secrets/pending/`
   （apply 成功后才提交到 active）。只读回退可读 `$CREDENTIALS_DIRECTORY`。
 - secret 值**不写入** SQLite、内部应用快照、导出、日志或审计；只记录键名
-  与是否已配置。支持的 secret 键：`storage.clickhouse.password` 与规则源
-  `rules.sources.<name>.auth_key`（可在“设置 → 规则调度”的“规则源访问密钥”密码框 write-only
-  配置，或通过导入 `secrets`/secret store 写入；URL 中保留 `{auth_key}` 模板
+  与是否已配置（`GET /api/v1/settings` 与脱敏导出只返回 `***` 或 configured
+  标记，导入时 `***` 保持、空串清除）。支持的 secret 键：
+  `storage.clickhouse.password`、`ai.api_key` 与规则源
+  `rules.sources.<name>.auth_key`（可在“设置 → AI 研判”的 AI API 密钥三态控件
+  write-only 配置，或在“设置 → 规则调度”的“规则源访问密钥”密码框 write-only
+  配置，或通过导入 `secrets`/secret store 写入；规则源 URL 中保留 `{auth_key}` 模板
   字面，请求时内存展开；旧配置把 key 直接写进 URL（无占位符）时，展示/清洗会在
   URL 的 path/query 内以 `***` 替换该已配置字面值（带 `{auth_key}` 模板的 URL
-  原样保留），应迁移到占位符）。`rules.sources` 非热更新，apply 后需重启
-  `sentinel serve` 才生效。
+  原样保留），应迁移到占位符）。`ai.*` 热生效、apply 后无需重启；
+  `rules.sources` 非热更新，apply 后需重启 `sentinel serve` 才生效。
 - 备份包包含 active secret 明文（`0700`/`0600`），备份介质必须访问受控；备份
   当前不加密、不签名。
 - 不使用系统 keyring/Secret Service 作为主存储：无桌面 session bus、systemd
@@ -1766,6 +1830,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
 | Suricata 重启/EVE 断开 | `eve_connected` 变 false 后 consumer 会重建监听；恢复后看 `last_event_at` 与 `events_total` 是否前进。 |
 | 坏规则候选 | 更新失败会保留上一 `current` 并记录 `last_update.status=failed`；`sensor status` 报 `rule_reload_failed`，修复源后用 `rules update` 恢复或 `rules rollback`。 |
 | 服务被 kill/崩溃 | 重启服务；SQLite 自带 WAL 与 `integrity_check` 验证，已落 spool 批次会重放，新事件继续入库。 |
+| AI 研判失败 | 先看界面/API 错误文案（认证失败 401/403、429/5xx 暂时不可用、超时、配置不完整、繁忙/同告警在途 409）；核对 `ai.base_url` 是否含 `/v1` 且请求落到 `{base_url}/chat/completions`、模型名与 API Key、出网/代理（`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`）与上游服务状态；详见 §2.12。 |
 | NTP 下发失败/补偿失败/崩溃或重启中断 | 看 503 `host_control_failed` 的 helper 错误（`ntp_no_service`/`ntp_dir_missing`/`ntp_chrony_include_missing`/`ntp_write_failed`/`ntp_service_failed`）以及审计中的失败记录；500 `apply_failed` 时内部 `config_versions` rejected 行的 `status_message` 可含 `(host NTP rolled back)` 或 `(host NTP rollback failed)`（无对外版本 API）。恢复对齐见 §2.7：先用 `GET /api/v1/system/ntp/status` 与主机 drop-in 核对，再在“时间同步”标签页把“下发配置到主机”确认入队并点顶栏「保存」以强制重下当前生效配置；重试原失败目标需重新 PATCH/导入后再保存并应用（不要直接再次 settings/apply）。 |
 | 磁盘满或异常中断残留 | 清理 `/var/lib/sentinel/backups/clickhouse` 中残留的 `sentinel-backup-*`/`sentinel-restore-*`、目标旁的 `.restore-*` 临时文件，以及 PCAP `tmp/`；确认后再重跑备份/恢复。 |
 

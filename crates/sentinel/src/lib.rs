@@ -22,6 +22,8 @@
 //! - [`server`]: the HTTP API and the embedded WebUI.
 //! - [`service_control`]: root-side helper client and operation registry for
 //!   administrative service restarts and Suricata rule reloads.
+//! - [`ai`]: alert detail AI analysis (concurrency gate, provider client,
+//!   context assembly, prompts, verdict parsing and thread storage).
 //! - [`api`]: `/api/v1` routes, schemas and the OpenAPI document.
 //! - [`auth`]: local users, Argon2id passwords, sessions, API tokens, RBAC
 //!   and the audit trail.
@@ -30,6 +32,7 @@
 //! - [`backup`]: bundle backup, verification and restore (PLAN.md §11.3).
 //! - [`timefmt`]: human-readable CLI timestamps in Beijing time (UTC+8).
 
+pub mod ai;
 pub mod anomaly;
 pub mod api;
 pub mod auth;

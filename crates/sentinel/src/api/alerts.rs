@@ -1112,7 +1112,10 @@ fn apply_triage_summary(item: &mut AlertItem, summary: Option<&TriageSummary>) {
     }
 }
 
-async fn attach_triage_to_items(state: &AppState, items: &mut [AlertItem]) -> Result<(), ApiError> {
+pub(crate) async fn attach_triage_to_items(
+    state: &AppState,
+    items: &mut [AlertItem],
+) -> Result<(), ApiError> {
     if items.is_empty() {
         return Ok(());
     }
@@ -2013,7 +2016,7 @@ pub async fn related_alerts(
     Ok(Json(response))
 }
 
-async fn build_related(
+pub(crate) async fn build_related(
     state: &AppState,
     base: &AlertRow,
     window: u32,
@@ -2297,7 +2300,10 @@ fn state_response_from_row(
     })
 }
 
-async fn read_alert_state(state: &AppState, alert_id: u64) -> Result<AlertStateResponse, ApiError> {
+pub(crate) async fn read_alert_state(
+    state: &AppState,
+    alert_id: u64,
+) -> Result<AlertStateResponse, ApiError> {
     let alert_id_text = alert_id.to_string();
     let row = sqlx::query(
         "SELECT status, assignee_id, note, updated_at FROM alert_state WHERE alert_id = ?",
@@ -3164,7 +3170,7 @@ fn export_filename(alert_id: u64) -> String {
     format!("alert-{alert_id}.json")
 }
 
-async fn fetch_alert_raw(state: &AppState, base: &AlertRow) -> Result<String, ApiError> {
+pub(crate) async fn fetch_alert_raw(state: &AppState, base: &AlertRow) -> Result<String, ApiError> {
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct RawRow {
         raw: String,
@@ -3605,7 +3611,7 @@ fn redact_json_value(value: &mut serde_json::Value) -> bool {
 /// payloads and header-style lines. Unparseable raw data is omitted rather
 /// than risk exposing unredacted content; opaque encoded payloads cannot be
 /// decoded and are not claimed to be redacted.
-fn sanitize_raw_eve(raw: &str) -> String {
+pub(crate) fn sanitize_raw_eve(raw: &str) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
