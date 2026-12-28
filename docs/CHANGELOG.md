@@ -78,7 +78,7 @@ CDN/泛解析随机子域、每流 1+1 包的扫描重试、同源同端口多�
     `skipped_cooldown`，加载失败 warn 回退空集，发送循环 `in_cooldown` 保留兜底；
     `analyze_scan` 使用 scan 专用上限并按 score 降序、dedup_key 升序确定性排序。
     限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，总和
-    超 2,000 时仍可能截断）；60 秒窗口/300 秒轮次/`max_alerts_per_run`（默认 20，
+    超 2,000 时仍可能截断）；60 秒窗口/300 秒轮次/`max_alerts_per_run`（默认 100，
     最高 200）/deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤+兜底。
   - 不新增配置键（`[behavior]` 仍 27 项，旧配置/设置快照兼容）；后端/表结构/
     OpenAPI 与前端未改（`web/src/lib/alerts/behavior.ts` 对未知证据键按忽略处理，
@@ -129,7 +129,7 @@ CDN/泛解析随机子域、每流 1+1 包的扫描重试、同源同端口多�
   `source_destinations` 当前前端证据区不展示，仅 raw/导出可见。
 - scan 候选上限 2,000 有界（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，总和
   超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、`max_alerts_per_run`
-  （默认 20，最高 200）与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤与
+  （默认 100，最高 200）与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤与
   发送循环兜底两部分。
 
 **测试与门禁**
@@ -141,6 +141,13 @@ CDN/泛解析随机子域、每流 1+1 包的扫描重试、同源同端口多�
   --ignored --test-threads=1` **21 passed**；`protocol_anomaly -- --ignored`
   **1 passed**。ClickHouse 用例使用 `TestDatabaseGuard` 临时库
   `sentinel_behavior_it_*`，跑后已清理无残留，未触碰生产 `sentinel` 库。
+
+### 行为检测单轮告警上限默认值调整为 100（2026-12-28）
+
+- `behavior.max_alerts_per_run` 默认值由 20 提到 100，与 44.160 生效配置对齐；
+  示例配置 `config/sentinel.example.toml` 同步；校验范围仍 1..=200，按评分截断与
+  `deferred`/冷却语义不变；测试计数不变（`cargo test --workspace` 1069 passed /
+  0 failed / 55 ignored，`behavior_detection` ignored 21 passed）。
 
 ### 行为检测：DNS 隧道仅检测内网与手工资产源（2026-12-26）
 

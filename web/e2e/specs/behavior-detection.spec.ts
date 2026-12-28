@@ -179,7 +179,7 @@ const BEHAVIOR_FIELDS: readonly BehaviorField[] = [
 		key: 'behavior_max_alerts_per_run',
 		label: '单次分析最多告警数',
 		kind: 'text',
-		value: '20'
+		value: '100'
 	},
 	{
 		key: 'behavior_beacon_enabled',

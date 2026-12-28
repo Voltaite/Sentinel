@@ -312,7 +312,7 @@ cooldown_secs = 21600
 # 单次 ClickHouse 查询超时（毫秒，1000..60000）。
 query_timeout_ms = 10000
 # 单轮最多输出的行为告警数量（1..200），按评分从高到低取。
-max_alerts_per_run = 20
+max_alerts_per_run = 100
 # 周期信标模型开关与最小连接数、最大间隔抖动（标准差/均值）。
 beacon_enabled = true
 beacon_min_connections = 12

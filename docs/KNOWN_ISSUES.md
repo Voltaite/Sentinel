@@ -947,7 +947,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     查询对 `sni` ≤255、`tls_version` ≤64、`ja3`/`ja4`/`fingerprint` ≤128 的超长值
     视为缺失但连接计数保留；`normalize_new_domain` 拒绝控制字符、按字符数 ≤253；
     日志中截断后的状态/证据 key 做转义，避免控制字符注入。
-  - **单轮告警上限与顺延**：默认每轮最多 20 条（`max_alerts_per_run`，1–200），
+  - **单轮告警上限与顺延**：默认每轮最多 100 条（`max_alerts_per_run`，1–200），
     按评分从高到低取；超出上限的发现不写冷却、顺延下一轮重新评估。writer channel
     满或关闭时同样顺延剩余告警且不记录冷却，可能造成同一发现多轮重复候选（最终
     仍受同 `(sensor, model, dedup_key)` 冷却约束）。冷却仅在告警成功交给 writer
@@ -966,7 +966,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     计入 `skipped_cooldown`；加载失败只 warn 回退空集，发送循环 `in_cooldown`
     保留兜底。限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约
     1.4k，总和超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、
-    `max_alerts_per_run`（默认 20，最高 200）与 deferred 仍是覆盖瓶颈；
+    `max_alerts_per_run`（默认 100，最高 200）与 deferred 仍是覆盖瓶颈；
     `skipped_cooldown` 含前置过滤与发送循环兜底两部分。SQL 仍先 `LIMIT 2000` 再在
     Rust 侧过滤活跃冷却（未下推）：若合格候选总数或活跃冷却源超过 2,000，新扫描
     源仍可能被 SQL LIMIT 挤出（当前 44.160 观测候选峰值约 535/min、活跃 scan 冷却
@@ -977,7 +977,7 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     `(ports+hosts) DESC, flows DESC` 无最终 tie-break，2,000 边界候选由 ClickHouse
     决定，模型内部按 `dedup_key` 确定性排序。scan 高分 finding 占用全局每轮额度：
     按 score 降序且同分时 `model_order` 中 scan=1 优先于 beacon/dns_tunnel 等，大量
-    新扫描源时默认 20 条 `max_alerts_per_run` 可能都被 scan 占用，其它模型 finding
+    新扫描源时默认 100 条 `max_alerts_per_run` 仍可能被 scan 占用，其它模型 finding
     记为 deferred 下轮重评（当前现场每轮新增 scan 仅 1–12 条，暂不构成问题；后续
     可考虑每模型配额）。
   - **启发式与误报**：行为模型都是阈值/关键词启发式而非流量确认（新增模型同理：

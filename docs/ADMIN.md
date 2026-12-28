@@ -755,7 +755,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 | `lookback_secs` | `3600` | 300..=86400，每轮回看窗口（秒） |
 | `cooldown_secs` | `21600` | 60..=604800，同 `(sensor, model, dedup_key)` 冷却（秒） |
 | `query_timeout_ms` | `10000` | 1000..=60000，单条 ClickHouse 查询超时（毫秒；同时写入 SQL `max_execution_time`） |
-| `max_alerts_per_run` | `20` | 1..=200，单轮最多告警数（按评分从高到低，超出顺延下一轮） |
+| `max_alerts_per_run` | `100` | 1..=200，单轮最多告警数（按评分从高到低，超出顺延下一轮） |
 | `beacon_enabled` | `true` | 周期信标模型开关 |
 | `beacon_min_connections` | `12` | 4..=1000 |
 | `beacon_max_jitter` | `0.25` | 0.01..=1.0（间隔标准差/均值上限） |
@@ -947,7 +947,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `skipped_cooldown`；加载失败只 warn 回退空集，发送循环 `in_cooldown` 保留兜底。
   取舍/限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，
   总和超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、`max_alerts_per_run`
-  （默认 20、最高 200）与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤与
+  （默认 100、最高 200）与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤与
   发送循环兜底两部分。SQL 仍先 `LIMIT 2,000` 再在 Rust 侧过滤活跃冷却；若合格
   候选总数或活跃冷却源超过 2,000，新扫描源仍可能被 SQL LIMIT 挤出（当前 44.160
   观测候选峰值约 535/min、活跃 scan 冷却约 1.4k，2,000 留有 headroom；后续可把
@@ -957,7 +957,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   排序 `(ports+hosts) DESC, flows DESC` 无最终 tie-break，2,000 边界候选由
   ClickHouse 决定，模型内部按 `dedup_key` 确定性排序。scan 高分 finding 占用全局
   每轮额度：按 score 降序且同分时 `model_order` 中 scan=1 优先于 beacon/
-  dns_tunnel 等，大量新扫描源时默认 20 条 `max_alerts_per_run` 可能都被 scan 占用，
+  dns_tunnel 等，大量新扫描源时默认 100 条 `max_alerts_per_run` 仍可能被 scan 占用，
   其它模型 finding 记为 deferred 下轮重评（当前现场每轮新增 scan 仅 1–12 条，
   暂不构成问题；后续可考虑每模型配额）。
 - 新增未知威胁模型（`models.rs` / `queries.rs`）：
@@ -1022,7 +1022,7 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   按连接数/查询数（外传按 `bytes_toserver`）降序取 top-N，窗口候选超过上限时低频
   键可能漏检；种子被截断时未播种的旧键之后可能被当作新键告警。每模型 finding 仍
   截断 100（scan 例外，使用独立上限 2,000），每轮总告警上限沿用
-  `max_alerts_per_run`（默认 20，最高 200），冷却沿用
+  `max_alerts_per_run`（默认 100，最高 200），冷却沿用
   `cooldown_secs`（默认 6 小时），单轮内按 `(model, dedup_key)` 去重。
 - 状态与去重：复用 SQLite 迁移 `0008_behavior_detection.sql` 的
   `behavior_cooldowns` 与 `behavior_seen`（`behavior_seen` kind 现有 `host`、
