@@ -504,8 +504,8 @@
 			</div>
 		{:else if filteredLoading && !dashboard}
 			<div class="space-y-3" aria-busy="true">
-				<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
-					{#each [0, 1, 2, 3] as slot (slot)}
+				<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-5">
+					{#each [0, 1, 2, 3, 4] as slot (slot)}
 						<div
 							data-slot={slot}
 							class="h-24 animate-pulse border border-line bg-sunken"
@@ -769,8 +769,8 @@
 		{/if}
 	{:else if overviewLoading}
 		<div class="space-y-3" aria-busy="true">
-			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
-				{#each [0, 1, 2, 3] as slot (slot)}
+			<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-5">
+				{#each [0, 1, 2, 3, 4] as slot (slot)}
 					<div
 						data-slot={slot}
 						class="h-24 animate-pulse border border-line bg-sunken"

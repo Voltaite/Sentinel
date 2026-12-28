@@ -472,6 +472,11 @@ pub async fn serve(config: Config) -> Result<()> {
     } else {
         None
     };
+    let mut compromise_task = Some(tokio::spawn(crate::compromise::supervise(
+        Arc::clone(&store),
+        config.sensor.id.clone(),
+        stop_rx.clone(),
+    )));
     let mut rules_task = if config.rules.enabled {
         info!(
             target: "sentinel::server",
@@ -587,6 +592,23 @@ pub async fn serve(config: Config) -> Result<()> {
     }
     if let Some(pcap) = pcap {
         pcap.shutdown(crate::pcap::SHUTDOWN_TIMEOUT).await;
+    }
+    if let Some(task) = &mut compromise_task {
+        match timeout(BEHAVIOR_SHUTDOWN_TIMEOUT, &mut *task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!(
+                target: "sentinel::server",
+                "host-compromise task ended abnormally: {err}"
+            ),
+            Err(_) => {
+                warn!(
+                    target: "sentinel::server",
+                    "host-compromise task did not stop in time; aborting it"
+                );
+                task.abort();
+                let _ = task.await;
+            }
+        }
     }
     if let Some(mut task) = suppression_task {
         match timeout(Duration::from_secs(1), &mut task).await {

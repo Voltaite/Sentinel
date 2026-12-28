@@ -48,6 +48,7 @@
 		formatAlertEndpoints,
 		formatBytes,
 		formatFlowId,
+		hostCompromisedBannerText,
 		isUnspecifiedAddress,
 		mitreTacticLabel,
 		mitreTechniqueLabel,
@@ -692,6 +693,15 @@
 		</header>
 
 		<div class="min-h-0 flex-1 overflow-y-auto">
+			{#if detail.host_compromised}
+				<div
+					class="break-words border-b border-l-[3px] border-danger-line border-l-danger bg-danger-bg px-4 py-2 text-[12px] text-danger"
+					role="alert"
+					data-testid="alert-host-compromised-banner"
+				>
+					{hostCompromisedBannerText(detail)}
+				</div>
+			{/if}
 			{#if detailError}
 				<div
 					class="border-b border-l-[3px] border-warn-line border-l-warn bg-warn-bg px-4 py-2 text-[12px] text-warn"

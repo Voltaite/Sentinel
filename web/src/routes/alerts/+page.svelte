@@ -84,12 +84,14 @@
 	} from '$lib/alerts/group';
 	import {
 		EVENT_TYPE_LABELS,
+		HOST_COMPROMISED_HINT,
 		alertKey,
 		eventTypeLabel,
 		formatAlertEndpoints,
 		formatEventTime,
 		formatGroupEndpoints,
 		formatProtocolValue,
+		hostCompromisedBadge,
 		protocolLabel,
 		resolveTriageStatus,
 		severityBadge,
@@ -2191,6 +2193,19 @@
 								{#if columnPrefs.signature}
 									<div data-column="signature" class="min-w-0">
 										<div class="min-w-0 space-y-0.5">
+											{#if group.host_compromised}
+												<div
+													class="hidden min-w-0 flex-wrap items-center gap-1.5 md:flex"
+												>
+													<span
+														class="badge shrink-0 {hostCompromisedBadge().className}"
+														title={HOST_COMPROMISED_HINT}
+														data-testid="alert-group-host-compromised"
+													>
+														{hostCompromisedBadge().label}
+													</span>
+												</div>
+											{/if}
 											{#each group.rules as rule (groupRuleDisplay(rule).key)}
 												{@const ruleInfo = groupRuleDisplay(rule)}
 												<div
@@ -2301,6 +2316,15 @@
 									data-testid="alert-group-mobile-summary"
 									class="mt-1 flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink-3 md:hidden"
 								>
+									{#if group.host_compromised}
+										<span
+											class="badge shrink-0 {hostCompromisedBadge().className}"
+											title={HOST_COMPROMISED_HINT}
+											data-testid="alert-group-mobile-host-compromised"
+										>
+											{hostCompromisedBadge().label}
+										</span>
+									{/if}
 									{#if columnPrefs.time}
 										<span class="num" title={groupTimeTitle}>{latestText}</span>
 										{#if !groupTimeSame}
@@ -2568,6 +2592,15 @@
 																				>
 																					{severityBadge(alert.severity).label}
 																				</span>
+																				{#if alert.host_compromised}
+																					<span
+																						class="badge shrink-0 {hostCompromisedBadge().className}"
+																						title={HOST_COMPROMISED_HINT}
+																						data-testid="alert-host-compromised"
+																					>
+																						{hostCompromisedBadge().label}
+																					</span>
+																				{/if}
 																				<span class="num shrink-0 text-[11px] text-ink-2">
 																					{formatTimestamp(alert.ts)}
 																				</span>

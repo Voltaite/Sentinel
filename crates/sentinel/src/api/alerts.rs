@@ -205,6 +205,11 @@ pub struct AlertItem {
     pub criticality: String,
     /// PCAP reference; empty when no capture was extracted.
     pub pcap_ref: String,
+    /// True when this alert's linked flow (`same sensor_id` and `flow_id`) was
+    /// `established` or `closed` and at least one end matches an asset, and the
+    /// alert's current triage state is not `false_positive`. Persisted in
+    /// `compromised_alerts`; `false` on SSE items until refreshed.
+    pub host_compromised: bool,
     /// Persistent triage state: `open`, `acknowledged`, `closed` or
     /// `false_positive`; `None` when not enriched (e.g. SSE rows) or not
     /// applicable (detail/list handlers fill the effective state, default
@@ -528,6 +533,7 @@ impl AlertRow {
             asset_group: self.asset_group,
             criticality: self.criticality,
             pcap_ref: self.pcap_ref,
+            host_compromised: false,
             triage_status: None,
             assignee_id: None,
             triage_updated_at: None,
@@ -1349,6 +1355,7 @@ pub async fn list_alerts(
             "alert occurrence aggregate omitted some page keys; using conservative count 1"
         );
     }
+    super::compromise::attach_compromise_to_items(&state, &mut items).await?;
 
     Ok(Json(AlertListResponse { items, next_cursor }))
 }
@@ -1959,6 +1966,7 @@ pub async fn get_alert(
         })?;
     let mut item = row.into_item(&state.labels);
     attach_triage_to_items(&state, std::slice::from_mut(&mut item)).await?;
+    super::compromise::attach_compromise_to_items(&state, std::slice::from_mut(&mut item)).await?;
     Ok(Json(item))
 }
 
@@ -2129,6 +2137,17 @@ pub(crate) async fn build_related(
         truncated: t1 || t2 || t3 || t4,
     };
     attach_triage_to_related(state, &mut response).await?;
+    {
+        let mut slices: [&mut [AlertItem]; 5] = [
+            // One batch query covers the base alert and all four groups.
+            std::slice::from_mut(&mut response.base),
+            response.same_flow.as_mut_slice(),
+            response.same_five_tuple.as_mut_slice(),
+            response.same_src.as_mut_slice(),
+            response.same_dst.as_mut_slice(),
+        ];
+        super::compromise::attach_compromise_to_slices(state, &mut slices).await?;
+    }
     Ok(response)
 }
 
@@ -3039,6 +3058,11 @@ pub async fn export_alert(
         alert_item.triage_status = Some(state_body.status.clone());
         alert_item.assignee_id = state_body.assignee_id.clone();
         alert_item.triage_updated_at = state_body.updated_at.clone();
+        super::compromise::attach_compromise_to_items(
+            &state,
+            std::slice::from_mut(&mut alert_item),
+        )
+        .await?;
 
         Ok::<_, ApiError>(AlertExportReport {
             exported_at: rfc3339(Utc::now()),
@@ -5276,6 +5300,7 @@ mod tests {
             asset_group: String::new(),
             criticality: String::new(),
             pcap_ref: String::new(),
+            host_compromised: false,
             triage_status: Some("acknowledged".to_owned()),
             assignee_id: Some("u-1".to_owned()),
             triage_updated_at: Some("2026-12-16T03:05:00.000Z".to_owned()),

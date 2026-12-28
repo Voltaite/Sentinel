@@ -183,6 +183,8 @@ stage_clickhouse() {
             cargo test --workspace --test clickhouse_migrate -- --ignored
         run 'ClickHouse overview tests' \
             cargo test --workspace --test overview -- --ignored
+        run 'ClickHouse compromise tests' \
+            cargo test -p sentinel --test compromise -- --ignored
         run 'ClickHouse watchlist tests' \
             cargo test -p sentinel --test watchlist_clickhouse -- --ignored
         run 'ClickHouse protocol anomaly tests' \

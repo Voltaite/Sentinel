@@ -2,6 +2,75 @@
 
 ## 未发布
 
+### 主机失陷判定与提醒（2026-12-28）
+
+**背景**
+
+总览与告警处置需要自动识别疑似失陷主机：告警关联的流已实际建立连接（`established`/
+`closed`）且至少一端命中资产时，在总览展示去重资产数，并在告警分组行、原始告警行与
+详情抽屉给出红色强提醒。流数据仅保留 14 天，判定结果需要独立持久化，避免旧告警随流
+过期失去标记。
+
+**主要变化**
+
+- 数据层（`crates/sentinel/migrations/clickhouse/0004_compromised_alerts.sql`、
+  `store/clickhouse.rs`、`doctor.rs`）：新增 `compromised_alerts` 表（`ts`/`sensor_id`/
+  `alert_id`/`flow_id`/`flow_state`/`src_asset`/`dst_asset`/`detected_at`，`ReplacingMergeTree`
+  按 `(sensor_id, ts, alert_id)` 去重，TTL 180 天，`alert_id` bloom filter）；迁移登记为
+  0004，`doctor` 期望表清单更新为 11 张（含 `compromised_alerts`）。
+- 判定任务（`crates/sentinel/src/compromise/{mod,queries}.rs`）：新模块常驻启动（无配置
+  开关），每 60 秒滚动扫描最近 15 分钟；查询 `alerts` × `flows`（同 `sensor_id` +
+  `flow_id`，流仅取 `established`/`closed`，流窗口右扩 10 分钟，`flow_id != 0`，至少一端
+  资产非空）；首次启动或空表回填最近 14 天（按 1 天分块），重启从 `max(ts)` 起并夹取到
+  `now - 14 天`（长期故障的旧游标同样夹取）；去重先查块内已有 `alert_id` 再批量插入；
+  候选触到 50,000 上限时按 `(ts, alert_id)` keyset 续页；查询带服务端 `SETTINGS`
+  （执行时间/线程/结果行数）与客户端超时；失败只记 warn 且不推进游标。
+- 查询与接口（`crates/sentinel/src/api/compromise.rs`、`overview.rs`、`dashboard.rs`、
+  `alerts.rs`、`alert_groups.rs`、`stream.rs`、`api/mod.rs`）：
+  - `AlertOverview.compromised_hosts` 与 `Workbench.compromised_hosts`（当前窗口；
+    工作台叠加全部筛选条件）：成立判定涉及的资产去重数，误报不计；
+  - `AlertGroupItem.host_compromised`（当前筛选/窗口内组内存在成立判定告警）；
+  - `AlertItem.host_compromised`（列表/详情/关联/导出统一填充；SSE 新告警默认 `false`）；
+  - 误报排除沿用 `load_non_open_states` 的 5000 条截断口径；4 个新查询均带服务端
+    `max_execution_time`/`max_threads=2`/`max_result_rows=10000`。
+- 前端（`web/src/lib/alerts/format.ts`、`OverviewKpi.svelte`、`OverviewSeverity.svelte`、
+  `DashboardWorkbench.svelte`、`alerts/+page.svelte`、`AlertDrawer.svelte`、`dashboard/+page.svelte`）：
+  - 总览默认视图与带筛选工作台 KPI 网格改为 `wide` 下 5 列，高危告警后新增第 5 张
+    「已失陷主机」卡（红色 accent、`formatNumber(compromised_hosts)`、副文案
+    「告警关联流已建立 · 资产去重」，窗口内无告警时显示「窗口内无告警」，不可点击）；
+    两处加载骨架同步 5 列 5 占位；
+  - 告警分组行在签名列增加红色「主机已失陷」徽章（窄屏只在移动摘要显示一枚，避免重复），
+    展开后的原始告警行在级别徽章后增加同徽章；详情抽屉顶部新增 `role="alert"` 红色横幅
+    「主机已失陷 —— 该告警关联的流已建立（流状态：已建立/已关闭），涉及资产：…」；
+  - `web/src/app.css` 的 wide 断点注释同步为五卡描述。
+- 契约：`docs/openapi.json` 与 `web/src/lib/api/schema.ts` 增加新字段（无新路由、无 RBAC 变更）。
+- 文档：`docs/ARCHITECTURE.md`、`docs/ADMIN.md` §2.13、`docs/USER.md` §2/§3/§8、
+  `docs/KNOWN_ISSUES.md` §4.16、`CONTEXT.md` 文末新增章节。
+
+**测试与验证**
+
+- Rust：新增 `crates/sentinel/tests/compromise.rs`（带 ClickHouse、默认 ignore）覆盖
+  同一 `flow_id` 有 `new`+`established` 命中、仅 `new`/无流记录/`flow_id=0`/空资产不命中、
+  重复扫描与重启 clamp、落库后删流仍标记、误报剔除与恢复、`/overview`、`/dashboard`
+  （含筛选）、`/alerts/groups`、`/alerts/{id}`、`/related`、`/export` 与列表字段回读、
+  失败不推进游标与恢复；`clickhouse_migrate.rs` 同步 4 个迁移/11 张表。`scripts/ci.sh`
+  的 `stage_clickhouse` 纳入 compromise 测试。
+- 前端：`web/src/lib/alerts/format.test.ts` 新增徽章/横幅 helper 单测，组件静态契约测试
+  （`host-compromise.test.ts`、`layout.test.ts`、`alerts-groups.test.ts`）；fixture 补新字段。
+- E2E：更新 `responsive.spec.ts` 为 5 卡网格；新增 `host-compromise.spec.ts` 覆盖总览与
+  筛选工作台第 5 张卡、分组行/原始告警行徽章、窄屏单徽章与详情抽屉红色横幅；E2E
+  `global-setup` 预写 `compromised_alerts` 行保证断言不依赖后台扫描时序；全量 E2E 通过。
+
+**已知限制**
+
+- 判定是启发式（多数 TCP 告警在流建立后命中），命中面可能较大；不提供手动标记/解除，
+  可把误报告警标为 `false_positive` 剔除；误报排除最多 5000 条。
+- 流仅保留 14 天：更早的告警不可追溯；首次部署/清空表会回填 14 天；长连接在流窗口
+  （15 分钟回看 + 10 分钟余量）后才结束的告警会漏判；服务停机超过 14 天期间的流已过期。
+- `flow_id=0` 的行为/协议异常告警永不成立；资产改名/删除后仍按告警上的资产名快照计数；
+  SSE 中新到告警的 `host_compromised=false`，刷新后按实际显示。
+- 完整边界见 `docs/KNOWN_ISSUES.md` §4.16。
+
 ### 告警详情 AI 研判（决策辅助）（2026-12-28）
 
 **背景**

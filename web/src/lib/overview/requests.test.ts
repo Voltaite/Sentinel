@@ -48,6 +48,7 @@ const overviewPayload = {
 	alerts: {
 		total: 0,
 		high: 0,
+		compromised_hosts: 0,
 		pending: 0,
 		status_counts: [],
 		triage_truncated: false,

@@ -10000,7 +10000,8 @@
           "severity",
           "triage_status",
           "triage_counts",
-          "rules"
+          "rules",
+          "host_compromised"
         ],
         "properties": {
           "alert_count": {
@@ -10029,6 +10030,10 @@
             "type": "string",
             "description": "Earliest matching alert time, UTC, microsecond precision.",
             "example": "2026-12-14T03:04:05.123456Z"
+          },
+          "host_compromised": {
+            "type": "boolean",
+            "description": "True when at least one alert in this group has a persisted\nhost-compromise judgement (`host_compromised`) under the current\nfilters/window; `false_positive` alerts are excluded."
           },
           "last_ts": {
             "type": "string",
@@ -10476,7 +10481,8 @@
           "dst_asset",
           "asset_group",
           "criticality",
-          "pcap_ref"
+          "pcap_ref",
+          "host_compromised"
         ],
         "properties": {
           "action": {
@@ -10571,6 +10577,10 @@
             "type": "string",
             "description": "Suricata flow id, rendered as a decimal string because a flow id is a\nfull `u64` and JavaScript numbers lose precision above 2^53.",
             "example": "1234567890123456789"
+          },
+          "host_compromised": {
+            "type": "boolean",
+            "description": "True when this alert's linked flow (`same sensor_id` and `flow_id`) was\n`established` or `closed` and at least one end matches an asset, and the\nalert's current triage state is not `false_positive`. Persisted in\n`compromised_alerts`; `false` on SSE items until refreshed."
           },
           "mitre_tactic_id": {
             "type": "string",
@@ -10713,6 +10723,7 @@
         "required": [
           "total",
           "high",
+          "compromised_hosts",
           "pending",
           "status_counts",
           "triage_truncated",
@@ -10727,6 +10738,12 @@
           "sankey"
         ],
         "properties": {
+          "compromised_hosts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unique assets (hosts) with a host-compromise judgement in this window;\n`false_positive` alerts are excluded (same 5000-row capped state map as\nthe triage counts).",
+            "minimum": 0
+          },
           "high": {
             "type": "integer",
             "format": "int64",
@@ -20230,11 +20247,18 @@
         "required": [
           "total_alerts",
           "high_alerts",
+          "compromised_hosts",
           "pending_alerts",
           "status_counts",
           "triage_truncated"
         ],
         "properties": {
+          "compromised_hosts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unique assets (hosts) with a host-compromise judgement among alerts\nmatching the current filters and window; `false_positive` alerts are\nexcluded (same 5000-row capped state map as the triage counts).",
+            "minimum": 0
+          },
           "high_alerts": {
             "type": "integer",
             "format": "int64",

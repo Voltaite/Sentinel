@@ -12,6 +12,7 @@ import {
 	assertSafeTestDatabase,
 	dropTestDatabase,
 	insertAlert,
+	insertCompromisedAlert,
 	insertFlow,
 	insertPcapRow
 } from './ch';
@@ -531,7 +532,25 @@ export default async function globalSetup(): Promise<void> {
 			size: pcapBytes.length,
 			sha256: pcapSha256
 		});
-		log(`seeded ClickHouse alerts, flow and PCAP (${pcapPath})`);
+		// Deterministic host-compromise judgements for the seeded flow-backed
+		// alerts; the background task also scans the same rows after startup.
+		await insertCompromisedAlert(clickhouse, dbName, {
+			ts: highTs,
+			alertId: HIGH_ALERT.alertId,
+			flowId: HIGH_ALERT.flowId,
+			flowState: 'closed',
+			srcAsset: HIGH_ALERT.srcAsset,
+			dstAsset: HIGH_ALERT.dstAsset
+		});
+		await insertCompromisedAlert(clickhouse, dbName, {
+			ts: relatedTs,
+			alertId: RELATED_ALERT.alertId,
+			flowId: RELATED_ALERT.flowId,
+			flowState: 'closed',
+			srcAsset: HIGH_ALERT.srcAsset,
+			dstAsset: HIGH_ALERT.dstAsset
+		});
+		log(`seeded ClickHouse alerts, flow, PCAP (${pcapPath}) and compromised judgements`);
 
 		const authLog = path.join(authDir, 'serve.log');
 		const openLog = path.join(openDir, 'serve.log');

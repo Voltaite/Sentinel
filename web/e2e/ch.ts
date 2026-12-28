@@ -293,6 +293,79 @@ export async function insertFlow(
 	);
 }
 
+export interface SeedCompromised {
+	ts: Date;
+	alertId: string;
+	flowId: string;
+	flowState?: string;
+	srcAsset?: string;
+	dstAsset?: string;
+}
+
+/** Insert one persisted host-compromise judgement row. */
+export async function insertCompromisedAlert(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	hit: SeedCompromised
+): Promise<void> {
+	for (const [label, id] of [
+		['alert_id', hit.alertId],
+		['flow_id', hit.flowId]
+	] as const) {
+		if (!/^\d+$/.test(id)) throw new Error(`invalid ${label} ${JSON.stringify(id)}`);
+	}
+	const db = databaseIdentifier(database);
+	await chExec(
+		clickhouse,
+		`INSERT INTO ${db}.compromised_alerts ` +
+			'(ts, sensor_id, alert_id, flow_id, flow_state, src_asset, dst_asset) VALUES (' +
+			[
+				`toDateTime64(${sqlString(chTimestamp(hit.ts))}, 6, 'UTC')`,
+				sqlString('sensor-e2e'),
+				hit.alertId,
+				hit.flowId,
+				sqlString(hit.flowState ?? 'closed'),
+				sqlString(hit.srcAsset ?? ''),
+				sqlString(hit.dstAsset ?? '')
+			].join(', ') +
+			')'
+	);
+}
+
+/** Delete seeded host-compromise rows and wait until the mutation is visible to reads. */
+export async function deleteCompromisedAlerts(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	alertIds: string[]
+): Promise<void> {
+	if (alertIds.length === 0) return;
+	for (const id of alertIds) {
+		if (!/^\d+$/.test(id)) throw new Error(`invalid alert_id ${JSON.stringify(id)}`);
+	}
+	const db = databaseIdentifier(database);
+	const ids = alertIds.join(', ');
+	await chExec(
+		clickhouse,
+		`ALTER TABLE ${db}.compromised_alerts DELETE WHERE sensor_id = ${sqlString('sensor-e2e')} ` +
+			`AND alert_id IN (${ids})`
+	);
+	const deadline = Date.now() + 10_000;
+	let remaining = Number.NaN;
+	while (Date.now() < deadline) {
+		const body = await chExec(
+			clickhouse,
+			`SELECT count() FROM ${db}.compromised_alerts WHERE sensor_id = ${sqlString('sensor-e2e')} ` +
+				`AND alert_id IN (${ids})`
+		);
+		remaining = Number(body.trim());
+		if (remaining === 0) return;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	throw new Error(
+		`compromised alerts ${ids} still present after delete (count=${String(remaining)})`
+	);
+}
+
 export interface SeedDns {
 	ts: Date;
 	flowId?: string;

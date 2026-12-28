@@ -260,6 +260,16 @@ fn raw_row_binary() -> Vec<u8> {
     out
 }
 
+fn compromised_hits_header() -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_varint(2, &mut out);
+    write_string("sensor_id", &mut out);
+    write_string("alert_id", &mut out);
+    write_string("String", &mut out);
+    write_string("String", &mut out);
+    out
+}
+
 fn signature_history_row_binary() -> Vec<u8> {
     let mut out = Vec::new();
     encode_varint(2, &mut out);
@@ -382,6 +392,8 @@ impl FakeClickHouse {
                             "application/octet-stream",
                             &signature_history_row_binary(),
                         )
+                    } else if body.contains("FROM compromised_alerts") {
+                        http_response(200, "application/octet-stream", &compromised_hits_header())
                     } else if body.contains("SELECT ts, sensor_id, alert_id") {
                         if body.contains("ORDER BY ts DESC, alert_id DESC") {
                             http_response(200, "application/octet-stream", &alert_header())

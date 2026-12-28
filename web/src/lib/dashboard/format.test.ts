@@ -19,6 +19,7 @@ function makeWorkbench(overrides: Partial<DashboardWorkbench> = {}): DashboardWo
 	return {
 		total_alerts: 10,
 		high_alerts: 3,
+		compromised_hosts: 1,
 		pending_alerts: 6,
 		triage_truncated: false,
 		status_counts: [

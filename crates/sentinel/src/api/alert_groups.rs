@@ -178,6 +178,10 @@ pub struct AlertGroupItem {
     /// Rule breakdown ordered by `count` descending, then `signature_id`
     /// ascending (and `rule_source`, `signature` as deterministic tiebreaks).
     pub rules: Vec<AlertGroupRule>,
+    /// True when at least one alert in this group has a persisted
+    /// host-compromise judgement (`host_compromised`) under the current
+    /// filters/window; `false_positive` alerts are excluded.
+    pub host_compromised: bool,
 }
 
 /// `GET /api/v1/alerts/groups` response.
@@ -545,16 +549,16 @@ struct AlertEventRuleAggRow {
 /// Canonical display-form group key used to match API input and ClickHouse
 /// rows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AlertGroupIdentity {
-    sensor_id: String,
-    src_ip: String,
-    dst_ip: String,
-    dst_port: u16,
-    proto: String,
+pub(crate) struct AlertGroupIdentity {
+    pub(crate) sensor_id: String,
+    pub(crate) src_ip: String,
+    pub(crate) dst_ip: String,
+    pub(crate) dst_port: u16,
+    pub(crate) proto: String,
 }
 
 impl AlertGroupIdentity {
-    fn from_parts(
+    pub(crate) fn from_parts(
         sensor_id: &str,
         raw_src_ip: &str,
         raw_dst_ip: &str,
@@ -1054,7 +1058,7 @@ fn build_group_total_query(conditions: &[String]) -> String {
 }
 
 /// Add one conjunction matching any of `keys` (complete group identities).
-fn push_group_key_predicates(
+pub(crate) fn push_group_key_predicates(
     keys: &[AlertGroupIdentity],
     conditions: &mut Vec<String>,
     binds: &mut Vec<Bind>,
@@ -1564,6 +1568,7 @@ pub async fn list_alert_groups(
 
     let (non_open_states, non_open_truncated) =
         load_non_open_states(state.auth.pool(), MAX_GROUP_STATE_IDS).await?;
+    let false_positive_ids = super::compromise::false_positive_ids(&non_open_states);
     let mut counts_by_group = collect_group_triage_counts(
         &state,
         &conditions,
@@ -1572,6 +1577,26 @@ pub async fn list_alert_groups(
         &page_keys,
         non_open_states,
         non_open_truncated,
+    )
+    .await?;
+    let page_from = page_rows
+        .iter()
+        .map(|row| row.first_ts)
+        .min()
+        .expect("page_rows is not empty");
+    let page_to = page_rows
+        .iter()
+        .map(|row| row.last_ts)
+        .max()
+        .expect("page_rows is not empty");
+    let compromised_groups = super::compromise::compromised_group_keys(
+        &state,
+        &conditions,
+        &binds,
+        &page_keys,
+        page_from,
+        page_to,
+        &false_positive_ids,
     )
     .await?;
 
@@ -1597,6 +1622,7 @@ pub async fn list_alert_groups(
             triage_status,
             triage_counts: counts,
             rules,
+            host_compromised: compromised_groups.contains(key),
         });
     }
 

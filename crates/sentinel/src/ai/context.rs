@@ -859,6 +859,7 @@ mod tests {
             asset_group: String::new(),
             criticality: "medium".to_owned(),
             pcap_ref: String::new(),
+            host_compromised: false,
             triage_status: Some("open".to_owned()),
             assignee_id: None,
             triage_updated_at: None,

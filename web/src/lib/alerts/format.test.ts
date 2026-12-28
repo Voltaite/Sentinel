@@ -15,6 +15,10 @@ import {
 	formatFlowId,
 	formatGroupEndpoints,
 	formatProtocolValue,
+	HOST_COMPROMISED_HINT,
+	hostCompromisedAssets,
+	hostCompromisedBadge,
+	hostCompromisedBannerText,
 	isUnspecifiedAddress,
 	mitreTacticLabel,
 	mitreTechniqueLabel,
@@ -34,6 +38,27 @@ import {
 	triageNoticeLabel,
 	triageStatusMeta
 } from './format';
+
+describe('host compromise labels', () => {
+	it('returns the red badge label, classes and judgement hint', () => {
+		expect(hostCompromisedBadge()).toEqual({
+			label: '主机已失陷',
+			className: 'border border-danger-line bg-danger-bg text-danger'
+		});
+		expect(HOST_COMPROMISED_HINT).toContain('流已建立');
+		expect(HOST_COMPROMISED_HINT).toContain('误报');
+	});
+
+	it('lists only non-empty assets and formats the drawer banner', () => {
+		expect(hostCompromisedAssets({ src_asset: '', dst_asset: 'web' })).toBe('web');
+		expect(hostCompromisedAssets({ src_asset: 'app', dst_asset: '   ' })).toBe('app');
+		expect(hostCompromisedAssets({ src_asset: 'app', dst_asset: 'web' })).toBe('app / web');
+		expect(hostCompromisedAssets({ src_asset: '', dst_asset: '' })).toBe('—');
+		expect(hostCompromisedBannerText({ src_asset: 'app', dst_asset: 'web' })).toBe(
+			'主机已失陷 —— 该告警关联的流已建立（流状态：已建立/已关闭），涉及资产：app / web'
+		);
+	});
+});
 
 describe('alertKey', () => {
 	it('does not collide when an id contains colons', () => {

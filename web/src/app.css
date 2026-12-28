@@ -2,7 +2,7 @@
 
 /* static：内联 style 与 SVG 会直接引用 var(--color-*)，所有 token 都必须输出。 */
 @theme static {
-	/* 90rem = 1440px: four workbench cards at 1440/1920, 2x2 at 1366/1080. */
+	/* 90rem = 1440px: five workbench cards at >=1440, two columns from md (768px) to 1439px, one column below md. */
 	--breakpoint-wide: 90rem;
 
 	/* 机架顶栏：默认浅色（深色在下方 @media screen 的 dark 块覆盖） */

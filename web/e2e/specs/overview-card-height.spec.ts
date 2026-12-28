@@ -156,6 +156,7 @@ async function mockOverviewRecentHigh(page: Page, rows: RecentHighRow[]): Promis
 			throw new Error('overview response is missing alerts');
 		}
 		payload.alerts.recent_high = rows;
+		payload.alerts.compromised_hosts ??= 0;
 		await route.fulfill({ response, json: payload });
 	});
 }

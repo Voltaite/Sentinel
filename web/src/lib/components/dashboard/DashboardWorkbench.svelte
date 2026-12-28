@@ -15,7 +15,7 @@
 </script>
 
 <div class="space-y-2">
-	<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
+	<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-5">
 		<div class="relative overflow-hidden border border-line bg-surface p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-st-open" aria-hidden="true"></span>
 			<p class="text-[12px] leading-snug font-medium text-ink-3">待处理告警</p>
@@ -44,6 +44,21 @@
 			</p>
 			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
 				严重级别 · 占当前窗口 {formatPercent(highShare)}
+			</p>
+		</div>
+
+		<div class="relative overflow-hidden border border-line bg-surface p-3">
+			<span class="absolute inset-x-0 top-0 h-[3px] bg-danger" aria-hidden="true"></span>
+			<p class="text-[12px] leading-snug font-medium text-ink-3">已失陷主机</p>
+			<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
+				{formatNumber(workbench.compromised_hosts)}
+			</p>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
+				{#if workbench.total_alerts === 0}
+					窗口内无告警
+				{:else}
+					告警关联流已建立 · 资产去重
+				{/if}
 			</p>
 		</div>
 

@@ -1470,6 +1470,44 @@ max_output_tokens = 1024 # 64..=8192
 - **备份与导出**：备份包包含 active secret 明文（因此含 `ai.api_key`，目录/文件权限 0700/0600），备份介质必须访问受控且当前不加密；脱敏配置导出与 `GET /settings` 中密钥显示 `***`，不泄露明文。恢复后如需更换密钥，在设置页重新设置并保存应用。
 - **审计与日志**：`alert.ai.analyze`/`alert.ai.ask`/`alert.ai.clear` 记录操作者、告警 ID、结果与最小 details（模型/结论/耗时、问题字符数、删除行数），不含问题原文、回答、上下文、密钥或原始告警；审计与日志写入失败不影响主流程（best-effort；请求取消时由 guard 写 failure）。上游错误只保留映射后的中文分类/状态码。
 
+### 2.13 主机失陷判定与提醒
+
+`sentinel serve` 内置常驻主机失陷判定任务（无配置开关），在 ClickHouse 新表
+`compromised_alerts` 持久化判定结果，供总览 KPI、告警列表/详情/关联/导出与分组
+标记查询。实现见 `docs/ARCHITECTURE.md` §3.4/§4.9，用户界面见 `docs/USER.md`
+§2/§3，已知限制见 `docs/KNOWN_ISSUES.md` §4.16 与 `CONTEXT.md` 文末。
+
+- **判定口径**：告警关联流（同 `sensor_id` + `flow_id`）存在 `flow_state` 为
+  `established` 或 `closed` 的记录，且告警 `src_asset`/`dst_asset` 至少一端非空，
+  即判定成立；`new`/`rejected`/无流记录不算；`flow_id=0` 的行为/协议异常告警永远
+  不成立；当前处置状态为 `false_positive` 的告警不计入/不标记，改回其他状态后恢复。
+  两端都是资产时都计数，同一资产名按去重计一次。
+- **数据表（ClickHouse 迁移 0004）**：`compromised_alerts` 一行对应一条成立判定的
+  告警（`ts`、`sensor_id`、`alert_id`、`flow_id`、`flow_state`、`src_asset`、
+  `dst_asset`、`detected_at`），去重键 `(sensor_id, ts, alert_id)`，引擎
+  `ReplacingMergeTree(detected_at)`，`PARTITION BY toDate(ts)`，TTL 180 天（与
+  `alerts` 一致），`alert_id` 带 bloom filter。迁移登记为 `0004_compromised_alerts.sql`，
+  `doctor` 期望的 ClickHouse 表清单更新为 11 张（含 `compromised_alerts`）。
+- **任务周期与回填**：每 60 秒一轮，每轮从 `min(游标, now - 15 分钟)` 扫描到当前，
+  按 1 天分块；流查询窗口右边界比告警窗口多 10 分钟；首次启动或表为空时从
+  `now - 14 天` 回填，重启从表内 `max(ts)` 起扫，但 `None` 与已有游标都会夹取到
+  `now - 14 天`（`flows` 只保留 14 天，避免陈旧游标导致长回扫）；单块候选上限 50,000，
+  触顶时按 `(ts, alert_id)` keyset 续页；每块先查已有 `alert_id` 集合，只插入差额，
+  再由 `ReplacingMergeTree` 兜底。所有查询带服务端 `SETTINGS`（执行时间取
+  `operation_timeout_ms` 折算、`max_threads=2`、结果行数上限）与客户端超时；单轮
+  查询失败只记 warn 且不推进游标，下一轮继续；游标仅在整轮成功后更新为 `now`。
+- **误报与截断上限**：查询侧用 `load_non_open_states` 最近 5000 条非 `open` 状态
+  派生误报 `alert_id` 列表；超过 5000 条时沿用 `triage_truncated=true` 提示，极少数
+  更早的误报可能仍被计入/标记。告警列表/详情/关联的 `host_compromised` 以页面合并
+  后的 `triage_status` 精确排除 `false_positive`；SSE 新告警默认 `false`。
+- **查询开销**：总览/工作台各多一条计数查询，告警列表/详情/关联各多一条 `alert_id`
+  IN 查询（列表/关联按页批量一次），均受现有 `operation_timeout_ms` 与 API 超时保护；
+  `compromise_alerts` TTL 180 天，清空或从零部署会重新回填最近 14 天。
+- **排障**：任务日志 target 为 `sentinel::compromise`，仅在有新写入时 info、失败时
+  warn；可查 `SELECT count(), max(ts) FROM sentinel.compromised_alerts`。表缺失时任务
+  每轮 warn 并保持游标，`sentinel migrate`/`serve` 的 schema 迁移会创建该表。
+  不提供手动标记/解除或主机级状态接口。
+
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
