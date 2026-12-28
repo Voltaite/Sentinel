@@ -41,7 +41,7 @@ function sanitizeTechnicalText(text: string): string {
 
 function formatDisplayValue(fullKey: string, valueText: string): string {
 	const trimmed = valueText.trim();
-	if (/(?:^|\.)(?:auth_key|password)$/i.test(fullKey)) {
+	if (/(?:^|\.)(?:auth_key|password|api_key)$/i.test(fullKey)) {
 		return trimmed ? '"***"' : '';
 	}
 	const quoted = /^"([^"]*)"$/.exec(trimmed) ?? /^'([^']*)'$/.exec(trimmed);

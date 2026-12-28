@@ -37,6 +37,7 @@
 		validateNote,
 		validateSuppressionForm
 	} from '$lib/alerts/actions';
+	import AlertAiPanel from '$lib/components/alerts/AlertAiPanel.svelte';
 	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { sourceDisplayName } from '$lib/rules/format';
 	import { modalFocus } from '$lib/ui/dialog';
@@ -843,6 +844,9 @@
 					{/if}
 				</div>
 			</section>
+
+			<!-- AI analysis -->
+			<AlertAiPanel alert={detail} {canWrite} />
 
 			<!-- Summary fields -->
 			<section class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4">

@@ -699,7 +699,8 @@ v1.0 只做 syslog。
 - `audit_log`：操作人、动作、对象、前后值、时间。
 - `geoip_files`：路径、来源、版本、构建日期、SHA256。
 - `behavior_cooldowns` / `behavior_seen`：行为检测冷却与基线（迁移 0008）。
-- `watchlist_groups` / `watchlist_targets`：追踪清单分组与目标（迁移 0009；`UNIQUE(target_type, value)`、`group_id ON DELETE SET NULL`；SQLite 迁移到 0009，共 20 张业务表）。
+- `watchlist_groups` / `watchlist_targets`：追踪清单分组与目标（迁移 0009；`UNIQUE(target_type, value)`、`group_id ON DELETE SET NULL`）。
+- `alert_ai_messages`：告警详情 AI 研判线程（迁移 0010；`kind` 为 `verdict|question|answer`、`UNIQUE(alert_id, seq)`、`complete`、`context_json`/`model`、`actor_id` 外键 `ON DELETE SET NULL`；SQLite 迁移到 0010，共 21 张业务表）。
 
 ### 7.3 PCAP 文件
 

@@ -17,6 +17,8 @@ describe('sanitizeConfigTomlForDisplay', () => {
 			'interval_secs = 300',
 			'beacon_max_jitter = 0.25',
 			'scan_window_secs = 60',
+			'[ai]',
+			'api_key = "sk-should-be-masked"',
 			'[suricata]',
 			'config_path = "/etc/suricata/suricata.yaml"'
 		].join('\n');
@@ -32,6 +34,9 @@ describe('sanitizeConfigTomlForDisplay', () => {
 		expect(display).toContain('行为分析周期（秒） = 300');
 		expect(display).toContain('信标检测最大抖动比例 = 0.25');
 		expect(display).toContain('扫描检测时间窗口（秒） = 60');
+		expect(display).toContain('[AI 研判]');
+		expect(display).toContain('AI API 密钥 = "***"');
+		expect(display).not.toContain('sk-should-be-masked');
 		expect(display).toContain('[检测引擎（只读启动配置）]');
 		expect(display).toContain('检测引擎配置文件路径（只读启动配置） = "本地路径"');
 		for (const forbidden of [

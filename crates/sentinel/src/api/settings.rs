@@ -17,8 +17,8 @@ use utoipa::ToSchema;
 use crate::auth::{ClientIp, Principal};
 use crate::server::AppState;
 use crate::settings::{
-    self, ApplyOutcome, FileDrift, FileHash, SECRET_CLICKHOUSE_PASSWORD, SECRET_MASK,
-    SettingsError, SettingsImportRequest, SettingsPatch,
+    self, ApplyOutcome, FileDrift, FileHash, SECRET_AI_API_KEY, SECRET_CLICKHOUSE_PASSWORD,
+    SECRET_MASK, SettingsError, SettingsImportRequest, SettingsPatch,
 };
 
 use super::ApiError;
@@ -276,6 +276,21 @@ pub struct SettingsResponse {
     pub anomaly_dedupe_window_secs: u64,
     /// Maximum anomaly alerts per minute, `0` means unlimited.
     pub anomaly_max_alerts_per_minute: u32,
+    /// Whether alert detail AI analysis is enabled.
+    pub ai_enabled: bool,
+    /// OpenAI-compatible chat/completions prefix (including `/v1`).
+    pub ai_base_url: String,
+    /// Provider model name.
+    pub ai_model: String,
+    /// Provider request timeout in seconds.
+    pub ai_timeout_secs: u64,
+    /// Maximum output tokens requested from the provider.
+    pub ai_max_output_tokens: u32,
+    /// Write-only AI provider API key placeholder: `***` when configured,
+    /// `""` otherwise.
+    pub ai_api_key: String,
+    /// Whether a write-only AI provider API key is configured.
+    pub ai_api_key_configured: bool,
     /// Internal applied version number, used to verify save results.
     pub applied_version: Option<i64>,
     /// Whether any generated file drifted from its applied hash.
@@ -398,6 +413,10 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         .desired_secret_keys
         .iter()
         .any(|key| key == SECRET_CLICKHOUSE_PASSWORD);
+    let ai_api_key_configured = snapshot
+        .desired_secret_keys
+        .iter()
+        .any(|key| key == SECRET_AI_API_KEY);
     SettingsResponse {
         editable: true,
         note: "PATCH / PUT /api/v1/settings 保存配置更改，POST /api/v1/settings/apply 使更改生效；标为 needs_restart 的项需重启 serve。".to_owned(),
@@ -528,6 +547,17 @@ fn settings_response(snapshot: settings::SettingsSnapshot) -> SettingsResponse {
         anomaly_ignore_events: config.anomaly.ignore_events.clone(),
         anomaly_dedupe_window_secs: config.anomaly.dedupe_window_secs,
         anomaly_max_alerts_per_minute: config.anomaly.max_alerts_per_minute,
+        ai_enabled: config.ai.enabled,
+        ai_base_url: config.ai.base_url.clone(),
+        ai_model: config.ai.model.clone(),
+        ai_timeout_secs: config.ai.timeout_secs,
+        ai_max_output_tokens: config.ai.max_output_tokens,
+        ai_api_key: if ai_api_key_configured {
+            SECRET_MASK.to_owned()
+        } else {
+            String::new()
+        },
+        ai_api_key_configured,
         applied_version: snapshot.applied_version,
         drift: snapshot.drift.drift,
         drift_files: file_states(snapshot.drift.files),

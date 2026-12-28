@@ -153,6 +153,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/alerts/{alert_id}/ai": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Current AI thread for one alert (viewer+ readable; validates the alert window, then reads the SQLite thread). */
+        get: operations["get_ai_thread"];
+        put?: never;
+        post?: never;
+        /** Delete the stored AI thread for one alert (analyst+). */
+        delete: operations["delete_ai_thread"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/{alert_id}/ai/analyze": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run the non-streaming first AI verdict for one alert (analyst+). */
+        post: operations["analyze_alert_ai"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/alerts/{alert_id}/ai/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ask a streaming follow-up question about an existing AI verdict (analyst+). */
+        post: operations["ask_alert_ai"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/alerts/{alert_id}/export": {
         parameters: {
             query?: never;
@@ -1441,6 +1493,106 @@ export interface components {
             code: string;
             /** @description Human-readable explanation with the observed values. */
             message: string;
+        };
+        /** @description `POST /api/v1/alerts/{alert_id}/ai/analyze` response. */
+        AlertAiAnalyzeResponse: {
+            /** @description Exact context JSON sent to the provider. */
+            context: unknown;
+            /** @description Stored verdict message row. */
+            message: components["schemas"]["AlertAiMessage"];
+            /** @description Raw model output text. */
+            raw: string;
+            verdict?: components["schemas"]["AlertAiVerdict"] | null;
+        };
+        /** @description `POST /api/v1/alerts/{alert_id}/ai/messages` body. */
+        AlertAiAskRequest: {
+            /** @description Follow-up question (1..=4000 characters after trimming). */
+            question: string;
+        };
+        /** @description `DELETE /api/v1/alerts/{alert_id}/ai` response. */
+        AlertAiClearResponse: {
+            /**
+             * Format: int32
+             * @description Number of stored rows removed.
+             */
+            deleted: number;
+        };
+        /** @description One AI conversation message returned by the API. */
+        AlertAiMessage: {
+            /** @description Actor user id, when known. */
+            actor_id?: string | null;
+            /** @description Actor username joined from `users`, when known. */
+            actor_name?: string | null;
+            /** @description Alert id as decimal text. */
+            alert_id: string;
+            /** @description Whether generation finished. */
+            complete: boolean;
+            /** @description Message text. */
+            content: string;
+            /** @description Stored context JSON snapshot, when present. */
+            context_json?: unknown;
+            /** @description Creation time, RFC 3339. */
+            created_at: string;
+            /** @description Row UUID. */
+            id: string;
+            /** @description `verdict`, `question` or `answer`. */
+            kind: string;
+            /** @description Model name, when known. */
+            model?: string | null;
+            /**
+             * Format: int64
+             * @description Sequence number within the alert thread.
+             */
+            seq: number;
+        };
+        /** @description `GET /api/v1/alerts/{alert_id}/ai` response. */
+        AlertAiThreadResponse: {
+            /** @description Alert id as decimal text. */
+            alert_id: string;
+            /** @description Whether AI analysis is enabled and `base_url`/`model` are configured. */
+            available: boolean;
+            /**
+             * @description All messages for the alert (`verdict`, `question`, `answer`) in
+             *     ascending `seq` order.
+             */
+            messages: components["schemas"]["AlertAiMessage"][];
+            verdict?: components["schemas"]["AlertAiVerdictEntry"] | null;
+        };
+        /**
+         * @description Validated first-verdict payload.
+         *
+         *     `verdict` is the only mandatory field. Other fields whose JSON type is
+         *     wrong are discarded (falling back to empty / 0), and accepted values are
+         *     clamped/truncated to the documented bounds.
+         */
+        AlertAiVerdict: {
+            /**
+             * Format: int32
+             * @description Confidence in 0..=100 (clamped).
+             */
+            confidence: number;
+            /** @description Missing context notes (at most 8, each at most 500 chars). */
+            missing_context: string[];
+            /** @description Supporting reasons (at most 8, each at most 500 chars). */
+            reasons: string[];
+            /** @description Suggested next check for the operator (not a triage state change). */
+            suggested_action: string;
+            /** @description Short conclusion summary (at most 1000 chars). */
+            summary: string;
+            /** @description `true_positive`, `false_positive` or `uncertain`. */
+            verdict: string;
+        };
+        /** @description The latest stored verdict entry: raw model text plus its parsed verdict. */
+        AlertAiVerdictEntry: {
+            /** @description Creation time, RFC 3339. */
+            created_at: string;
+            /** @description Stored verdict message row id. */
+            message_id: string;
+            /** @description Model name, when known. */
+            model?: string | null;
+            parsed?: components["schemas"]["AlertAiVerdict"] | null;
+            /** @description Raw model output text. */
+            raw: string;
         };
         /** @description `POST /api/v1/alerts/batch-state` body. */
         AlertBatchStateRequest: {
@@ -4935,14 +5087,16 @@ export interface components {
              * @description Complete configuration TOML (snapshot from export). Bootstrap keys
              *     (`paths.*`, `server.*`, `storage.sqlite.*`, `suricata.*`, `doctor.*`)
              *     must match the configuration file and are rejected when changed.
-             *     Inline `storage.clickhouse.password` and `rules.sources[].auth_key`
-             *     follow the same mask rules as `secrets`: `"***"` keeps the current
-             *     value, `""` clears it and anything else sets it.
+             *     Inline `storage.clickhouse.password`, `ai.api_key` and
+             *     `rules.sources[].auth_key` follow the same mask rules as `secrets`:
+             *     `"***"` keeps the current value, `""` clears it and anything else sets
+             *     it.
              */
             config_toml: string;
             /**
              * @description Write-only secret overrides/additions keyed by logical name, e.g.
-             *     `storage.clickhouse.password` or `rules.sources.<name>.auth_key`.
+             *     `storage.clickhouse.password`, `ai.api_key` or
+             *     `rules.sources.<name>.auth_key`.
              *     `"***"` keeps the current value, `""` clears it, anything else sets it.
              */
             secrets?: {
@@ -4967,6 +5121,42 @@ export interface components {
         };
         /** @description Partial settings body accepted by `PATCH` and `PUT /api/v1/settings`. */
         SettingsPatch: {
+            /**
+             * @description Write-only provider API key (`ai.api_key`). `"***"` keeps the stored
+             *     value, `""` clears it and any other value sets or replaces it. GET
+             *     returns only `"***"` when configured or `""` otherwise and never the
+             *     plaintext; the key is never stored in SQLite, versions, exports, diffs
+             *     or generated files.
+             * @default null
+             */
+            ai_api_key: string | null;
+            /**
+             * @description `ai.base_url`: OpenAI-compatible chat/completions prefix (including `/v1`).
+             * @default null
+             */
+            ai_base_url: string | null;
+            /**
+             * @description `ai.enabled`: allow alert detail AI analysis (off by default).
+             * @default null
+             */
+            ai_enabled: boolean | null;
+            /**
+             * Format: int32
+             * @description `ai.max_output_tokens` (64..=8192).
+             * @default null
+             */
+            ai_max_output_tokens: number | null;
+            /**
+             * @description `ai.model`: provider model name.
+             * @default null
+             */
+            ai_model: string | null;
+            /**
+             * Format: int64
+             * @description `ai.timeout_secs` (5..=600).
+             * @default null
+             */
+            ai_timeout_secs: number | null;
             /**
              * @description `anomaly.applayer_enabled`.
              * @default null
@@ -5485,6 +5675,29 @@ export interface components {
          *     Secret fields are returned only as a `***` mask or a configured boolean.
          */
         SettingsResponse: {
+            /**
+             * @description Write-only AI provider API key placeholder: `***` when configured,
+             *     `""` otherwise.
+             */
+            ai_api_key: string;
+            /** @description Whether a write-only AI provider API key is configured. */
+            ai_api_key_configured: boolean;
+            /** @description OpenAI-compatible chat/completions prefix (including `/v1`). */
+            ai_base_url: string;
+            /** @description Whether alert detail AI analysis is enabled. */
+            ai_enabled: boolean;
+            /**
+             * Format: int32
+             * @description Maximum output tokens requested from the provider.
+             */
+            ai_max_output_tokens: number;
+            /** @description Provider model name. */
+            ai_model: string;
+            /**
+             * Format: int64
+             * @description Provider request timeout in seconds.
+             */
+            ai_timeout_secs: number;
             /** @description Accept Suricata `applayer` anomaly events. */
             anomaly_applayer_enabled: boolean;
             /** @description Accept Suricata `decode` anomaly events. */
@@ -7366,6 +7579,373 @@ export interface operations {
                 };
             };
             /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_ai_thread: {
+        parameters: {
+            query?: {
+                /** @description Optional alert lookup scope (consistent with GET /alerts/{alert_id}) */
+                sensor_id?: string;
+                /** @description Optional alert lookup lower bound, RFC 3339 */
+                from?: string;
+                /** @description Optional alert lookup upper bound, RFC 3339 */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stored AI verdict and conversation thread */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertAiThreadResponse"];
+                };
+            };
+            /** @description Invalid alert id or query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Role may not read this alert */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Alert not found in the query window */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite/ClickHouse read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse is unavailable or too slow */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_ai_thread: {
+        parameters: {
+            query?: {
+                /** @description Optional alert lookup scope (consistent with GET /alerts/{alert_id}) */
+                sensor_id?: string;
+                /** @description Optional alert lookup lower bound, RFC 3339 */
+                from?: string;
+                /** @description Optional alert lookup upper bound, RFC 3339 */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stored AI thread cleared */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertAiClearResponse"];
+                };
+            };
+            /** @description Invalid alert id or query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an analyst or admin may clear AI analysis */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Alert not found in the query window */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The alert already has an AI request in flight */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description SQLite write failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description ClickHouse unavailable or SQLite busy; retry */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    analyze_alert_ai: {
+        parameters: {
+            query?: {
+                /** @description Narrow the alert lookup to one sensor */
+                sensor_id?: string;
+                /** @description Lower bound on the alert ts, RFC 3339 */
+                from?: string;
+                /** @description Upper bound on the alert ts, RFC 3339 */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description First verdict stored and returned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertAiAnalyzeResponse"];
+                };
+            };
+            /** @description Invalid alert id or query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an analyst or admin may run AI analysis */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Alert not found in the query window */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The alert already has an AI request in flight */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description AI disabled/unconfigured, busy or upstream unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    ask_alert_ai: {
+        parameters: {
+            query?: {
+                /** @description Narrow the alert lookup to one sensor */
+                sensor_id?: string;
+                /** @description Lower bound on the alert ts, RFC 3339 */
+                from?: string;
+                /** @description Upper bound on the alert ts, RFC 3339 */
+                to?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Suricata alert id as a decimal string (full u64) */
+                alert_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AlertAiAskRequest"];
+            };
+        };
+        responses: {
+            /** @description SSE stream: `delta` {"text"}, then one `done` {"message"} or `error` {"error"} event */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": unknown;
+                };
+            };
+            /** @description Invalid alert id, query parameter or question */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Only an analyst or admin may ask AI questions */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Alert not found in the query window */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The alert already has an AI request in flight, or no verdict exists yet */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal failure */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description AI disabled/unconfigured, busy or upstream unavailable */
             503: {
                 headers: {
                     [name: string]: unknown;

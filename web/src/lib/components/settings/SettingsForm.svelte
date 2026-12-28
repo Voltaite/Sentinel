@@ -20,6 +20,7 @@
 	import { sourceDescription, sourceDisplayName, sourceFormatLabel } from '$lib/rules/format';
 	import { BOOTSTRAP_READONLY_KEYS } from '$lib/settings/labels';
 	import {
+		AI_API_KEY_FIELD_KEY,
 		PASSWORD_FIELD_KEY,
 		RULE_AUTH_KEY_INTENT_LABELS,
 		RULE_AUTH_KEY_PREFIX,
@@ -100,6 +101,16 @@
 				baseDraft.passwordValue = String(password ?? '');
 			}
 		}
+		if ('ai_api_key' in patch) {
+			const aiApiKey = patch.ai_api_key;
+			if (aiApiKey === '') {
+				baseDraft.aiApiKeyMode = 'clear';
+				baseDraft.aiApiKeyValue = '';
+			} else {
+				baseDraft.aiApiKeyMode = 'set';
+				baseDraft.aiApiKeyValue = String(aiApiKey ?? '');
+			}
+		}
 		const ruleKeys = patch.rule_source_auth_keys;
 		if (ruleKeys && typeof ruleKeys === 'object') {
 			for (const [name, value] of Object.entries(ruleKeys as Record<string, unknown>)) {
@@ -126,6 +137,7 @@
 	let preview = $derived(
 		buildPatch(initial, draft, {
 			passwordConfigured: settings.storage_clickhouse_password_configured,
+			aiApiKeyConfigured: settings.ai_api_key_configured,
 			ruleSources: settings.rule_sources
 		})
 	);
@@ -202,7 +214,11 @@
 		}
 		const base: Record<string, unknown> = {};
 		for (const key of preview.changed) {
-			if (key === PASSWORD_FIELD_KEY || key.startsWith(RULE_AUTH_KEY_PREFIX)) {
+			if (
+				key === PASSWORD_FIELD_KEY ||
+				key === AI_API_KEY_FIELD_KEY ||
+				key.startsWith(RULE_AUTH_KEY_PREFIX)
+			) {
 				base[key] = '';
 				continue;
 			}
@@ -252,6 +268,15 @@
 
 	function setPasswordValue(value: string): void {
 		draft.passwordValue = value;
+	}
+
+	function setAiApiKeyMode(mode: SettingsDraft['aiApiKeyMode']): void {
+		draft.aiApiKeyMode = mode;
+		if (mode !== 'set') draft.aiApiKeyValue = '';
+	}
+
+	function setAiApiKeyValue(value: string): void {
+		draft.aiApiKeyValue = value;
 	}
 
 	function setRuleAuthKeyValue(sourceName: string, value: string): void {
@@ -315,6 +340,7 @@
 
 	function fieldIdPart(key: string): string {
 		if (key === PASSWORD_FIELD_KEY) return 'password';
+		if (key === AI_API_KEY_FIELD_KEY) return 'ai-api-key';
 		const index = FIELD_ID_INDEX[key];
 		return index === undefined ? 'other' : String(index);
 	}
@@ -341,6 +367,7 @@
 	function isLocatableFieldKey(key: string): boolean {
 		return (
 			key === PASSWORD_FIELD_KEY ||
+			key === AI_API_KEY_FIELD_KEY ||
 			isRuleAuthFieldKey(key) ||
 			Boolean(SETTINGS_FIELD_BY_KEY[key])
 		);
@@ -348,6 +375,7 @@
 
 	function groupForFieldKey(key: string): SettingsGroupId | null {
 		if (key === PASSWORD_FIELD_KEY) return 'storage';
+		if (key === AI_API_KEY_FIELD_KEY) return 'ai';
 		if (isRuleAuthFieldKey(key)) return 'rules';
 		return SETTINGS_FIELD_BY_KEY[key]?.group ?? null;
 	}
@@ -357,6 +385,9 @@
 		if (!root) return null;
 		if (key === PASSWORD_FIELD_KEY) {
 			return root.querySelector<HTMLElement>('[data-testid="setting-storage-password"]');
+		}
+		if (key === AI_API_KEY_FIELD_KEY) {
+			return root.querySelector<HTMLElement>('[data-testid="setting-ai-api-key"]');
 		}
 		if (isRuleAuthFieldKey(key)) {
 			const name = key.slice(RULE_AUTH_KEY_PREFIX.length);
@@ -373,7 +404,7 @@
 		if (!wrapper) return false;
 		wrapper.scrollIntoView({ block: 'center' });
 		let target: HTMLElement | null;
-		if (key === PASSWORD_FIELD_KEY) {
+		if (key === PASSWORD_FIELD_KEY || key === AI_API_KEY_FIELD_KEY) {
 			target =
 				wrapper.querySelector<HTMLElement>('input[type="password"]') ??
 				wrapper.querySelector<HTMLElement>('input[type="radio"]:checked') ??
@@ -712,6 +743,109 @@
 									role="alert"
 								>
 									{passwordError}
+								</span>
+							{/if}
+						</fieldset>
+					{/if}
+
+					{#if group.id === 'ai'}
+						{@const aiApiKeyError = fieldError(AI_API_KEY_FIELD_KEY)}
+						<fieldset
+							class="min-w-0 border p-3 text-[12px] md:col-span-2 xl:col-span-3 {aiApiKeyError
+								? 'border-danger-line border-l-[3px] border-l-danger bg-danger-bg'
+								: 'border-line bg-surface'}"
+							aria-labelledby="ai-api-key-title"
+							data-testid="setting-ai-api-key"
+						>
+							<legend class="sr-only">AI API 密钥</legend>
+							<div class="flex items-center gap-1 px-1">
+								<span id="ai-api-key-title" class="field-label">AI API 密钥</span>
+								<InfoHint
+									label="AI API 密钥"
+									text="只写不读：已保存的密钥不会回显，页面仅显示是否已配置。保持不变不会改动现有密钥；设置新密钥会覆盖现有密钥；清除会删除现有密钥。调用会按模型服务计费。"
+								/>
+							</div>
+							<div class="flex flex-wrap items-center gap-2">
+								<span
+									class="badge {settings.ai_api_key_configured
+										? 'border-ok-line bg-ok-bg text-ok'
+										: 'border-line bg-sunken text-ink-3'}"
+								>
+									{settings.ai_api_key_configured ? '已配置 API 密钥' : '未配置 API 密钥'}
+								</span>
+								<span class="text-[11px] text-ink-3">
+									已保存的密钥不会回显，仅显示是否已配置；配置状态由服务端提供。
+								</span>
+							</div>
+							<div class="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5">
+								<label class="check-row">
+									<input
+										type="radio"
+										name="ai-api-key-mode"
+										class="radio mt-0.5"
+										checked={draft.aiApiKeyMode === 'keep'}
+										onchange={() => setAiApiKeyMode('keep')}
+										disabled={controlsDisabled}
+									/>
+									<span>保持不变</span>
+								</label>
+								<label class="check-row">
+									<input
+										type="radio"
+										name="ai-api-key-mode"
+										class="radio mt-0.5"
+										checked={draft.aiApiKeyMode === 'set'}
+										onchange={() => setAiApiKeyMode('set')}
+										disabled={controlsDisabled}
+									/>
+									<span>设置新密钥</span>
+								</label>
+								<label class="check-row">
+									<input
+										type="radio"
+										name="ai-api-key-mode"
+										class="radio mt-0.5"
+										checked={draft.aiApiKeyMode === 'clear'}
+										onchange={() => setAiApiKeyMode('clear')}
+										disabled={controlsDisabled || !settings.ai_api_key_configured}
+									/>
+									<span>清除已配置密钥</span>
+								</label>
+							</div>
+							{#if draft.aiApiKeyMode === 'set'}
+								<label class="mt-2.5 block min-w-0">
+									<span class="field-label">新 API 密钥（保存后不会回显）</span>
+									<input
+										type="password"
+										autocomplete="new-password"
+										class="input mt-1 max-w-md min-w-0 {aiApiKeyError
+											? 'border-danger'
+											: ''}"
+										placeholder="输入新的 API 密钥；不会预填已有密钥"
+										value={draft.aiApiKeyValue ?? ''}
+										oninput={(event) => setAiApiKeyValue(event.currentTarget.value)}
+										disabled={controlsDisabled}
+										aria-invalid={aiApiKeyError ? 'true' : undefined}
+										aria-describedby={aiApiKeyError
+											? fieldErrorId(AI_API_KEY_FIELD_KEY)
+											: undefined}
+									/>
+								</label>
+							{:else if draft.aiApiKeyMode === 'clear'}
+								<p class="mt-2 text-[11px] text-warn">
+									将清除已保存的 AI API 密钥；点击顶栏保存应用后生效。
+								</p>
+							{/if}
+							<p class="mt-2 text-[11px] leading-snug text-ink-3">
+								新 API 密钥不能输入 ***；如需保留现有密钥请选择“保持不变”。模型调用会按模型服务计费。
+							</p>
+							{#if aiApiKeyError}
+								<span
+									id={fieldErrorId(AI_API_KEY_FIELD_KEY)}
+									class="mt-1 block border-l-[3px] border-l-danger pl-1.5 text-[11px] text-danger"
+									role="alert"
+								>
+									{aiApiKeyError}
 								</span>
 							{/if}
 						</fieldset>

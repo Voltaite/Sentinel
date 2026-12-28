@@ -2,6 +2,109 @@
 
 ## 未发布
 
+### 告警详情 AI 研判（决策辅助）（2026-12-28）
+
+**背景**
+
+告警详情页需要 AI 决策辅助：对单条告警给出真实入侵/误报/不确定的结构化初步结论，
+并支持围绕该告警继续追问。功能默认关闭，由管理员配置 OpenAI 兼容模型服务后按需
+使用；结论仅供参考，不自动修改告警处置状态。
+
+**主要变化**
+
+- 后端（`crates/sentinel/src/ai/{mod,client,context,prompt,verdict,store}.rs`、
+  `crates/sentinel/src/api/ai.rs`）：
+  - 新增四个接口 `/api/v1/alerts/{alert_id}/ai*`：`GET` 读取告警线程（`Read`，
+    viewer+）、`POST .../ai/analyze` 同步首次研判、`POST .../ai/messages` SSE 流式
+    追问（要求已有 verdict）、`DELETE .../ai` 清空线程（写操作均按 `AlertWrite`，
+    analyst/admin）；`sensor_id`/`from`/`to` 按 `GET /alerts/{alert_id}` 同语义校验，
+    窗口外/不存在 404 且不发上游请求。
+  - OpenAI 兼容客户端 `POST {base_url}/chat/completions`（`base_url` 含 `/v1`），
+    请求只含 `model`/`messages`/`max_tokens`/`stream`，不传 `temperature`/
+    `response_format`/tool calling；支持非流式结论与 SSE `delta` 追问；Bearer API key；
+    不跟随重定向；`ai.timeout_secs` 覆盖整个请求/响应体/流读取；输出字符安全上限
+    `max_output_tokens * 8`。
+  - 上下文只投影允许字段并包在 `<alert_context>` 数据消息中（`<`/`>`/`&` 转义为
+    Unicode 转义防止标签逃逸）；包含告警摘要/五元组/Geo/资产/MITRE/tags/CVE、
+    处置状态、关联告警计数与每组 ≤5 样本、近 7 天签名统计、匹配抑制、行为/协议异常
+    证据摘要；**不发送原始 EVE、PCAP、时间线、主告警内部 ID 或 `pcap_ref`**。
+    字符串/样本截断后整体上限 24 KiB，超限按 `samples` → `evidence.summary` →
+    `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩裁剪；固定中文
+    提示词不可自定义；追问历史最近 ≤10 条/≤20,000 字符。
+  - 结论解析提取首个合法 JSON 对象并校验/收敛三档 verdict、置信度 0–100、摘要 ≤1000
+    字符、理由 ≤8×500、建议动作 ≤1000、缺失证据 ≤8×500；核心无效返回 `parsed=null`
+    并保留原始文本；字段类型错误只丢弃该字段。
+  - 并发与生命周期：进程级全局并发 2；同告警串行（重复请求 409，等待全局槽最多
+    `ai.timeout_secs`，超时 503 busy）；`AiPermit` 在完成/取消/断开时 RAII 释放；
+    清空与在途互斥（在途 409）；`ai.*` 为热生效配置，apply 后无需重启。
+  - SQLite 迁移 `crates/sentinel/migrations/sqlite/0010_ai_analysis.sql` 新增
+    `alert_ai_messages`（`kind=verdict|question|answer`、`seq` 唯一、`complete`、
+    `context_json`/`model`、`actor_id` 外键 `ON DELETE SET NULL` 仅 question 记录；
+    当前 SQLite 迁移 `0001`–`0010`、共 21 张业务表）：同一告警共享线程；verdict 同步
+    写入，追问流式先插入不完整 answer 再更新完成；上游部分失败保存 `complete=0`，
+    无内容失败/空 SSE 删除空 answer，客户端断开取消上游并删除未完成 answer、保留
+    question；线程当前无自动清理。
+  - 配置（`crates/sentinel/src/config.rs`、`settings.rs`、`api/settings.rs`）：
+    `[ai] enabled/base_url/model/timeout_secs/max_output_tokens`，默认关闭；`api_key`
+    逻辑键 `ai.api_key` 走 write-only 密钥库（不写 TOML）；`GET /settings`/脱敏导出
+    显示 `***` + configured 标记，PATCH 支持 `***` 保持/空串清除；密钥不落日志、审计、
+    错误、SQLite 快照或导出；设置页新增「AI 研判」分组与独立 AI API 密钥三态控件。
+  - 审计：`alert.ai.analyze`（`model`/`verdict`/`duration_ms`）、`alert.ai.ask`
+    （`question_chars`）、`alert.ai.clear`（`deleted`）走既有 best-effort；details
+    不含问题/回答/上下文/密钥/原始告警；`AiAuditGuard` 在取消路径写 failure。
+- 前端（`web/src/lib/alerts/ai.ts`、`web/src/lib/components/alerts/AlertAiPanel.svelte`、
+  `AlertDrawer.svelte`、`web/src/lib/settings/{model,labels,diff}.ts`、`SettingsForm.svelte`）：
+  - 告警详情抽屉处置区后新增「AI 研判」：analyst/admin 可点击「AI 研判」查看结构化
+    结论（真实入侵/误报/不确定、置信度、摘要、理由、建议动作、缺失证据、模型与时间），
+    展开「查看本次发送的上下文」，追问（Enter 发送、Shift+Enter 换行、IME 安全、流式
+    回答、未完成标记），「重新研判」和「清空」（二次确认）；展示“仅供辅助，不改变
+    处置状态”；模型返回非结构化文本时显示“模型未按结构化格式返回”与原文。
+  - 上下文随 verdict 行持久化在 `alert_ai_messages.context_json`：`GET /ai` 的
+    `verdict` 为 `message_id/parsed/raw/model/created_at`，`messages` 含 verdict 行
+    的 `context_json`；刷新页面/重新打开抽屉后前端按 `message_id`（缺失时回退最新
+    verdict 行）从 verdict 消息恢复「查看本次发送的上下文」。
+  - `viewer` 只读查看已有结论/对话；管理员未配置时显示“尚未配置 AI 研判，前往设置”
+    链接；刷新/跨用户共享 SQLite 线程；`available=false` 时不渲染历史内容（仅 admin
+    显示未配置提示，历史数据仍保留在 SQLite）。
+  - 设置页配置编辑新增「AI 研判」分组（5 字段 + AI API 密钥只写三态控件）及中文标签/
+    帮助/本地 URL 与区间校验/错误翻译；`ai.*` 不计入 `needs_restart`。
+- 文档：`docs/ARCHITECTURE.md` §3.8/§4.8/§5.4/§6/§7（含 SQLite 0001–0010 与 21 张
+  业务表）、`docs/ADMIN.md` §2.1/§2.2/§2.12/§3/§5/§6.1/§8.2/§8.3、`docs/USER.md`
+  §1/§2.3/§2.4/§7、`CONTEXT.md`、`docs/PLAN.md` §7.2、`docs/UPGRADE.md` §7；
+  `docs/openapi.json` 与前端 schema 由 OpenAPI 生成流程同步（本次文档切片未手改）。
+
+**测试**
+
+- Rust 新增/更新：`ai/{mod,client,context,prompt,verdict,store}.rs` 单测（并发闸门、
+  SSE/JSON 解析、上下文投影/截断/超限裁剪顺序、提示词标签转义/历史裁剪、verdict 校验、
+  store 线程/删除/actor SET NULL）；`crates/sentinel/tests/ai_analysis.rs`（未配置
+  503、viewer 只读与写 403、研判成功持久化/上下文脱敏与存储一致、上游错误不泄漏密钥
+  与响应体、SSE 追问/校验/持久化、上游中途断开保存不完整回答、同告警 409 与全局
+  并发 2、清空与最小审计 details、四个端点窗口 404、空 SSE、取消时 guard 写 failure
+  审计）；`config.rs`/`settings.rs`/`tests/settings_management.rs`（`ai_*` 补丁/掩码/
+  校验/热生效/导出导入/0010 表与索引）；`tests/api_surface.rs`（`ai_*` 字段契约）；
+  `backup.rs`（AI key 导出脱敏断言）。
+- 前端新增/更新：`web/src/lib/alerts/ai.test.ts`、`web/src/lib/settings/{model,diff}.test.ts`；
+  E2E `web/e2e/specs/alert-ai.spec.ts`（viewer 只读、analyst 研判/上下文/追问/清空、
+  刷新 GET 恢复 verdict 与持久化上下文、admin 未配置提示与 AI 设置分组）。
+
+**已知限制**
+
+- `related.counts` 为 `/related` 返回组行数（每组上限 200），`truncated=true` 时可能
+  小于真实总数；`signature_history` 查询失败时返回 null。
+- OpenAI 兼容差异：仅支持 `chat/completions` + `max_tokens`，不传 `temperature`/
+  `response_format`/tool calling；仅解析 `choices[0].message.content` 与 SSE
+  `delta.content`；`base_url` 路径需自行包含 `/v1`（服务端只校验绝对 URL、禁止
+  userinfo/query/fragment，不强制路径）。
+- 通过 `reqwest` 读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 环境变量；
+  代理可见发送给模型服务的上下文。
+- 无每日配额/费用上限；并发 2、超时与 `max_output_tokens` 只是资源保护；每次研判/
+  追问都会按上游计费。
+- 线程表 `alert_ai_messages` 当前无自动清理/保留上限；重新研判累计上下文快照占用
+  SQLite 空间。
+- 未做真实 ClickHouse 大数据量下的上下文构建耗时/容量验证；实际测试结果以最终门禁
+  记录为准。
+
 ### 攻击关系 Sankey 每列 Top 8 + 「其他（合并）」聚合（2026-12-28）
 
 **背景**
