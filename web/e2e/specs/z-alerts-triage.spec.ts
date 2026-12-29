@@ -150,17 +150,22 @@ test('batch triage, status filter, timeseries and export work on the alerts page
 	// `status=closed` filter: the row disappears, but the drawer keeps the new
 	// state and note saving remains enabled.
 	await selectAlertDrawerTab(drawer, '处置与 AI');
+	const falsePositiveButton = drawer.getByRole('button', { name: '标记为误报' });
+	await expect(falsePositiveButton).toHaveAttribute('aria-pressed', 'false');
 	const [triageResponse] = await Promise.all([
 		page.waitForResponse(
 			(res) =>
 				res.url().includes(`/api/v1/alerts/${DNS_ALERT.alertId}/state`) &&
 				res.request().method() === 'PATCH'
 		),
-		drawer.getByRole('button', { name: '标记为误报' }).click()
+		falsePositiveButton.click()
 	]);
 	expect(triageResponse.status()).toBe(200);
 	await expect(drawer.getByRole('button', { name: '重新打开' })).toBeVisible();
 	await expect(drawer.getByText('误报').first()).toBeVisible();
+	await expect(falsePositiveButton).toHaveAttribute('aria-pressed', 'true');
+	await expect(falsePositiveButton).toHaveClass(/btn-danger-solid/);
+	await expect(drawer.getByTestId('alert-triage-current')).toContainText('误报');
 	await drawer.locator('#alert-note').fill('after filter disappear');
 	const saveButton = drawer.getByRole('button', { name: '保存备注' });
 	await expect(saveButton).toBeEnabled();

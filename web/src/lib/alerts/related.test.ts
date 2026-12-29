@@ -11,6 +11,7 @@ import {
 	relatedExpandLabel,
 	relatedSummaryNote,
 	relatedVisibleCount,
+	signatureDistribution,
 	sortAlertsNewestFirst,
 	timelineExpandLabel,
 	timelineVisibleCount,
@@ -211,14 +212,32 @@ describe('buildRelatedSummary', () => {
 		expect(flow.items.map((item) => item.alert_id)).toEqual(['10', '11']);
 		expect(flow.latestTs).toBe('2026-12-16T03:10:00Z');
 		expect(flow.primarySignature).toEqual({ label: '关联流告警', count: 2 });
+		expect(flow.signatureDistribution).toEqual([{ label: '关联流告警', count: 2 }]);
 		expect(summary.groups[1].primarySignature).toEqual({ label: '关联流告警', count: 1 });
 		expect(summary.total).toBe(5);
 		expect(summary.unique).toBe(3);
 		expect(summary.overlap).toBe(2);
 		expect(summary.truncated).toBe(true);
 		expect(relatedSummaryNote(summary)).toBe(
-			'四组合计 5 条 · 去重后 3 条（同一告警可同时属于多组）'
+			'四组合计 5 条 · 去重后 3 条（同一告警可同时属于多组） · 重叠 2 条'
 		);
+	});
+
+	it('ranks the top two signatures for the group distribution', () => {
+		const items = [
+			makeAlert({ alert_id: '1', ts: '2026-12-16T03:00:00Z', signature_zh: '低频' }),
+			makeAlert({ alert_id: '2', ts: '2026-12-16T03:04:00Z', signature_zh: '高频' }),
+			makeAlert({ alert_id: '3', ts: '2026-12-16T03:05:00Z', signature_zh: '高频' }),
+			makeAlert({ alert_id: '4', ts: '2026-12-16T03:02:00Z', signature_zh: '中频' }),
+			makeAlert({ alert_id: '5', ts: '2026-12-16T03:03:00Z', signature_zh: '中频' }),
+			makeAlert({ alert_id: '6', ts: '2026-12-16T03:01:00Z', signature_zh: '低频' })
+		];
+		expect(signatureDistribution(items)).toEqual([
+			{ label: '高频', count: 2 },
+			{ label: '中频', count: 2 }
+		]);
+		expect(signatureDistribution(items, 1)).toEqual([{ label: '高频', count: 2 }]);
+		expect(signatureDistribution([])).toEqual([]);
 	});
 
 	it('uses the plain total when no alert repeats across groups and handles empty input', () => {

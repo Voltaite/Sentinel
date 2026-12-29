@@ -328,6 +328,7 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	await selectAlertDrawerTab(drawer, '详情');
 	await expect(drawer.getByText(TRANSLATED.categoryZh, { exact: true })).toBeVisible();
 	await expect(drawer.getByText(TRANSLATED.ruleSourceZh, { exact: true })).toBeVisible();
+	await drawer.getByTestId('alert-raw-data-section').locator('summary').click();
 	await expect(drawer.locator('pre').filter({ hasText: TRANSLATED.signature }).first()).toBeVisible();
 	await expectNoBrandLeak(page, '/alerts drawer translated raw data');
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
@@ -341,7 +342,8 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	await expect(templateOriginal).not.toContainText(/threatfox/i);
 	await selectAlertDrawerTab(templateDrawer, '详情');
 	await expect(templateDrawer.getByText(TEMPLATE.categoryZh, { exact: true })).toBeVisible();
-	const detailPre = templateDrawer.locator('pre.panel-sunken').first();
+	await templateDrawer.getByTestId('alert-raw-data-section').locator('summary').click();
+	const detailPre = templateDrawer.getByTestId('alert-raw-data-section').locator('pre').first();
 	await expect(detailPre).toBeVisible();
 	await expect(detailPre).toContainText(TEMPLATE.cleaned);
 	await expect(detailPre).toContainText('"rule_source": ""');
@@ -384,6 +386,7 @@ test('alert drawer shows Chinese heading with debranded original and keeps unkno
 	await expect(
 		brandedDrawer.getByText(UNMATCHED_BRANDED.ruleSourceZh, { exact: true })
 	).toBeVisible();
+	await brandedDrawer.getByTestId('alert-raw-data-section').locator('summary').click();
 	await expect(
 		brandedDrawer.locator('pre').filter({ hasText: UNMATCHED_BRANDED.cleaned }).first()
 	).toBeVisible();

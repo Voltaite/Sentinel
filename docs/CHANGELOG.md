@@ -2,6 +2,77 @@
 
 ## 未发布
 
+### 告警详情抽屉视觉重设计：攻击流向轨与五页签层级（2026-12-29，分支 `feat/alert-drawer-redesign`）
+
+**主要变化**
+
+- 头部：`AlertDrawerHeader` 中以 `AlertFlowRail.svelte` 替换旧五元组一行文本 + 6px 比例条。
+  流向轨三栏（威胁来源 → 事件类型 → 受害目标）使用总览 Sankey 同一套
+  `--color-sankey-source/event/target/group` 语义 token（浅/深主题分别对齐
+  chart-3/2/4/1 与 signal-cyan/signal/signal-amber/ink-3）；端点来自告警自身五元组，
+  未指定地址显示 `—` 并省略空元字段（资产/资产组都空时整行省略）；下方 4px 上下行
+  比例条与 mono 指标（上行/下行/持续与流状态）沿用 `flowSummaryView` 的按流首包方向
+  口径，并以 `alert-flow-provenance` 小字保留 `发起方（→ 响应方 / 具体 IP）· 按流首包
+  方向 · 来源：…` 说明；`flow_id=0`/无统计保留「无流记录」/「无流量统计」占位。打开抽屉时 SVG 基线 600ms
+  从源描到目标，随后虚线 1.15s 循环 + 脉冲沿源→目标 2.6s 循环（纯 CSS/SVG + rAF，
+  无新依赖）；`prefers-reduced-motion: reduce` 下静止箭头不播放。不提供演示用重播按钮。
+- 交互内容（`AlertInteractionTab`）：顺序保持 异常/行为证据 → 触发报文载荷 → 响应内容 →
+  抓包取证；行为证据模型/置信度/评分/分析窗口改为 2×2 紧凑字段格，特征明细收进默认
+  收起的 `查看全部 N 项特征` 详情；协议异常证据改为 2 列紧凑字段格；触发报文载荷标题行
+  增加 `载荷长度：… / 4 KB` 进度细条（上限 4096），Hex 视图改 3 列 offset/hex/ascii
+  `term-block` 且窄屏换行不溢出；响应内容（main 新增）保持原 testid 与文案，改为紧凑
+  字段格 + `term-block` 文本；抓包卡片展示时间范围、大小/包数/短流 id，下载按钮与
+  SHA-256 保留但 SHA-256 收进默认收起 `<details>`。
+- 时间线（`AlertTimelineTab`）：新增事件类型计数（告警/流/DNS/HTTP/TLS，loading/error
+  时隐藏）与 1px 迷你时间轴（当前告警刻度高亮、首尾时间标签），行改为自适应时间列
+  （`minmax(46px,4.5rem)`，跨天条目由 `timelineEntryTimeLines` 拆成日期与时间两行，
+  避免压过正文）+ 节点线 + 类型 chip/当前告警 chip + 主文案 + 拆分的细节字段；
+  窗口按钮、截断/无流提示、展开文案与末行聚焦语义不变。
+- 关联（`AlertRelatedTab`）：摘要四格增加按最大组归一的比例细条，窗口 ±N 秒只在顶部
+  显示一次；组头按钮下方展示 top 2 签名分布条与文字（`related-sig-dist-*`，折叠时仍
+  可见；保留旧组头「主要签名：…」文案）；行增加第二行
+  `{src:port} → {dest:port} · 事件类型 · 处置状态`；`relatedSummaryNote` 保留旧文案并追加
+  `· 重叠 K 条`。
+- 处置与 AI（`AlertTriageAiTab`、`AlertAiPanel`）：处置区增加「当前状态」徽标行，
+  动作按钮按当前状态高亮并带 `aria-pressed`（待处置时不标 active，重新打开仅在非
+  open 时显示；标记为误报 active 时为 `btn-danger-solid`）；
+  新建抑制表单收进默认收起的「新建抑制规则」`<details>`，现有抑制列表改两行主次布局；
+  AI 判决头行增加置信度条（按 verdict 语义色与 confidence 宽度）；理由/建议动作/缺失证据
+  按新层级排版；移除思考过程与原始返回的 `max-h-* overflow-auto` 二次滚动，保持抽屉
+  唯一滚动区。
+- 详情（`AlertDetailTab`）：基本信息补协议（`protocolLabel`）；地理信息改两张三行卡片
+  （来源/目的 × IP/国家地区/ASN + 查看 IP 画像）；扩展信息分为标识/规则与 MITRE/资产/
+  处置四组并去掉与基本信息重复的事件类型/动作；`原始数据` `<details>` 默认收起。
+- 样式：`app.css` 新增 `--color-sankey-*` 语义 token（浅/深两套），抽屉页签改下划线式；
+  其余动效仍仅 `transition-colors duration-150`，流向轨是 `web/DESIGN_SCIFI.md` §2.4 的
+  唯一功能性动效例外。
+
+**测试与文档**
+
+- 更新 `alert-drawer-payload.test.ts`（头/流向轨/唯一滚动区范围加入 `AlertAiPanel`）、
+  `geo-contract.test.ts`（地理三行标签与扩展分组）；新增 helper 纯函数与单测：
+  `flowRailView`/`flowRatioAriaLabel`、`timelineKindCounts`/`timelineMiniTicks`、
+  `signatureDistribution`、`payloadMeterPercent`、`formatShortFlowId`、
+  `aiConfidencePercent`/`aiConfidenceBarClass`。
+- 更新 E2E：`alert-payload-flow-timeline.spec.ts`（流向轨端点、口径/来源、载荷 meter、
+  时间线计数/迷你轴/当前告警 chip 与 320px 跨天时间不重叠）、
+  `alert-detail-layout.spec.ts`（关联签名分布折叠可见、当前状态与动作 aria-pressed、
+  流向轨资产/地理位置）、`alert-ai.spec.ts`（移除 raw 二次滚动断言、对话轮数）、
+  `roles.spec.ts`（展开新建抑制规则）、`signature-localization.spec.ts`（展开原始数据）、
+  `behavior-detection.spec.ts`（先断言特征详情收起再展开核对）。
+- `tokens.test.ts` 将 `--color-sankey-*` 纳入语义 token 存在性/浅深值/对比度断言。
+- 同步 `CONTEXT.md`、`web/DESIGN_SCIFI.md` §2.4/§4.2/§5.2/§8.1/§8.2/§9、
+  `docs/USER.md` §2.3。
+
+**已知限制**
+
+- 流向轨动效仅支持 `prefers-reduced-motion: reduce` 静态降级，无用户手动暂停开关；
+  320px 下三栏降为纵向排列，SVG 线改为源下缘到目标上缘。
+- 关联四组合计截断口径、时间线每类 200 条上限与时间线迷你轴（按 ±窗口对称刻度、
+  越界钳制到 0–100%）沿用既有数据语义；无新图表库依赖。
+- 载荷 Hex 3 列在 320px 下依靠 `break-all` 换行而非横向滚动；超过 4 KB 的异常长度
+  进度条钳制在 100%。
+
 ### 告警详情 AI 研判：上下文加入回包摘录与失陷证据（2026-12-29，分支 `feat/alert-ai-payload-context`）
 
 **背景**

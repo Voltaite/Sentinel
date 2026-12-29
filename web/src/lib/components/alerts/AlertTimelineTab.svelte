@@ -10,8 +10,12 @@
 		TIMELINE_TRUNCATED_NOTICE,
 		TIMELINE_WINDOW_OPTIONS,
 		timelineEntryTimeLabel,
+		timelineEntryTimeLines,
 		timelineEntryView,
-		timelineWindowLabel
+		timelineKindCounts,
+		timelineMiniTicks,
+		timelineWindowLabel,
+		type TimelineMiniTick
 	} from '$lib/alerts/timeline';
 	import { formatTimestamp } from '$lib/utils/format';
 
@@ -43,6 +47,12 @@
 	let timelineListEl = $state<HTMLOListElement | null>(null);
 	let lastTimeline: AlertTimeline | null = null;
 	let visible = $derived(timeline ? timelineVisibleCount(expandedSteps, timeline.items.length) : 0);
+	let kindCounts = $derived(timeline ? timelineKindCounts(timeline.items) : []);
+	let miniTicks = $derived(
+		timeline
+			? timelineMiniTicks(timeline.items, detail.ts, windowSeconds, detail.alert_id)
+			: []
+	);
 
 	$effect(() => {
 		if (timeline && timeline !== lastTimeline) {
@@ -66,42 +76,57 @@
 	function isCurrentAlert(entry: TimelineEntry): boolean {
 		return entry.kind === 'alert' && entry.alert_id === detail.alert_id;
 	}
+
+	function miniTickClass(tick: TimelineMiniTick): string {
+		if (tick.current) return 'top-[6px] h-[15px] w-[3px] bg-sev1-signal';
+		if (tick.kind === 'http') return 'top-[9px] h-[9px] w-[2px] bg-ink-2';
+		if (tick.kind === 'flow') return 'top-[9px] h-[9px] w-[2px] bg-ink-3';
+		if (tick.kind === 'tls') return 'top-[9px] h-[9px] w-[2px] bg-ink-3';
+		return 'top-[9px] h-[9px] w-[2px] bg-ink-4';
+	}
 </script>
 
 <section
 	class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4"
 	data-testid="alert-timeline-section"
 >
-	<div class="flex flex-wrap items-center justify-between gap-2">
+	<div class="flex flex-wrap items-baseline justify-between gap-2">
 		<div class="flex items-center gap-1">
 			<h3 class="text-[13px] leading-5 font-semibold text-ink">时间线</h3>
 		</div>
-		<span class="num text-[11px] text-ink-3">
+		<span class="num text-[11px] leading-4 text-ink-3">
 			{#if isFlowlessFlowId(detail.flow_id)}
 				无流记录
 			{:else}
 				流记录 {formatFlowId(detail.flow_id)} · 窗口 {timelineWindowLabel(windowSeconds)}
-				{#if timeline && timeline.truncated}· 结果已截断{/if}
+				{#if !loading && !error && timeline && timeline.truncated}· 结果已截断{/if}
 			{/if}
 		</span>
 	</div>
 
-	{#if !isFlowlessFlowId(detail.flow_id)}
-		<div class="flex flex-wrap items-center gap-1" role="group" aria-label="时间线窗口">
-			{#each TIMELINE_WINDOW_OPTIONS as option (option.seconds)}
-				<button
-					type="button"
-					class="btn btn-sm {windowSeconds === option.seconds
-						? 'btn-primary'
-						: 'btn-secondary'}"
-					aria-pressed={windowSeconds === option.seconds}
-					onclick={() => onWindowChange(option.seconds)}
-				>
-					{option.label}
-				</button>
-			{/each}
-		</div>
-	{/if}
+	<div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+		{#if !isFlowlessFlowId(detail.flow_id)}
+			<div class="flex flex-wrap items-center gap-1" role="group" aria-label="时间线窗口">
+				{#each TIMELINE_WINDOW_OPTIONS as option (option.seconds)}
+					<button
+						type="button"
+						class="btn btn-sm {windowSeconds === option.seconds
+							? 'btn-primary'
+							: 'btn-secondary'}"
+						aria-pressed={windowSeconds === option.seconds}
+						onclick={() => onWindowChange(option.seconds)}
+					>
+						{option.label}
+					</button>
+				{/each}
+			</div>
+		{/if}
+		{#if !loading && !error && timeline && timeline.items.length > 0}
+			<span class="num text-[11px] leading-[1.5] text-ink-3" data-testid="alert-timeline-counts">
+				{kindCounts.map((item) => `${item.label} ${item.count}`).join(' · ')}
+			</span>
+		{/if}
+	</div>
 
 	{#if isFlowlessFlowId(detail.flow_id)}
 		<p class="text-[12px] text-ink-3" data-testid="alert-timeline-no-flow">
@@ -135,18 +160,41 @@
 				{openError}
 			</p>
 		{/if}
-		<ol
-			bind:this={timelineListEl}
-			class="border border-line bg-sunken px-2 py-1"
-			data-testid="alert-timeline-list"
-		>
+		<div class="mt-1" aria-hidden="true" data-testid="alert-timeline-mini">
+			<div class="relative h-[26px]">
+				<span class="absolute top-[13px] right-0 left-0 h-px bg-line-strong opacity-55"></span>
+				{#each miniTicks as tick, index (`${tick.kind}:${index}`)}
+					<span
+						class="absolute {miniTickClass(tick)}"
+						style={`left: ${tick.leftPercent}%`}
+					></span>
+				{/each}
+			</div>
+			{#if timeline.items.length > 0}
+				<div
+					class="num mt-0.5 flex justify-between gap-2 text-[10px] leading-[1.4] text-ink-4"
+				>
+					<span>{timelineEntryTimeLabel(timeline.items[0].ts, detail.ts)}</span>
+					{#if timeline.items.length > 1}
+						<span
+							>{timelineEntryTimeLabel(
+								timeline.items[timeline.items.length - 1].ts,
+								detail.ts
+							)}</span
+						>
+					{/if}
+				</div>
+			{/if}
+		</div>
+		<ol bind:this={timelineListEl} class="mt-2" data-testid="alert-timeline-list">
 			{#each timeline.items.slice(0, visible) as entry, index (`${entry.ts}:${entry.kind}:${entry.flow_id}:${index}`)}
 				{@const view = timelineEntryView(entry)}
 				{@const current = isCurrentAlert(entry)}
 				{@const clickable = entry.kind === 'alert' && Boolean(entry.alert_id)}
+				{@const timeLines = timelineEntryTimeLines(entry.ts, detail.ts)}
 				<li
-					class="relative flex min-w-0 items-start gap-2 py-1 pl-4 text-[12px] {current
-						? 'bg-primary-tint'
+					class="grid min-w-0 grid-cols-[minmax(46px,4.5rem)_14px_minmax(0,1fr)] items-start gap-x-1.5 py-1.5 {current
+						? '-mx-2 border-l-2 border-sev1-signal bg-sunken px-2'
 						: ''}"
 					tabindex="-1"
 					data-testid="alert-timeline-entry"
@@ -154,73 +202,101 @@
 					data-current={current ? 'true' : undefined}
 				>
 					<span
-						aria-hidden="true"
-						class="absolute top-0 left-[5px] h-full w-[2px] bg-line"
-					></span>
-					<span
-						aria-hidden="true"
-						class="absolute top-[7px] left-[3px] h-[6px] w-[6px] {current
-							? 'bg-primary'
-							: 'bg-ink-4'}"
-					></span>
-					<span
-						class="num shrink-0 whitespace-nowrap text-[11px] text-ink-3"
+						class="num flex min-w-0 flex-col pt-0.5 text-[11px] leading-[1.45] text-ink-3"
 						title={formatTimestamp(entry.ts)}
+						data-testid="alert-timeline-time"
 					>
-						{timelineEntryTimeLabel(entry.ts, detail.ts)}
+						{#if timeLines.date}
+							<span class="text-[10px] leading-[1.35] whitespace-nowrap">{timeLines.date}</span>
+						{/if}
+						<span class="whitespace-nowrap">{timeLines.time}</span>
 					</span>
-					<span
-						class="badge h-[18px] shrink-0 border-line bg-surface px-1.5 text-[11px] text-ink-3"
-					>
-						{view.kindLabel}
+					<span class="relative flex min-h-full justify-center pt-1" aria-hidden="true">
+						<span class="absolute top-[-6px] bottom-[-6px] left-1/2 w-px bg-line"></span>
+						<span
+							class="relative z-[1] h-[6px] w-[6px] border {current
+								? 'border-sev1-signal bg-sev1-signal'
+								: 'border-line-strong bg-surface'}"
+						></span>
 					</span>
-					{#if clickable}
-						<button
-							type="button"
-							class="min-w-0 flex-1 text-left transition-colors duration-150 hover:text-primary focus-visible:text-primary motion-reduce:transition-none disabled:opacity-60"
-							disabled={openingAlertId === entry.alert_id}
-							aria-current={current ? 'true' : undefined}
-							onclick={() => onOpenAlert(entry)}
-						>
-							<span class="flex min-w-0 flex-wrap items-center gap-1.5">
-								{#if view.severity !== undefined}
-									<span class="badge shrink-0 {severityBadge(view.severity).className}">
-										{severityBadge(view.severity).label}
-									</span>
-								{/if}
-								<span class="min-w-0 break-words text-ink-2">{view.primary}</span>
-								{#if openingAlertId === entry.alert_id}
-									<span class="text-[11px] text-ink-3">打开中…</span>
-								{/if}
+					<div class="min-w-0" data-testid="alert-timeline-body">
+						<div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+							<span
+								class="badge h-[18px] border-line bg-surface px-1.5 font-mono text-[10px] tracking-[0.02em] text-ink-3"
+							>
+								{view.kindLabel}
 							</span>
-							{#if view.details.length > 0}
-								<span class="mt-0.5 block break-words text-[11px] text-ink-3">
-									{view.details.join(' · ')}
-								</span>
-							{/if}
-						</button>
-					{:else}
-						<div class="min-w-0 flex-1">
-							<span class="flex min-w-0 flex-wrap items-center gap-1.5">
-								{#if view.severity !== undefined}
-									<span class="badge shrink-0 {severityBadge(view.severity).className}">
-										{severityBadge(view.severity).label}
-									</span>
-								{/if}
-								<span class="min-w-0 break-words text-ink-2">{view.primary}</span>
-							</span>
-							{#if view.details.length > 0}
-								<span class="mt-0.5 block break-words text-[11px] text-ink-3">
-									{view.details.join(' · ')}
-								</span>
+							{#if current}
+								<span
+									class="badge h-[18px] border-sev1-line bg-sev1-bg px-1.5 text-[11px] font-semibold text-sev1"
+									>当前告警</span
+								>
 							{/if}
 						</div>
-					{/if}
+						{#if clickable}
+							<button
+								type="button"
+								class="mt-0.5 block w-full min-w-0 text-left transition-colors duration-150 hover:text-primary focus-visible:text-primary motion-reduce:transition-none disabled:opacity-60"
+								disabled={openingAlertId === entry.alert_id}
+								aria-current={current ? 'true' : undefined}
+								onclick={() => onOpenAlert(entry)}
+							>
+								<span class="flex min-w-0 flex-wrap items-center gap-1.5">
+									{#if view.severity !== undefined}
+										<span class="badge shrink-0 {severityBadge(view.severity).className}">
+											{severityBadge(view.severity).label}
+										</span>
+									{/if}
+									<span
+										class="min-w-0 break-words text-[13px] leading-[1.45] {current
+											? 'font-semibold text-ink'
+											: 'text-ink-2'}">{view.primary}</span
+									>
+									{#if openingAlertId === entry.alert_id}
+										<span class="text-[11px] text-ink-3">打开中…</span>
+									{/if}
+								</span>
+								{#if view.details.length > 0}
+									<span
+										class="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] leading-[1.5] text-ink-3"
+									>
+										{#each view.details as detailText, detailIndex (detailIndex)}
+											<span class="min-w-0 break-words">{detailText}</span>
+										{/each}
+									</span>
+								{/if}
+							</button>
+						{:else}
+							<div class="mt-0.5 min-w-0">
+								<span class="flex min-w-0 flex-wrap items-center gap-1.5">
+									{#if view.severity !== undefined}
+										<span class="badge shrink-0 {severityBadge(view.severity).className}">
+											{severityBadge(view.severity).label}
+										</span>
+									{/if}
+									<span
+										class="min-w-0 break-words text-[13px] leading-[1.45] {current
+											? 'font-semibold text-ink'
+											: 'text-ink-2'}">{view.primary}</span
+									>
+								</span>
+								{#if view.details.length > 0}
+									<span
+										class="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] leading-[1.5] text-ink-3"
+									>
+										{#each view.details as detailText, detailIndex (detailIndex)}
+											<span class="min-w-0 break-words">{detailText}</span>
+										{/each}
+									</span>
+								{/if}
+							</div>
+						{/if}
+					</div>
 				</li>
 			{/each}
 		</ol>
 		{#if visible < timeline.items.length}
-			<div>
+			<div class="mt-2.5 border-t border-line pt-2.5">
 				<button
 					type="button"
 					class="btn btn-sm btn-secondary"

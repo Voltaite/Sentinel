@@ -6,6 +6,8 @@ import {
 	AI_VERDICT_UNPARSED_NOTICE,
 	MAX_JSON_NESTING_DEPTH,
 	MAX_VERDICT_SCAN_BYTES,
+	aiConfidenceBarClass,
+	aiConfidencePercent,
 	aiErrorMessage,
 	aiVerdictMeta,
 	analyzeAlertAi,
@@ -626,6 +628,12 @@ describe('presentation helpers', () => {
 		expect(formatAiConfidence(-5)).toBe('0%');
 		expect(formatAiConfidence(Number.NaN)).toBe('—');
 		expect(formatAiConfidence(null)).toBe('—');
+		expect(aiConfidencePercent(92)).toBe(92);
+		expect(aiConfidencePercent(-5)).toBe(0);
+		expect(aiConfidencePercent(null)).toBeNull();
+		expect(aiConfidenceBarClass('true_positive')).toBe('bg-sev1-signal');
+		expect(aiConfidenceBarClass('false_positive')).toBe('bg-ok');
+		expect(aiConfidenceBarClass('uncertain')).toBe('bg-warn');
 		expect(formatAiTimestamp('2026-12-16T03:04:05Z')).toBe('2026-12-16 11:04:05');
 		expect(formatAiTimestamp('bad')).toBe('—');
 	});

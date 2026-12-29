@@ -777,11 +777,30 @@ export function aiVerdictMeta(verdict: string | null | undefined): AiVerdictMeta
 	}
 }
 
+/** Clamp confidence into 0..=100; `null` for non-finite values. */
+export function aiConfidencePercent(confidence: number | null | undefined): number | null {
+	if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return null;
+	return Math.max(0, Math.min(100, Math.round(confidence)));
+}
+
 /** Clamp confidence into 0..=100 and render it as a percentage. */
 export function formatAiConfidence(confidence: number | null | undefined): string {
-	if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return '—';
-	const clamped = Math.max(0, Math.min(100, Math.round(confidence)));
-	return `${clamped}%`;
+	const clamped = aiConfidencePercent(confidence);
+	return clamped === null ? '—' : `${clamped}%`;
+}
+
+/** Fill color class for the confidence bar, aligned with verdict semantics. */
+export function aiConfidenceBarClass(verdict: string | null | undefined): string {
+	switch (verdict) {
+		case 'true_positive':
+			return 'bg-sev1-signal';
+		case 'false_positive':
+			return 'bg-ok';
+		case 'uncertain':
+			return 'bg-warn';
+		default:
+			return 'bg-ink-4';
+	}
 }
 
 /** Beijing-time timestamp string matching the rest of the alert drawer. */

@@ -8,7 +8,10 @@ import {
 	TIMELINE_TRUNCATED_NOTICE,
 	TIMELINE_WINDOW_OPTIONS,
 	timelineEntryTimeLabel,
+	timelineEntryTimeLines,
 	timelineEntryView,
+	timelineKindCounts,
+	timelineMiniTicks,
 	timelineWindowLabel
 } from './timeline';
 
@@ -42,9 +45,74 @@ describe('timeline windows and time labels', () => {
 		expect(timelineEntryTimeLabel('bad', anchor)).toBe('—');
 	});
 
+	it('splits cross-day labels into date and time lines for narrow columns', () => {
+		const anchor = '2026-12-16T03:04:05.000000Z';
+		expect(timelineEntryTimeLines('2026-12-16T03:05:06.000000Z', anchor)).toEqual({
+			date: '',
+			time: '11:05:06'
+		});
+		expect(timelineEntryTimeLines('2026-12-16T16:05:06.000000Z', anchor)).toEqual({
+			date: '2026-12-17',
+			time: '00:05:06'
+		});
+		expect(timelineEntryTimeLines('bad', anchor)).toEqual({ date: '', time: '—' });
+	});
+
 	it('carries the truncation and flowless notices', () => {
 		expect(TIMELINE_TRUNCATED_NOTICE).toBe('较早记录已截断（每类最多 200 条）');
 		expect(TIMELINE_NO_FLOW_NOTICE).toBe('该告警没有关联流，无时间线');
+	});
+
+	it('counts timeline entries by kind in fixed order and appends unknown kinds', () => {
+		const counts = timelineKindCounts([
+			entry({ kind: 'alert' }),
+			entry({ kind: 'flow' }),
+			entry({ kind: 'flow' }),
+			entry({ kind: 'custom' })
+		]);
+		expect(counts.map((item) => `${item.label}:${item.count}`)).toEqual([
+			'告警:1',
+			'流:2',
+			'DNS:0',
+			'HTTP:0',
+			'TLS:0',
+			'custom:1'
+		]);
+	});
+
+	it('places mini timeline ticks inside the symmetric window and highlights the current alert', () => {
+		const anchor = '2026-12-16T03:00:00Z';
+		const ticks = timelineMiniTicks(
+			[
+				entry({ kind: 'alert', alert_id: '42', ts: '2026-12-16T03:00:00Z' }),
+				entry({ kind: 'flow', alert_id: null, ts: '2026-12-16T04:00:00Z' }),
+				entry({ kind: 'dns', alert_id: null, ts: '2026-12-16T05:00:00Z' })
+			],
+			anchor,
+			3600,
+			'42'
+		);
+		expect(ticks).toEqual([
+			{ leftPercent: 50, kind: 'alert', current: true },
+			{ leftPercent: 100, kind: 'flow', current: false },
+			{ leftPercent: 100, kind: 'dns', current: false }
+		]);
+		expect(timelineMiniTicks([entry()], 'not-a-time', 3600, '1')).toEqual([]);
+		// Out-of-window entries clamp to 0/100 and invalid timestamps are dropped.
+		const clamped = timelineMiniTicks(
+			[
+				entry({ kind: 'flow', ts: '2026-12-16T01:00:00Z', alert_id: null }),
+				entry({ kind: 'flow', ts: 'not-a-time', alert_id: null }),
+				entry({ kind: 'flow', ts: '2026-12-16T09:00:00Z', alert_id: null })
+			],
+			anchor,
+			3600,
+			'42'
+		);
+		expect(clamped).toEqual([
+			{ leftPercent: 0, kind: 'flow', current: false },
+			{ leftPercent: 100, kind: 'flow', current: false }
+		]);
 	});
 });
 

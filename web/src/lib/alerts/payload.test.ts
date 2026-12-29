@@ -3,12 +3,14 @@ import { describe, expect, it } from 'vitest';
 import {
 	decodeBase64Bytes,
 	hexDumpRows,
+	PAYLOAD_MAX_BYTES,
 	PAYLOAD_SCOPE_NOTE,
 	payloadEmptyMessage,
 	payloadHasBase64,
 	payloadHasPrintable,
 	payloadHexMessage,
 	payloadLengthLabel,
+	payloadMeterPercent,
 	payloadText,
 	RESPONSE_EMPTY_MESSAGE,
 	RESPONSE_SCOPE_NOTE,
@@ -154,6 +156,12 @@ describe('payload presentation', () => {
 		expect(payloadLengthLabel(null)).toBe('长度未知');
 		expect(PAYLOAD_SCOPE_NOTE).toContain('单报文');
 		expect(PAYLOAD_SCOPE_NOTE).toContain('4KB');
+		expect(PAYLOAD_MAX_BYTES).toBe(4096);
+		expect(payloadMeterPercent(2048)).toBe(50);
+		expect(payloadMeterPercent(4096)).toBe(100);
+		expect(payloadMeterPercent(8192)).toBe(100);
+		expect(payloadMeterPercent(0)).toBe(0);
+		expect(payloadMeterPercent(null)).toBe(0);
 	});
 });
 

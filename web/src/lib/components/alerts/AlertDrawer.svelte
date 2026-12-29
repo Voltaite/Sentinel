@@ -413,7 +413,7 @@
 		{/if}
 
 		<div
-			class="flex shrink-0 flex-wrap gap-1 border-b border-line bg-surface px-2 py-1.5"
+			class="flex shrink-0 items-stretch overflow-x-auto border-b border-line bg-surface px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
 			role="tablist"
 			aria-label="告警详情页签"
 			tabindex="-1"
@@ -424,7 +424,10 @@
 					type="button"
 					id={`alert-tab-${tab.key}`}
 					role="tab"
-					class="btn btn-sm {activeTab === tab.key ? 'btn-primary' : 'btn-ghost'}"
+					class="-mb-px inline-flex h-9 shrink-0 items-center border-b-2 px-2.5 text-[12px] leading-none whitespace-nowrap transition-colors duration-150 motion-reduce:transition-none {activeTab ===
+					tab.key
+						? 'border-primary font-semibold text-ink'
+						: 'border-transparent text-ink-3 hover:text-ink'}"
 					aria-selected={activeTab === tab.key}
 					aria-controls={`alert-panel-${tab.key}`}
 					tabindex={activeTab === tab.key ? 0 : -1}

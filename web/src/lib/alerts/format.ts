@@ -653,6 +653,14 @@ export function formatFlowId(flowId: string | null | undefined): string {
 	return trimmed || '—';
 }
 
+/** Compact flow id for dense cards (first 4 + last 4 digits); full digits stay in `title`. */
+export function formatShortFlowId(flowId: string | null | undefined): string {
+	const trimmed = (flowId ?? '').trim();
+	if (!trimmed) return '—';
+	if (trimmed.length <= 12) return trimmed;
+	return `${trimmed.slice(0, 4)}…${trimmed.slice(-4)}`;
+}
+
 export function timelineKindLabel(kind: string): string {
 	switch (kind) {
 		case 'alert':

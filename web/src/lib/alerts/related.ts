@@ -55,6 +55,8 @@ export interface RelatedGroupSummary {
 	count: number;
 	/** Most frequent signature in the group; ties prefer the newest occurrence. */
 	primarySignature: RelatedSignatureStat | null;
+	/** Top two signatures by count (same tie-break as `primarySignature`). */
+	signatureDistribution: RelatedSignatureStat[];
 	latestTs: string | null;
 }
 
@@ -97,12 +99,15 @@ export function sortAlertsNewestFirst(items: readonly AlertItem[]): AlertItem[] 
 }
 
 /**
- * Pick the most frequent signature label for a group. The input is sorted
- * newest first before counting, so ties resolve to the most recent occurrence
- * regardless of the caller's order and the input array is not mutated.
+ * Rank signatures in a group by count (ties prefer the newest occurrence).
+ * The input is sorted newest first before counting, so callers do not need to
+ * pre-sort and the input array is not mutated.
  */
-export function primarySignature(items: readonly AlertItem[]): RelatedSignatureStat | null {
-	if (items.length === 0) return null;
+export function signatureDistribution(
+	items: readonly AlertItem[],
+	limit = 2
+): RelatedSignatureStat[] {
+	if (items.length === 0) return [];
 	const sorted = sortAlertsNewestFirst(items);
 	const counts = new Map<string, { count: number; firstIndex: number }>();
 	sorted.forEach((item, index) => {
@@ -114,17 +119,20 @@ export function primarySignature(items: readonly AlertItem[]): RelatedSignatureS
 			counts.set(label, { count: 1, firstIndex: index });
 		}
 	});
-	let best: { label: string; count: number; firstIndex: number } | null = null;
-	for (const [label, stat] of counts) {
-		if (
-			!best ||
-			stat.count > best.count ||
-			(stat.count === best.count && stat.firstIndex < best.firstIndex)
-		) {
-			best = { label, count: stat.count, firstIndex: stat.firstIndex };
-		}
-	}
-	return best ? { label: best.label, count: best.count } : null;
+	const ranked = [...counts.entries()]
+		.map(([label, stat]) => ({ label, count: stat.count, firstIndex: stat.firstIndex }))
+		.sort((left, right) => right.count - left.count || left.firstIndex - right.firstIndex);
+	const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 2;
+	return ranked.slice(0, safeLimit).map(({ label, count }) => ({ label, count }));
+}
+
+/**
+ * Pick the most frequent signature label for a group. The input is sorted
+ * newest first before counting, so ties resolve to the most recent occurrence
+ * regardless of the caller's order and the input array is not mutated.
+ */
+export function primarySignature(items: readonly AlertItem[]): RelatedSignatureStat | null {
+	return signatureDistribution(items, 1)[0] ?? null;
 }
 
 /** Aggregate the four `/related` groups for the drawer summary and group headers. */
@@ -139,6 +147,7 @@ export function buildRelatedSummary(related: AlertRelated): RelatedSummary {
 			items,
 			count: items.length,
 			primarySignature: primarySignature(items),
+			signatureDistribution: signatureDistribution(items, 2),
 			latestTs: items[0]?.ts ?? null
 		};
 	});
@@ -173,7 +182,7 @@ export function relatedSummaryNote(
 	// The drawer renders its own single empty-state message when total is 0.
 	if (summary.total === 0) return '';
 	if (summary.overlap > 0) {
-		return `四组合计 ${summary.total} 条 · 去重后 ${summary.unique} 条（同一告警可同时属于多组）`;
+		return `四组合计 ${summary.total} 条 · 去重后 ${summary.unique} 条（同一告警可同时属于多组） · 重叠 ${summary.overlap} 条`;
 	}
 	return `共 ${summary.total} 条`;
 }

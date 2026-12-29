@@ -93,9 +93,18 @@ export function payloadEmptyMessage(ruleSource: string | null | undefined): stri
 
 export const PAYLOAD_SCOPE_NOTE = '触发报文的载荷（单报文，上限 4KB）';
 
+/** Collector-side payload cap; drives the 4 KB meter in the drawer. */
+export const PAYLOAD_MAX_BYTES = 4096;
+
 export function payloadLengthLabel(length: number | null | undefined): string {
 	if (length === null || length === undefined || !Number.isFinite(length)) return '长度未知';
 	return `${length} 字节`;
+}
+
+/** Meter width in 0..100 percent for the payload length against the 4 KB cap. */
+export function payloadMeterPercent(length: number | null | undefined): number {
+	if (length === null || length === undefined || !Number.isFinite(length) || length <= 0) return 0;
+	return Math.min(100, Math.max(0, Math.round((length / PAYLOAD_MAX_BYTES) * 1000) / 10));
 }
 
 export const RESPONSE_SCOPE_NOTE = '失陷判定的流回包摘录（最多 8 KiB）';

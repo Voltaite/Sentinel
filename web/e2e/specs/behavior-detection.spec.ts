@@ -550,6 +550,13 @@ test('behavior alert drawer loads the evidence section and keeps the raw record 
 		'2026-12-16 08:00:00 至 2026-12-16 09:00:00'
 	);
 	await expect(section).toContainText(SUMMARY);
+	const entriesDetails = section.locator('details');
+	await expect(entriesDetails).toHaveCount(1);
+	await expect(entriesDetails).not.toHaveAttribute('open', '');
+	await expect(entriesDetails.locator('summary')).toContainText('查看全部');
+	await expect(evidenceValue(section, '连接数')).not.toBeVisible();
+	await entriesDetails.locator('summary').click();
+	await expect(entriesDetails).toHaveAttribute('open', '');
 	await expect(evidenceValue(section, '连接数')).toHaveText('24');
 	await expect(evidenceValue(section, '持续时长')).toHaveText('720 秒');
 	await expect(evidenceValue(section, '连接间隔中位数')).toHaveText('30 秒');
@@ -616,6 +623,10 @@ test('new-domain behavior alerts show the Chinese event type and baseline eviden
 	const section = drawer.getByTestId('alert-behavior-section');
 	await expect(section).toBeVisible();
 	await expect(evidenceValue(section, '模型')).toHaveText('新增域名');
+	const newDomainDetails = section.locator('details');
+	await expect(newDomainDetails).not.toHaveAttribute('open', '');
+	await newDomainDetails.locator('summary').click();
+	await expect(newDomainDetails).toHaveAttribute('open', '');
 	await expect(evidenceValue(section, '域名')).toHaveText('new.example.test');
 	await expect(evidenceValue(section, '查询次数')).toHaveText('12');
 	await expect(evidenceValue(section, '涉及主机')).toHaveText('2 台主机');

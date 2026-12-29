@@ -26,13 +26,93 @@ export function timelineWindowLabel(seconds: number): string {
 	return match ? match.label : `${seconds} 秒`;
 }
 
-/** Same-day timeline entries show time only; cross-day entries include the date. */
-export function timelineEntryTimeLabel(
+export interface TimelineKindCount {
+	kind: string;
+	label: string;
+	count: number;
+}
+
+const TIMELINE_COUNT_DEFS = [
+	{ kind: 'alert', label: '告警' },
+	{ kind: 'flow', label: '流' },
+	{ kind: 'dns', label: 'DNS' },
+	{ kind: 'http', label: 'HTTP' },
+	{ kind: 'tls', label: 'TLS' }
+] as const;
+
+/** Event type counts for the timeline summary row (fixed order, zeros included). */
+export function timelineKindCounts(
+	items: readonly Pick<TimelineEntry, 'kind'>[]
+): TimelineKindCount[] {
+	const counts = new Map<string, number>();
+	for (const item of items) {
+		counts.set(item.kind, (counts.get(item.kind) ?? 0) + 1);
+	}
+	const result: TimelineKindCount[] = TIMELINE_COUNT_DEFS.map((def) => ({
+		kind: def.kind,
+		label: def.label,
+		count: counts.get(def.kind) ?? 0
+	}));
+	for (const [kind, count] of counts) {
+		if (!TIMELINE_COUNT_DEFS.some((def) => def.kind === kind)) {
+			result.push({ kind, label: timelineKindLabel(kind), count });
+		}
+	}
+	return result;
+}
+
+export interface TimelineMiniTick {
+	leftPercent: number;
+	kind: string;
+	current: boolean;
+}
+
+/**
+ * Mini-timeline tick positions inside the symmetric backend window
+ * `[anchor - window, anchor + window]`, clamped to 0..100%.
+ */
+export function timelineMiniTicks(
+	items: readonly TimelineEntry[],
+	anchorTs: string | null | undefined,
+	windowSeconds: number,
+	currentAlertId?: string | null
+): TimelineMiniTick[] {
+	const anchor = anchorTs ? Date.parse(anchorTs) : Number.NaN;
+	if (!Number.isFinite(anchor)) return [];
+	const spanMs =
+		Number.isFinite(windowSeconds) && windowSeconds > 0 ? windowSeconds * 1000 : 3600 * 1000;
+	const start = anchor - spanMs;
+	const total = spanMs * 2;
+	const ticks: TimelineMiniTick[] = [];
+	for (const item of items) {
+		const ts = Date.parse(item.ts);
+		if (!Number.isFinite(ts)) continue;
+		const ratio = (ts - start) / total;
+		const leftPercent = Math.min(100, Math.max(0, Math.round(ratio * 1000) / 10));
+		const current =
+			item.kind === 'alert' &&
+			Boolean(currentAlertId) &&
+			Boolean(item.alert_id) &&
+			item.alert_id === currentAlertId;
+		ticks.push({ leftPercent, kind: item.kind, current });
+	}
+	return ticks;
+}
+
+export interface TimelineTimeLines {
+	/** Empty on the same Shanghai day as the anchor. */
+	date: string;
+	time: string;
+}
+
+/** Split a timeline time label into date/time lines (same-day keeps time only). */
+export function timelineEntryTimeLines(
 	ts: string,
 	anchorTs?: string | null
-): string {
+): TimelineTimeLines {
 	const entry = formatShanghaiTimeParts(ts);
-	if (!entry) return '—';
+	if (!entry) return { date: '', time: '—' };
+	const time = `${entry.hour}:${entry.minute}:${entry.second}`;
 	const anchor = anchorTs ? formatShanghaiTimeParts(anchorTs) : null;
 	if (
 		anchor &&
@@ -40,9 +120,18 @@ export function timelineEntryTimeLabel(
 		anchor.month === entry.month &&
 		anchor.day === entry.day
 	) {
-		return `${entry.hour}:${entry.minute}:${entry.second}`;
+		return { date: '', time };
 	}
-	return formatTimestamp(ts);
+	return { date: `${entry.year}-${entry.month}-${entry.day}`, time };
+}
+
+/** Same-day timeline entries show time only; cross-day entries include the date. */
+export function timelineEntryTimeLabel(
+	ts: string,
+	anchorTs?: string | null
+): string {
+	const lines = timelineEntryTimeLines(ts, anchorTs);
+	return lines.date ? `${lines.date} ${lines.time}` : lines.time;
 }
 
 export interface TimelineEntryView {

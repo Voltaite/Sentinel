@@ -14,6 +14,7 @@ import {
 	formatEventTimeRange,
 	formatFlowId,
 	formatGroupEndpoints,
+	formatShortFlowId,
 	formatProtocolValue,
 	HOST_COMPROMISED_HINT,
 	hostCompromisedAssets,
@@ -623,5 +624,12 @@ describe('presentation helpers', () => {
 		expect(formatFlowId('18446744073709551615')).toBe('18446744073709551615');
 		expect(formatFlowId('')).toBe('—');
 		expect(formatFlowId(null)).toBe('—');
+	});
+
+	it('shortens long flow ids only for dense cards', () => {
+		expect(formatShortFlowId('1234567890123456789')).toBe('1234…6789');
+		expect(formatShortFlowId('123456789012')).toBe('123456789012');
+		expect(formatShortFlowId('')).toBe('—');
+		expect(formatShortFlowId(null)).toBe('—');
 	});
 });
