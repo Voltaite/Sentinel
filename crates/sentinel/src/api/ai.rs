@@ -462,7 +462,7 @@ pub async fn get_ai_thread(
         (status = 403, description = "Only an analyst or admin may run AI analysis", body = super::ErrorResponse),
         (status = 404, description = "Alert not found in the query window", body = super::ErrorResponse),
         (status = 409, description = "The alert already has an AI request in flight", body = super::ErrorResponse),
-        (status = 503, description = "AI disabled/unconfigured, busy or upstream unavailable", body = super::ErrorResponse),
+        (status = 503, description = "AI disabled/unconfigured, busy, upstream unavailable, model output truncated (finish_reason length) or content filtered (finish_reason content_filter)", body = super::ErrorResponse),
         (status = 500, description = "Internal failure", body = super::ErrorResponse)
     ),
     security(("session_cookie" = []), ("bearer_token" = []))
@@ -512,11 +512,27 @@ pub async fn analyze_alert_ai(
         let context_value: Value = serde_json::from_str(&context_json)
             .map_err(|err| ApiError::internal("failed to parse AI context", &err))?;
         let messages = prompt::verdict_messages(&context_json);
-        let raw = client::complete(&config, &messages)
+        let completion = client::complete(&config, &messages)
             .await
             .map_err(map_ai_error)?;
+        let raw = completion.content;
         let parsed = verdict::parse_verdict(&raw);
         audit_guard.set_verdict(parsed.as_ref().map(|entry| entry.verdict.clone()));
+        if parsed.is_none() {
+            match completion.finish_reason.as_deref() {
+                Some("length") => {
+                    return Err(ApiError::unavailable(
+                        "模型输出达到上限被截断，请管理员调高 ai.max_output_tokens 后重试",
+                    ));
+                }
+                Some("content_filter") => {
+                    return Err(ApiError::unavailable(
+                        "AI 服务因内容安全策略拦截了模型输出，请检查告警内容后重试",
+                    ));
+                }
+                _ => {}
+            }
+        }
 
         let new_message =
             NewAiMessage::new(alert_id_text.clone(), AiMessageKind::Verdict, raw.clone())

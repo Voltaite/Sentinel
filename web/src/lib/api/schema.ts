@@ -8037,7 +8037,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description AI disabled/unconfigured, busy or upstream unavailable */
+            /** @description AI disabled/unconfigured, busy, upstream unavailable, model output truncated (finish_reason length) or content filtered (finish_reason content_filter) */
             503: {
                 headers: {
                     [name: string]: unknown;

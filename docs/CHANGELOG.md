@@ -2,6 +2,123 @@
 
 ## 未发布
 
+### 告警详情 AI 研判：结构化解析容错与未结构化展示修复（2026-12-29）
+
+**背景**
+
+部分模型会把结论包在 `<think>` 思考块中、输出尾逗号、`verdict` 大小写/空白
+不一致或把 `confidence` 写成数字字符串，导致界面显示「模型未按结构化格式返回」；
+达到输出 token 上限或内容过滤被截断时也只表现为格式错误并落不可用结论行；部分
+OpenAI 兼容上游在 `content_filter`/`length` 时返回 `message.content: null` 或省略
+`message`；未结构化的原始文本直接铺开可读性差。本次修复解析兼容、截断/过滤错误与
+前端兜底展示。
+
+**主要变化**
+
+- 后端解析（`crates/sentinel/src/ai/verdict.rs`）：
+  - 保持有界候选扫描（扫描窗口 ≤256 KiB、常规正向扫描最多 16 个候选 `{`、要求
+    完整闭合 JSON 对象）；删除遗留的首个 JSON 对象提取 helper。
+  - 成对 `<think>…</think>` **不设固定块数上限**：在 256 KiB 窗口内用嵌套深度状态机
+    线性处理全部成对块并跳过（标签 ASCII 大小写不敏感、允许标签内空白如
+    `</think >`，嵌套/游离闭合标签不 panic、不泄漏草稿）。think 标签扫描维护
+    `{`/`[` 容器栈与字符串/转义状态，只把容器内的 `"` 当 JSON 字符串；字符串内
+    `<think>`/`</think>` 不参与 think 深度/range，未转义换行退出字符串状态，状态在
+    think 边界重置。首轮忽略 think 内草稿对象寻找最终 JSON；无结果时剥离全部成对块后
+    重扫；仅存在成对 think 草稿时仍判为未解析。
+  - 未闭合 `<think>`：报告 `has_unclosed`，剥离已成对块后改用单次线性栈匹配 `{`/`}`，
+    **只保留最后 16 个闭合候选对象并从后往前解析**；仅在对象栈非空时处理字符串状态，
+    首个 `{` 前 prose 未配对引号不再影响 JSON 扫描，仍跟踪转义引号/字符串内花括号/
+    嵌套/多个对象；单遍线性、256 KiB 窗口不变，可避免 think 内草稿或大量 `{`
+    耗尽正向候选，并优先采用后续有效 verdict。固有边界：若未闭合 think 之后只有
+    一个草稿 verdict 且没有后续答案 JSON，文本上无法区分，仍可能采用该唯一对象。
+  - 最小尾逗号兼容：仅移除字符串外紧邻 `}`/`]` 的尾逗号（覆盖转义引号内的
+    `,`/`}`/`]` 字面量）；继续拒绝注释、单引号与其它宽松 JSON（不做宽松修复）；
+    不映射中文 `verdict`。`verdict` 支持首尾空白与 ASCII 大小写并归一化为三档
+    小写；`confidence` 接受数字或数字字符串（trim 后解析、非法/非有限按 0、四舍五入
+    并 clamp 0..=100）；字段上限保持 `summary≤1000`、`reasons≤8×500`、
+    `suggested_action≤1000`、`missing_context≤8×500`，非核心字段类型错误仅丢弃该字段。
+- 截断、内容过滤与响应兼容（`crates/sentinel/src/ai/client.rs`、
+  `crates/sentinel/src/api/ai.rs`）：
+  - 非流式 `complete` 返回 `Completion { content, finish_reason }`；
+    `CompletionChoice.message` 可为缺省，`choice.message.content` 可为 `null`/缺省
+    并按空串处理，仍保留 `finish_reason`；`finish_reason` 做 trim + ASCII 小写归一
+    （如 `" LENGTH "`→`length`）。
+  - 首判 `parse_verdict` 失败（`parsed=None`）且 `finish_reason=length`（含
+    `message.content:null` 或省略 `message`）返回 503 `unavailable`：「模型输出
+    达到上限被截断，请管理员调高 ai.max_output_tokens 后重试」；
+    `finish_reason=content_filter` 返回 503 `unavailable`：「AI 服务因内容安全策略
+    拦截了模型输出，请检查告警内容后重试」。两种失败均不写 `alert_ai_messages`
+    verdict 行、不落原始文本，仅记 `alert.ai.analyze` failure 审计（details 键仅
+    `duration_ms`/`model`/`verdict`）。解析成功时即使 `finish_reason=length` 仍按
+    已解析结果保存；其它普通解析失败（含 `finish_reason` 缺省）仍 200 写入 raw +
+    `parsed=null` 供前端未结构化展示。
+- 提示词（`crates/sentinel/src/ai/prompt.rs`）：首次研判用户提示收紧为只输出单个
+  严格 JSON 对象、不使用 markdown 代码块、不输出思考过程或 `<think>` 标签、无尾逗号、
+  双引号/避免未转义换行引号、`confidence` 为 0–100 数字、`verdict` 精确小写英文；并
+  建议更简洁的字段长度（摘要/建议动作 ≤300 字，理由/缺失证据各 ≤5 条、每条 ≤200 字；
+  服务端解析上限仍兼容旧值）。
+- 前端（`web/src/lib/alerts/ai.ts`、`AlertAiPanel.svelte`）：新增有界的
+  `formatVerdictRaw`（仅在 `parsedVerdict === null` 时计算）：UTF-8 字节超 256 KiB
+  直接返回原文；最多尝试 16 个候选 `{`、16 个代码围栏、4 组成对 `<think>`、嵌套深度
+  上限 64、pretty 输出上限 512 KiB（超深/超大回退原文）；单遍/限量搜索、无回溯正则。
+  先做引号感知的 `{...}`/`[...]` JSON 外观保护（覆盖截断、尾逗号、数组；未闭合容器
+  保护到扫描窗口末尾）再提取 think，JSON 字符串内 `<think>` 字面量不被提取或改写；
+  `findFencedJson` 跳过完整非 json 代码块，合法 JSON 对象/数组（整段、`json` 代码块
+  或首个容器，含周边说明）可缩进美化，否则保留原文；分离成对 `<think>` 折叠为
+  「模型思考过程」，未闭合 think 在不丢正文前提下拆分/保留；思考/正文限高滚动
+  `<pre>`、HTML 文本按纯文本 inert 渲染，不做宽松 JSON 修复/eval/HTML 注入。未结构化
+  提示文案区分权限：可写用户为“模型未按约定 JSON 结构或字段返回（也可能因上游未提供
+  finish_reason 而被截断）。可点击「重新研判」重试；若反复出现，请管理员检查模型
+  配置与 max_output_tokens 上限。”；viewer 为“模型未按约定 JSON 结构或字段返回
+  （也可能因上游未提供 finish_reason 而被截断）。请由分析员或管理员重新研判；若
+  反复出现，请管理员检查模型配置与 max_output_tokens 上限。”。
+- 契约与文档：OpenAPI analyze 503 描述补充 output truncated / content filtered 说明，
+  契约文件仅按此描述再生成（未改 DTO）；`CONTEXT.md`、`docs/ARCHITECTURE.md`、
+  `docs/ADMIN.md` §2.12、`docs/USER.md` §2.4、`docs/KNOWN_ISSUES.md` §4.15 同步最新
+  解析容错边界、截断/过滤错误、未闭合 think 边界与前端兜底展示。
+
+**测试与验证**
+
+- Rust：`ai/verdict.rs` 新增 6 块以上成对 think 全跳过、嵌套/空白/大小写标签（如
+  `<THINK>`/`</THINK >`）、`think_tags_inside_json_strings_do_not_break_boundaries`、
+  `unclosed_think_prose_quotes_do_not_poison_json_scanning`、未闭合 think 优先后续
+  verdict/唯一草稿断言且大量 `{` 不耗尽候选、前导对象/包装对象、尾逗号含转义引号、
+  verdict 大小写空白/数字字符串 confidence/中文 verdict 拒绝、截断 JSON 拒绝、
+  256 KiB 上限回归；`ai/client.rs` 覆盖 `finish_reason` 的 trim/小写、
+  `message.content:null`/缺 `message`/缺 `content` 保留 `finish_reason`、缺少/空
+  `choices`/`content` 非字符串报协议错误与字符上限；`tests/ai_analysis.rs` 覆盖
+  length/content_filter（含 `content:null`/缺 message）明确 503、不落 verdict 行、
+  普通解析失败保存 raw、`parsed Some` 且 `length` 仍保存、失败审计 details 键集合。
+  验证：后端 ai 单测 **47 passed**、`ai_analysis` **12 passed**、`openapi check` 通过。
+- 前端：`web/src/lib/alerts/ai.test.ts` 新增 `formatVerdictRaw`（JSON 美化、代码块/
+  周边 prose、不宽松修复、多 think 合并、未闭合 think、JSON 字符串内 `<think>` 字面量、
+  截断/尾逗号/数组内 `<think>`、非 json 围栏前置、深层/大输出回退、有界候选/think/
+  围栏与超 256 KiB UTF-8 输入、HTML inert、空/长文本）；
+  E2E `web/e2e/specs/alert-ai.spec.ts` 覆盖 analyst 未结构化卡片/折叠思考过程/格式化
+  JSON/重新研判与 viewer 只读 fallback 及提示文案区分。
+  验证：Vitest **1193 passed**（`ai.test.ts` **40 passed**）；Playwright
+  `alert-ai` + `settings-form-layout` **11 passed**。
+
+**已知限制**
+
+- 后端解析仍是有界最小兼容：256 KiB 扫描窗口、常规正向扫描最多 16 个候选 `{`、
+  完整闭合 JSON 对象要求；成对 think 块线性处理全部（不设固定块数上限）；不映射中文
+  `verdict`；不接受注释、单引号、未闭合 JSON 等宽松语法；超出窗口/候选或非严格 JSON
+  仍会落到未结构化卡片。
+- 未闭合 think 采用“最后 16 个闭合候选对象反向解析”的启发式消歧：仅对象栈非空时
+  处理字符串状态（prose 未配对引号不影响；仍跟踪转义引号/花括号/嵌套/多对象），通常
+  可跳过 think 内草稿并取后续答案 JSON，但若文本里只有一个未闭合 think 内的草稿
+  verdict 且没有后续答案 JSON，无法区分草稿与最终答案，可能采用该唯一对象。前端
+  fallback 最多提取 4 组成对 think、16 候选/围栏、嵌套深度上限 64、pretty 输出上限
+  512 KiB；超 256 KiB UTF-8、超深或超大均直接显示原文；JSON 外观保护覆盖截断/
+  尾逗号/数组，JSON 字符串内 `<think>` 字面量不提取；完整非 json 围栏会跳过。
+- 流式 SSE 追问当前只解析 `delta.content` 与 `[DONE]`，**不检查上游
+  `finish_reason`**；流中途因 token 上限截断时不会出现专门的 `length` 错误提示，
+  可能仅表现为未完成/错误。
+- `finish_reason=length`/`content_filter` 仅在 `parsed=None` 时转为明确 503 且不
+  落库；若解析成功即使上游报 `length` 仍保存已解析结论；普通解析失败仍写入 raw 行
+  供 fallback 查看。
+
 ### 告警详情抽屉重构：顶部摘要 + 页签，补齐 payload、流向与时间线（2026-12-28）
 
 **背景**

@@ -24,15 +24,16 @@ pub const SYSTEM_PROMPT: &str = "你是 Sentinel 告警研判助手，负责判�
 
 /// First-verdict user instruction. Output must be one JSON object, no fences.
 pub const VERDICT_INSTRUCTION: &str = "请基于下方 <alert_context> 中的 JSON 数据完成首次研判。\n\
-只输出一个 JSON 对象，不要使用 markdown 代码块，不要输出 JSON 之外的任何文字。\n\
-JSON 对象结构：\n\
+只输出一个 JSON 对象，不要使用 markdown 代码块，不要输出 JSON 之外的任何文字；不要输出思考过程或 <think> 标签，只输出最终 JSON。\n\
+JSON 必须严格合法：不要尾逗号；字符串使用双引号并避免未转义换行/引号；confidence 必须是 0 到 100 的数字；verdict 必须精确使用小写英文 true_positive、false_positive 或 uncertain（不接受其它大小写外的写法或中文同义词）。\n\
+JSON 对象结构（内容保持简洁，避免输出过长）：\n\
 {\n\
   \"verdict\": \"true_positive\" | \"false_positive\" | \"uncertain\",\n\
   \"confidence\": 0 到 100 的整数,\n\
-  \"summary\": \"不超过 1000 字的结论摘要\",\n\
-  \"reasons\": [\"最多 8 条、每条不超过 500 字的判断依据\"],\n\
-  \"suggested_action\": \"给值班管理员的后续核查建议（只是建议，不修改处置状态）\",\n\
-  \"missing_context\": [\"证据不足时说明还缺少哪些信息\"]\n\
+  \"summary\": \"不超过 300 字的结论摘要\",\n\
+  \"reasons\": [\"最多 5 条、每条不超过 200 字的判断依据\"],\n\
+  \"suggested_action\": \"不超过 300 字的后续核查建议（只是建议，不修改处置状态）\",\n\
+  \"missing_context\": [\"最多 5 条、每条不超过 200 字；证据不足时说明还缺少哪些信息\"]\n\
 }\n\
 verdict 三档含义：\n\
 - true_positive：基本确定是真实入侵或攻击行为；\n\
@@ -178,6 +179,20 @@ mod tests {
         assert_eq!(messages[1].role, "user");
         assert!(messages[1].content.contains("只输出一个 JSON 对象"));
         assert!(messages[1].content.contains("不要使用 markdown 代码块"));
+        for phrase in [
+            "不要输出思考过程或 <think> 标签",
+            "不要尾逗号",
+            "verdict 必须精确使用小写英文",
+            "confidence 必须是 0 到 100 的数字",
+            "未转义换行",
+            "不超过 300 字",
+            "最多 5 条、每条不超过 200 字",
+        ] {
+            assert!(
+                messages[1].content.contains(phrase),
+                "missing phrase {phrase}"
+            );
+        }
         assert!(messages[1].content.contains("true_positive"));
         assert!(messages[1].content.contains("false_positive"));
         assert!(messages[1].content.contains("uncertain"));

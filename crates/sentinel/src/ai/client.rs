@@ -53,12 +53,16 @@ struct CompletionResponse {
 
 #[derive(Deserialize)]
 struct CompletionChoice {
-    message: CompletionMessage,
+    #[serde(default)]
+    message: Option<CompletionMessage>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct CompletionMessage {
-    content: String,
+    #[serde(default)]
+    content: Option<String>,
 }
 
 fn max_output_chars(config: &AiConfig) -> usize {
@@ -147,15 +151,36 @@ async fn send_request(
     check_status(response)
 }
 
-fn parse_completion_body(body: &[u8], max_chars: usize) -> Result<String, AiError> {
-    let parsed: CompletionResponse = serde_json::from_slice(body).map_err(|_| AiError::Protocol)?;
-    let first = parsed.choices.into_iter().next().ok_or(AiError::Protocol)?;
-    Ok(take_chars(&first.message.content, max_chars))
+/// Non-streaming completion result: capped text plus optional upstream
+/// `finish_reason` (for example `length` when the token limit was reached).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    /// `choices[0].message.content`, capped by the safety character limit.
+    pub content: String,
+    /// `choices[0].finish_reason`, when supplied by the provider.
+    pub finish_reason: Option<String>,
 }
 
-/// Non-streaming first verdict. Returns `choices[0].message.content` text,
-/// truncated to the character safety cap.
-pub async fn complete(config: &AiConfig, messages: &[ChatMessage]) -> Result<String, AiError> {
+fn parse_completion_body(body: &[u8], max_chars: usize) -> Result<Completion, AiError> {
+    let parsed: CompletionResponse = serde_json::from_slice(body).map_err(|_| AiError::Protocol)?;
+    let first = parsed.choices.into_iter().next().ok_or(AiError::Protocol)?;
+    let content = first
+        .message
+        .and_then(|message| message.content)
+        .unwrap_or_default();
+    let finish_reason = first
+        .finish_reason
+        .map(|reason| reason.trim().to_ascii_lowercase())
+        .filter(|reason| !reason.is_empty());
+    Ok(Completion {
+        content: take_chars(&content, max_chars),
+        finish_reason,
+    })
+}
+
+/// Non-streaming first verdict. Returns `choices[0].message.content` text
+/// (capped) and the provider's optional `finish_reason`.
+pub async fn complete(config: &AiConfig, messages: &[ChatMessage]) -> Result<Completion, AiError> {
     let limit = Duration::from_secs(config.timeout_secs);
     complete_with_timeout(config, messages, limit).await
 }
@@ -164,7 +189,7 @@ async fn complete_with_timeout(
     config: &AiConfig,
     messages: &[ChatMessage],
     limit: Duration,
-) -> Result<String, AiError> {
+) -> Result<Completion, AiError> {
     let max_chars = max_output_chars(config);
     let max_bytes = response_byte_cap(config);
     let result = tokio::time::timeout(limit, async {
@@ -570,15 +595,40 @@ mod tests {
     }
 
     #[test]
-    fn completion_body_parser_reads_message_content_and_caps_chars() {
+    fn completion_body_parser_reads_message_content_finish_reason_and_caps_chars() {
         let body = br#"{"choices":[{"message":{"content":"hello"}}]}"#;
-        assert_eq!(
-            parse_completion_body(body, max_output_chars(&test_config(String::new()))).unwrap(),
-            "hello"
-        );
+        let parsed =
+            parse_completion_body(body, max_output_chars(&test_config(String::new()))).unwrap();
+        assert_eq!(parsed.content, "hello");
+        assert_eq!(parsed.finish_reason, None);
+
+        let with_reason = serde_json::json!({
+            "choices": [{"message": {"content": "abcde"}, "finish_reason": " LENGTH "}]
+        });
+        let bytes = serde_json::to_vec(&with_reason).unwrap();
+        let parsed = parse_completion_body(&bytes, 3).unwrap();
+        assert_eq!(parsed.content, "abc");
+        assert_eq!(parsed.finish_reason.as_deref(), Some("length"));
+
+        let null_content =
+            br#"{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}"#;
+        let parsed = parse_completion_body(null_content, 100).unwrap();
+        assert_eq!(parsed.content, "");
+        assert_eq!(parsed.finish_reason.as_deref(), Some("content_filter"));
+
+        let missing_message = br#"{"choices":[{"finish_reason":"length"}]}"#;
+        let parsed = parse_completion_body(missing_message, 100).unwrap();
+        assert_eq!(parsed.content, "");
+        assert_eq!(parsed.finish_reason.as_deref(), Some("length"));
+
+        let missing_content = br#"{"choices":[{"message":{}}]}"#;
+        let parsed = parse_completion_body(missing_content, 100).unwrap();
+        assert_eq!(parsed.content, "");
+        assert_eq!(parsed.finish_reason, None);
+
         let long = serde_json::json!({"choices":[{"message":{"content":"abcde"}}]});
         let bytes = serde_json::to_vec(&long).unwrap();
-        assert_eq!(parse_completion_body(&bytes, 3).unwrap(), "abc");
+        assert_eq!(parse_completion_body(&bytes, 3).unwrap().content, "abc");
         assert_eq!(
             parse_completion_body(br#"{"choices":[]}"#, 100).unwrap_err(),
             AiError::Protocol
@@ -658,13 +708,14 @@ mod tests {
         let response = http_response(
             "200 OK",
             "application/json",
-            r#"{"choices":[{"message":{"content":"模型结论"}}]}"#,
+            r#"{"choices":[{"message":{"content":"模型结论"},"finish_reason":"stop"}]}"#,
         );
         let (base_url, request_rx) = spawn_once_server(response, Duration::ZERO).await;
         let config = test_config(base_url);
         let messages = vec![msg("system", "s"), msg("user", "u")];
-        let text = complete(&config, &messages).await.unwrap();
-        assert_eq!(text, "模型结论");
+        let completion = complete(&config, &messages).await.unwrap();
+        assert_eq!(completion.content, "模型结论");
+        assert_eq!(completion.finish_reason.as_deref(), Some("stop"));
 
         let request = request_rx.await.unwrap();
         let lower = request.to_ascii_lowercase();

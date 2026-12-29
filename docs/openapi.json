@@ -1660,7 +1660,7 @@
             }
           },
           "503": {
-            "description": "AI disabled/unconfigured, busy or upstream unavailable",
+            "description": "AI disabled/unconfigured, busy, upstream unavailable, model output truncated (finish_reason length) or content filtered (finish_reason content_filter)",
             "content": {
               "application/json": {
                 "schema": {

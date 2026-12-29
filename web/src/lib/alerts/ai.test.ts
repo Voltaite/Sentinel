@@ -4,6 +4,8 @@ import { ApiError, clearCsrfToken, setCsrfToken } from '../api/client';
 import {
 	AI_INVALID_RESPONSE_MESSAGE,
 	AI_VERDICT_UNPARSED_NOTICE,
+	MAX_JSON_NESTING_DEPTH,
+	MAX_VERDICT_SCAN_BYTES,
 	aiErrorMessage,
 	aiVerdictMeta,
 	analyzeAlertAi,
@@ -13,6 +15,7 @@ import {
 	formatAiConfidence,
 	formatAiTimestamp,
 	formatContextJson,
+	formatVerdictRaw,
 	getAlertAi,
 	normalizeAiVerdict,
 	parseAiErrorEnvelope,
@@ -722,5 +725,273 @@ describe('presentation helpers', () => {
 		expect(validateAiQuestion('字'.repeat(4000))).toBeNull();
 		expect(validateAiQuestion('  ' + '字'.repeat(4000) + '  ')).toBeNull();
 		expect(validateAiQuestion('字'.repeat(4001))).toContain('4000');
+	});
+});
+
+describe('formatVerdictRaw', () => {
+	it('pretty-prints a single-line JSON object', () => {
+		const result = formatVerdictRaw('{"verdict":"true_positive","confidence":92,"reasons":["a","b"]}');
+		expect(result).toEqual({
+			body: '{\n  "verdict": "true_positive",\n  "confidence": 92,\n  "reasons": [\n    "a",\n    "b"\n  ]\n}',
+			thinking: null,
+			hasThinking: false,
+			isJson: true,
+			formatted: true
+		});
+	});
+
+	it('finds JSON inside fences and surrounding prose, preserving the prose', () => {
+		const fenced = formatVerdictRaw(
+			'研判说明：\n```json\n{"verdict":"uncertain","confidence":55}\n```\n请核查。'
+		);
+		expect(fenced.isJson).toBe(true);
+		expect(fenced.formatted).toBe(true);
+		expect(fenced.thinking).toBeNull();
+		expect(fenced.body).toBe(
+			'研判说明：\n\n{\n  "verdict": "uncertain",\n  "confidence": 55\n}\n\n请核查。'
+		);
+		expect(fenced.body).not.toContain('```');
+
+		const prose = formatVerdictRaw('注意：{"a":1} 结束');
+		expect(prose.isJson).toBe(true);
+		expect(prose.body).toBe('注意：\n\n{\n  "a": 1\n}\n\n结束');
+	});
+
+	it('keeps the original text when JSON parsing fails or would need loose repair', () => {
+		const invalidFence = '```json\n{"verdict":"uncertain",\n```';
+		const fenced = formatVerdictRaw(invalidFence);
+		expect(fenced.isJson).toBe(false);
+		expect(fenced.formatted).toBe(false);
+		expect(fenced.body).toBe(invalidFence);
+
+		const trailingComma = '{"verdict":"uncertain",}';
+		const loose = formatVerdictRaw(trailingComma);
+		expect(loose.isJson).toBe(false);
+		expect(loose.formatted).toBe(false);
+		expect(loose.body).toBe(trailingComma);
+
+		const plain = '<b>not html</b> 模型原始输出';
+		const raw = formatVerdictRaw(plain);
+		expect(raw).toEqual({
+			body: plain,
+			thinking: null,
+			hasThinking: false,
+			isJson: false,
+			formatted: false
+		});
+	});
+
+	it('separates paired think blocks and merges multiple thinking sections', () => {
+		const single = formatVerdictRaw(
+			'<think>先分析规则命中与资产重要性</think>\n\n{"verdict":"true_positive"}'
+		);
+		expect(single.thinking).toBe('先分析规则命中与资产重要性');
+		expect(single.hasThinking).toBe(true);
+		expect(single.body).toBe('{\n  "verdict": "true_positive"\n}');
+		expect(single.isJson).toBe(true);
+
+		const multiple = formatVerdictRaw(
+			'<think>第一段</think>\n正文\n<think>第二段</think>\n{"a":1}'
+		);
+		expect(multiple.thinking).toBe('第一段\n\n第二段');
+		expect(multiple.hasThinking).toBe(true);
+		expect(multiple.body).toBe('正文\n\n{\n  "a": 1\n}');
+
+		const onlyThinking = formatVerdictRaw('<think>只有思考内容</think>');
+		expect(onlyThinking.thinking).toBe('只有思考内容');
+		expect(onlyThinking.hasThinking).toBe(true);
+		expect(onlyThinking.body).toBe('');
+		expect(onlyThinking.isJson).toBe(false);
+	});
+
+	it('handles an unclosed think block without losing possible body content', () => {
+		const withJson = formatVerdictRaw(
+			'<think>仍在推理\n{"verdict":"uncertain","confidence":60}'
+		);
+		expect(withJson.thinking).toBe('仍在推理');
+		expect(withJson.hasThinking).toBe(true);
+		expect(withJson.body).toBe('{\n  "verdict": "uncertain",\n  "confidence": 60\n}');
+		expect(withJson.isJson).toBe(true);
+
+		const withoutJson = formatVerdictRaw('正文开头<think>未闭合的补充内容');
+		expect(withoutJson.body).toBe('正文开头<think>未闭合的补充内容');
+		expect(withoutJson.thinking).toBeNull();
+		expect(withoutJson.hasThinking).toBe(false);
+		expect(withoutJson.isJson).toBe(false);
+	});
+
+	it('respects JSON string boundaries when literal <think> text appears in JSON', () => {
+		const pairedInside = formatVerdictRaw(
+			'{"summary":"literal <think>x</think> text","confidence":30}'
+		);
+		expect(pairedInside.isJson).toBe(true);
+		expect(pairedInside.formatted).toBe(true);
+		expect(pairedInside.thinking).toBeNull();
+		expect(pairedInside.hasThinking).toBe(false);
+		expect(pairedInside.body).toContain('"summary": "literal <think>x</think> text",');
+		expect(pairedInside.body).toContain('"confidence": 30');
+
+		const unclosedInside = formatVerdictRaw('{"summary":"literal <think> tag","confidence":30}');
+		expect(unclosedInside.isJson).toBe(true);
+		expect(unclosedInside.thinking).toBeNull();
+		expect(unclosedInside.body).toBe(
+			'{\n  "summary": "literal <think> tag",\n  "confidence": 30\n}'
+		);
+
+		const escaped = JSON.stringify({
+			summary: 'escaped " quote } and { brace <think>y</think> tail',
+			confidence: 31
+		});
+		const withEscapes = formatVerdictRaw(escaped);
+		expect(withEscapes.isJson).toBe(true);
+		expect(withEscapes.thinking).toBeNull();
+		expect(withEscapes.body).toBe(JSON.stringify(JSON.parse(escaped), null, 2));
+		expect(withEscapes.body).toContain('<think>y</think>');
+	});
+
+	it('keeps draft JSON inside paired think sections before parsing the real JSON body', () => {
+		const result = formatVerdictRaw(
+			'<think>draft {"verdict":"maybe","confidence":10}</think>{"verdict":"true_positive","confidence":90}'
+		);
+		expect(result.thinking).toBe('draft {"verdict":"maybe","confidence":10}');
+		expect(result.hasThinking).toBe(true);
+		expect(result.isJson).toBe(true);
+		expect(result.formatted).toBe(true);
+		expect(result.body).toBe('{\n  "verdict": "true_positive",\n  "confidence": 90\n}');
+	});
+
+	it('bounds work on pathological braces, think tags and oversized input', () => {
+		const braces = '{'.repeat(50_000);
+		const braceResult = formatVerdictRaw(braces);
+		expect(braceResult.body).toBe(braces);
+		expect(braceResult.thinking).toBeNull();
+		expect(braceResult.isJson).toBe(false);
+		expect(braceResult.formatted).toBe(false);
+
+		const invalidPairs = '{invalid}'.repeat(20_000);
+		const pairResult = formatVerdictRaw(invalidPairs);
+		expect(pairResult.body).toBe(invalidPairs);
+		expect(pairResult.isJson).toBe(false);
+		expect(pairResult.formatted).toBe(false);
+
+		const thinkTags = '<think>'.repeat(10_000);
+		const thinkResult = formatVerdictRaw(thinkTags);
+		expect(thinkResult.body).toBe(thinkTags);
+		expect(thinkResult.thinking).toBeNull();
+		expect(thinkResult.isJson).toBe(false);
+
+		const oversized = 'a'.repeat(MAX_VERDICT_SCAN_BYTES + 1);
+		expect(formatVerdictRaw(oversized)).toEqual({
+			body: oversized,
+			thinking: null,
+			hasThinking: false,
+			isJson: false,
+			formatted: false
+		});
+
+		const oversizedUtf8 = '中'.repeat(Math.floor(MAX_VERDICT_SCAN_BYTES / 3) + 1);
+		const utf8Result = formatVerdictRaw(oversizedUtf8);
+		expect(utf8Result.body).toBe(oversizedUtf8);
+		expect(utf8Result.isJson).toBe(false);
+	});
+
+	it('keeps HTML-like text inert as plain output and handles empty/long input', () => {
+		const htmlInJson = formatVerdictRaw('{"summary":"<b>不是 HTML</b>","confidence":30}');
+		expect(htmlInJson.isJson).toBe(true);
+		expect(htmlInJson.body).toContain('<b>不是 HTML</b>');
+		expect(htmlInJson.body).toContain('\n  "summary": "<b>不是 HTML</b>",');
+
+		for (const empty of ['', '   \n\t  ']) {
+			expect(formatVerdictRaw(empty)).toEqual({
+				body: '',
+				thinking: null,
+				hasThinking: false,
+				isJson: false,
+				formatted: false
+			});
+		}
+
+		const longText = 'x'.repeat(100_000);
+		const longRaw = formatVerdictRaw(longText);
+		expect(longRaw.body).toBe(longText);
+		expect(longRaw.isJson).toBe(false);
+
+		const longJson = JSON.stringify({ summary: 'y'.repeat(12_000) });
+		const longFormatted = formatVerdictRaw(longJson);
+		expect(longFormatted.isJson).toBe(true);
+		expect(longFormatted.formatted).toBe(true);
+		expect(longFormatted.body).toContain('\n  "summary": "');
+	});
+
+	it('protects think-like literals in truncated, trailing-comma and array JSON', () => {
+		const truncated = '{"summary":"literal <think>x</think> text","confidence":';
+		const truncatedView = formatVerdictRaw(truncated);
+		expect(truncatedView.body).toBe(truncated);
+		expect(truncatedView.thinking).toBeNull();
+		expect(truncatedView.hasThinking).toBe(false);
+		expect(truncatedView.isJson).toBe(false);
+		expect(truncatedView.formatted).toBe(false);
+
+		const trailingComma = '{"summary":"literal <think>x</think>","confidence":30,}';
+		const trailingView = formatVerdictRaw(trailingComma);
+		expect(trailingView.body).toBe(trailingComma);
+		expect(trailingView.thinking).toBeNull();
+		expect(trailingView.hasThinking).toBe(false);
+		expect(trailingView.isJson).toBe(false);
+
+		const arrayRaw = '["literal <think>x</think>", {"confidence":30}]';
+		const arrayView = formatVerdictRaw(arrayRaw);
+		expect(arrayView.isJson).toBe(true);
+		expect(arrayView.formatted).toBe(true);
+		expect(arrayView.thinking).toBeNull();
+		expect(arrayView.hasThinking).toBe(false);
+		expect(arrayView.body).toBe(JSON.stringify(JSON.parse(arrayRaw), null, 2));
+		expect(arrayView.body).toContain('<think>x</think>');
+
+		const truncatedArray = '["literal <think>x</think> tail';
+		const truncatedArrayView = formatVerdictRaw(truncatedArray);
+		expect(truncatedArrayView.body).toBe(truncatedArray);
+		expect(truncatedArrayView.thinking).toBeNull();
+		expect(truncatedArrayView.isJson).toBe(false);
+
+		const proseArray = formatVerdictRaw('说明 ["<think>x</think>", 1]');
+		expect(proseArray.isJson).toBe(true);
+		expect(proseArray.thinking).toBeNull();
+		expect(proseArray.body).toContain('说明');
+		expect(proseArray.body).toContain('<think>x</think>');
+		expect(proseArray.body).toContain('[\n  "<think>x</think>",\n  1\n]');
+	});
+
+	it('skips non-json fenced blocks and still finds the following json fence', () => {
+		const raw = '```js\ncode\n```\n```json\n{"a":1}\n```';
+		const result = formatVerdictRaw(raw);
+		expect(result.isJson).toBe(true);
+		expect(result.formatted).toBe(true);
+		expect(result.thinking).toBeNull();
+		expect(result.body).toContain('```js\ncode\n```');
+		expect(result.body).toContain('{\n  "a": 1\n}');
+		expect(result.body).not.toContain('```json');
+	});
+
+	it('falls back to original text for deeply nested or oversized pretty JSON', () => {
+		const depth = MAX_JSON_NESTING_DEPTH + 2;
+		const deep = `${'['.repeat(depth)}0${']'.repeat(depth)}`;
+		const deepResult = formatVerdictRaw(deep);
+		expect(deepResult.body).toBe(deep);
+		expect(deepResult.thinking).toBeNull();
+		expect(deepResult.isJson).toBe(false);
+		expect(deepResult.formatted).toBe(false);
+
+		const nestedDepth = 24;
+		const bigRaw = `${'['.repeat(nestedDepth)}${Array.from(
+			{ length: 12_000 },
+			() => '0'
+		).join(',')}${']'.repeat(nestedDepth)}`;
+		expect(bigRaw.length).toBeLessThan(MAX_VERDICT_SCAN_BYTES);
+		const bigResult = formatVerdictRaw(bigRaw);
+		expect(bigResult.body).toBe(bigRaw);
+		expect(bigResult.thinking).toBeNull();
+		expect(bigResult.isJson).toBe(false);
+		expect(bigResult.formatted).toBe(false);
 	});
 });
