@@ -59,6 +59,7 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 		asset_group: 'core',
 		criticality: 'high',
 		pcap_ref: 'capture/101.pcap.zst',
+		host_compromised: false,
 		triage_status: 'open',
 		assignee_id: null,
 		triage_updated_at: null,

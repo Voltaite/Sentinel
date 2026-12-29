@@ -22,6 +22,7 @@ pub mod alert_groups;
 pub mod alerts;
 pub mod assets;
 pub mod audit;
+pub mod compromise;
 pub mod dashboard;
 pub mod flows;
 pub mod ntp;
@@ -1832,7 +1833,12 @@ mod tests {
             .expect("bucket_seconds parameter");
         assert_eq!(bucket["schema"]["minimum"], 300);
         assert_eq!(bucket["schema"]["maximum"], 300);
-        for field in ["triage_status", "assignee_id", "triage_updated_at"] {
+        for field in [
+            "triage_status",
+            "assignee_id",
+            "triage_updated_at",
+            "host_compromised",
+        ] {
             assert!(
                 doc["components"]["schemas"]["AlertItem"]["properties"]
                     .get(field)
@@ -1892,6 +1898,7 @@ mod tests {
             "triage_status",
             "triage_counts",
             "rules",
+            "host_compromised",
         ] {
             assert!(
                 group_props.contains_key(field),
@@ -2445,6 +2452,7 @@ mod tests {
         for field in [
             "total",
             "high",
+            "compromised_hosts",
             "pending",
             "status_counts",
             "severity_distribution",
@@ -2462,6 +2470,11 @@ mod tests {
                 "AlertOverview missing {field}"
             );
         }
+        let workbench = &doc["components"]["schemas"]["Workbench"]["properties"];
+        assert!(
+            workbench.get("compromised_hosts").is_some(),
+            "Workbench missing compromised_hosts"
+        );
         let severity_counts =
             &doc["components"]["schemas"]["OverviewTrendPoint"]["properties"]["severity_counts"];
         assert_eq!(severity_counts["type"], "array");

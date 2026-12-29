@@ -105,6 +105,10 @@ pub struct AlertOverview {
     pub total: u64,
     /// Alerts with `severity = 1`.
     pub high: u64,
+    /// Unique assets (hosts) with a host-compromise judgement in this window;
+    /// `false_positive` alerts are excluded (same 5000-row capped state map as
+    /// the triage counts).
+    pub compromised_hosts: u64,
     /// Alerts still `open` (no triage row or an explicit `open` row).
     pub pending: u64,
     /// Counts for every triage status, including zeros.
@@ -810,6 +814,17 @@ async fn load_alert_overview(
     let (status_by_alert, triage_truncated) =
         load_non_open_states(state.auth.pool(), MAX_STATE_IDS).await?;
 
+    // 2b. Compromised hosts in the window (persisted judgements, false
+    //     positives excluded through the same capped state map).
+    let false_positive_ids = super::compromise::false_positive_ids(&status_by_alert);
+    let compromised_hosts = super::compromise::count_compromised_hosts(
+        state,
+        window.from,
+        window.to,
+        &false_positive_ids,
+    )
+    .await?;
+
     // 3. Severity trend, zero-filled from the bucket grid.
     let trend_sql = format!(
         "SELECT toDateTime64(toStartOfInterval(ts, INTERVAL {bucket} SECOND), 6, 'UTC') AS bucket, \
@@ -925,6 +940,7 @@ async fn load_alert_overview(
     Ok(AlertOverview {
         total,
         high,
+        compromised_hosts,
         pending,
         status_counts,
         triage_truncated,
@@ -2224,6 +2240,7 @@ mod tests {
             alerts: AlertOverview {
                 total: 1,
                 high: 0,
+                compromised_hosts: 0,
                 pending: 1,
                 status_counts: Vec::new(),
                 triage_truncated: false,

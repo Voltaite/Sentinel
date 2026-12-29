@@ -1756,6 +1756,12 @@ export interface components {
              */
             first_ts: string;
             /**
+             * @description True when at least one alert in this group has a persisted
+             *     host-compromise judgement (`host_compromised`) under the current
+             *     filters/window; `false_positive` alerts are excluded.
+             */
+            host_compromised: boolean;
+            /**
              * @description Latest matching alert time, UTC, microsecond precision.
              * @example 2026-12-14T03:19:05.123456Z
              */
@@ -2047,6 +2053,13 @@ export interface components {
              * @example 1234567890123456789
              */
             flow_id: string;
+            /**
+             * @description True when this alert's linked flow (`same sensor_id` and `flow_id`) was
+             *     `established` or `closed` and at least one end matches an asset, and the
+             *     alert's current triage state is not `false_positive`. Persisted in
+             *     `compromised_alerts`; `false` on SSE items until refreshed.
+             */
+            host_compromised: boolean;
             /** @description First MITRE tactic id. */
             mitre_tactic_id: string;
             /** @description First MITRE tactic name. */
@@ -2130,6 +2143,13 @@ export interface components {
         };
         /** @description Alert aggregates for one overview window. */
         AlertOverview: {
+            /**
+             * Format: int64
+             * @description Unique assets (hosts) with a host-compromise judgement in this window;
+             *     `false_positive` alerts are excluded (same 5000-row capped state map as
+             *     the triage counts).
+             */
+            compromised_hosts: number;
             /**
              * Format: int64
              * @description Alerts with `severity = 1`.
@@ -6934,6 +6954,13 @@ export interface components {
         WindowPreset: "1h" | "24h" | "7d";
         /** @description Workbench summary. */
         Workbench: {
+            /**
+             * Format: int64
+             * @description Unique assets (hosts) with a host-compromise judgement among alerts
+             *     matching the current filters and window; `false_positive` alerts are
+             *     excluded (same 5000-row capped state map as the triage counts).
+             */
+            compromised_hosts: number;
             /**
              * Format: int64
              * @description Matching alerts with `severity = 1`.

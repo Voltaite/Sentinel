@@ -100,6 +100,17 @@ const timelineComponent = readWebFile(timelineComponentPath);
 const timelineModule = readWebFile('src/lib/overview/timeline.ts');
 const overviewHeader = readWebFile('src/lib/components/overview/OverviewHeader.svelte');
 const dashboardPage = readWebFile('src/routes/dashboard/+page.svelte');
+const overviewKpi = readWebFile('src/lib/components/overview/OverviewKpi.svelte');
+const dashboardWorkbench = readWebFile(
+	'src/lib/components/dashboard/DashboardWorkbench.svelte'
+);
+
+describe('overview KPI grid', () => {
+	it('uses five columns on wide viewports for both overview and filtered workbench', () => {
+		expect(overviewKpi).toContain('wide:grid-cols-5');
+		expect(dashboardWorkbench).toContain('wide:grid-cols-5');
+	});
+});
 
 describe('overview timeline static contract', () => {
 	it('exposes the data-testid hooks on an accessible root without hiding the block', () => {

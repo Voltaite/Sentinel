@@ -104,7 +104,7 @@ test.describe('responsive layout', () => {
 		});
 	}
 
-	test('overview KPI grid is 4-in-a-row at 1920/1440 and 2x2 at 1366/1080', async ({
+	test('overview KPI grid is 5-in-a-row at 1920/1440, 2-per-row at 1366/1080 and single column at 720', async ({
 		page
 	}) => {
 		test.setTimeout(120_000);
@@ -115,10 +115,10 @@ test.describe('responsive layout', () => {
 		await waitPageReady(page, '/dashboard');
 
 		const grid = page
-			.locator('main div.grid.grid-cols-1.gap-2.md\\:grid-cols-2.wide\\:grid-cols-4')
+			.locator('main div.grid.grid-cols-1.gap-2.md\\:grid-cols-2.wide\\:grid-cols-5')
 			.first();
 		const cards = grid.locator(':scope > div');
-		await expect(cards).toHaveCount(4);
+		await expect(cards).toHaveCount(5);
 
 		async function rowGroups(): Promise<number[][]> {
 			const boxes = await cards.evaluateAll((elements) =>
@@ -142,33 +142,35 @@ test.describe('responsive layout', () => {
 		}
 
 		const rows1920 = await rowGroups();
-		expect(rows1920, '1920 should be one row of 4 cards').toHaveLength(1);
-		expect(rows1920[0]).toHaveLength(4);
+		expect(rows1920, '1920 should be one row of 5 cards').toHaveLength(1);
+		expect(rows1920[0]).toHaveLength(5);
 
 		await page.setViewportSize({ width: 1440, height: 900 });
 		await nextLayoutFrame(page);
 		const rows1440 = await rowGroups();
-		expect(rows1440, '1440 should keep one row of 4 cards').toHaveLength(1);
-		expect(rows1440[0]).toHaveLength(4);
+		expect(rows1440, '1440 should keep one row of 5 cards').toHaveLength(1);
+		expect(rows1440[0]).toHaveLength(5);
 
 		await page.setViewportSize({ width: 1366, height: 768 });
 		await nextLayoutFrame(page);
 		const rows1366 = await rowGroups();
-		expect(rows1366, '1366 should be a 2x2 grid (PLAN §12.5)').toHaveLength(2);
+		expect(rows1366, '1366 should wrap into rows of 2, 2 and 1').toHaveLength(3);
 		expect(rows1366[0]).toHaveLength(2);
 		expect(rows1366[1]).toHaveLength(2);
+		expect(rows1366[2]).toHaveLength(1);
 
 		await page.setViewportSize({ width: 1080, height: 1080 });
 		await nextLayoutFrame(page);
 		const rows1080 = await rowGroups();
-		expect(rows1080, '1080 should be a 2x2 grid').toHaveLength(2);
+		expect(rows1080, '1080 should wrap into rows of 2, 2 and 1').toHaveLength(3);
 		expect(rows1080[0]).toHaveLength(2);
 		expect(rows1080[1]).toHaveLength(2);
+		expect(rows1080[2]).toHaveLength(1);
 
 		await page.setViewportSize({ width: 720, height: 900 });
 		await nextLayoutFrame(page);
 		const rows720 = await rowGroups();
-		expect(rows720, '720 should stack to one column').toHaveLength(4);
+		expect(rows720, '720 should stack to one column').toHaveLength(5);
 		for (const row of rows720) expect(row).toHaveLength(1);
 	});
 });

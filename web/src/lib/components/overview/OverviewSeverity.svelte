@@ -37,6 +37,7 @@
 		workbenchSummary({
 			total_alerts: alerts.total,
 			high_alerts: 0,
+			compromised_hosts: 0,
 			pending_alerts: 0,
 			status_counts: alerts.status_counts,
 			triage_truncated: alerts.triage_truncated

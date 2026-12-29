@@ -5,6 +5,7 @@ import { expect, test, type Page } from '@playwright/test';
 
 import {
 	deleteAlerts,
+	deleteCompromisedAlerts,
 	deleteDnsByQuery,
 	deleteFlowsByFlowIds,
 	deleteHttpByHostname,
@@ -172,6 +173,7 @@ async function seedPassiveData(): Promise<void> {
 async function cleanupPassiveData(): Promise<void> {
 	const state = readState();
 	const { clickhouse, dbName } = state;
+	await deleteCompromisedAlerts(clickhouse, dbName, [ALERT_1_ID, ALERT_2_ID]);
 	await deleteAlerts(clickhouse, dbName, [ALERT_1_ID, ALERT_2_ID]);
 	await deleteDnsByQuery(clickhouse, dbName, DOMAIN);
 	await deleteHttpByHostname(clickhouse, dbName, DOMAIN);

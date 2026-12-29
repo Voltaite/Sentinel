@@ -212,6 +212,31 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - 两级展开：`GET /api/v1/alerts/groups/events` 列出事件（固定 60 秒桶），展开事件复用 `GET /api/v1/alerts` 列出原始告警并打开原详情抽屉；整组/按组批量处置用 `POST /api/v1/alerts/groups/state`（≤200 组、≤2000 条告警，SQLite 单事务写状态+逐条审计，不修改 ClickHouse 告警行）。
 - 共享筛选新增 `proto`（共 15 个参数）；既有 ClickHouse writer 的 `alert_id` 幂等去重与只读关联查询（见下）仍保留，但它们是不同机制，不是事件折叠。限制见 `docs/KNOWN_ISSUES.md` §4.10 与 `CONTEXT.md` 文末告警聚合小节。
 
+#### 主机失陷判定与提醒 —— 已实现
+
+- **判定任务（`crates/sentinel/src/compromise/{mod,queries}.rs`）**：`sentinel serve`
+  常驻启动（无配置开关），每 60 秒从 `min(游标, now - 15 分钟)` 扫描到当前，按 1 天
+  分块；`alerts` 与 `flows` 按 `(sensor_id, flow_id)` 内连接，流仅取
+  `established`/`closed`（`flow_id != 0`，流窗口右扩 10 分钟），告警要求
+  `flow_id != 0` 且 `src_asset`/`dst_asset` 至少一端非空；候选上限 50,000，触顶按
+  `(ts, alert_id)` keyset 续页；每块先读已有 `alert_id` 查差额再批量插入。查询带
+  服务端 `SETTINGS`（执行时间/线程数/结果行数）与客户端超时；单轮失败记 warn 且不
+  推进游标。首次启动/空表从 `now - 14 天` 回填，重启起点（含旧游标）夹取到
+  `now - 14 天`。结果写入 ClickHouse `compromised_alerts`（迁移 0004，TTL 180 天，
+  `ReplacingMergeTree(detected_at)` 按 `(sensor_id, ts, alert_id)` 去重）。
+- **API 查询与字段（`api/compromise.rs`，无新路由）**：`AlertOverview.compromised_hosts`
+  与 `Workbench.compromised_hosts`（时间窗/全部筛选内资产去重数，误报不计）、
+  `AlertGroupItem.host_compromised`（当前筛选/窗口内组内存在成立告警）、
+  `AlertItem.host_compromised`（列表/详情/关联/导出统一批量填充，SSE 默认 `false`）。
+  误报排除沿用 `load_non_open_states` 的 5000 条截断口径；4 个新查询均带服务端
+  `max_execution_time`/`max_threads=2`/`max_result_rows=10000`。
+- **前端**：总览默认与带筛选工作台在 `wide` 断点（≥1440）五卡一排，高危告警右侧新增
+  「已失陷主机」卡（`formatNumber(compromised_hosts)`、副文案随空窗口切换、不可点击）；
+  告警页折叠组签名列（窄屏改为移动摘要）与展开后的原始告警行级别徽章后显示红色
+  「主机已失陷」徽章（同一组行只显示一枚），详情抽屉顶部显示 `role="alert"` 红色横幅
+  （含流状态与涉及的 `src_asset`/`dst_asset` 非空者）。边界与已知取舍见
+  `docs/KNOWN_ISSUES.md` §4.16 与 `CONTEXT.md` 文末。
+
 #### 关联告警 —— 已实现
 
 - `GET /api/v1/alerts/{alert_id}/related`：返回四组结果 `same_flow`（同流，按 `flow_id` 分组；`community_id` 仅展示，不参与分组）、`same_five_tuple`、`same_src`、`same_dst`。`flow_id=0` 跳过同流组；未指定地址跳过对应侧源/目的组，空 `proto` 或两侧均未指定跳过五元组组，避免零元组协议异常互相串联；真实 IP 的 `flow_id=0` 行为告警仍可按源/目的地址关联。
@@ -241,11 +266,12 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 #### 事件模型（ClickHouse）—— 已实现
 
-共 10 张表，迁移位于 `crates/sentinel/migrations/clickhouse/`（`0001_schema`、`0002_alert_criticality`、`0003_rule_sources_snapshot`）：
+共 11 张表，迁移位于 `crates/sentinel/migrations/clickhouse/`（`0001_schema`、`0002_alert_criticality`、`0003_rule_sources_snapshot`、`0004_compromised_alerts`）：
 
 | 表 | 用途 | TTL |
 |---|---|---|
 | `alerts` | 告警 | 180 天 |
+| `compromised_alerts` | 主机失陷判定结果（一行一条成立告警，按 `(sensor_id, ts, alert_id)` 去重） | 180 天 |
 | `flows` | 流记录 | 14 天 |
 | `flows_1m` | 分钟级流预聚合（当前无写入方） | 90 天 |
 | `dns` | DNS 事件 | 90 天 |
@@ -571,6 +597,8 @@ API 查询 / SSE（2s 轮询）/ WebUI（告警详情按需读取 /raw 展示行
 
 协议异常：`[anomaly]` 默认启用（仅 `applayer`，`decode`/`stream` 默认关闭，默认忽略 8 项高噪声应用层事件，每分钟上限 20 条；修改需重启），consumer 按 §3.2 的 gate 过滤/去重/限速后写入同一个 `alerts` 表，`ingest` 计数暴露在 `/api/v1/sensor`。离线回放 `sentinel pcap replay` 同样把 anomaly 写入 `alerts`，但不套实时 gate/默认忽略/去重/限速；`--mode suricata` 的内嵌 `replay.yaml` 仍显式开启 `anomaly` 的 decode/stream/applayer 三类。
 
+主机失陷判定：`serve` 的 `compromise::supervise` 常驻每 60 秒查询 `alerts` 与 `flows` 并将成立判定写入 `compromised_alerts`；`/overview`、`/dashboard`、告警列表/详情/关联/导出与分组列表在读取时查询该表（误报按 SQLite 状态排除），细节见 §4.9。
+
 ### 4.2 配置、规则更新、应用与重启
 
 ```
@@ -723,6 +751,29 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 - 模型服务只收到 `context_json` 投影（告警摘要/签名/分类/严重级别/五元组/GeoIP 国家与 ASN/资产名称与分组/关键级别/MITRE/tags/CVE、处置状态与备注/负责人用户名、关联告警样本、签名历史计数、匹配抑制、行为或协议异常证据摘要）以及固定提示词、模型名、上下文的 `max_tokens` 与 `stream` 参数；不发送原始 EVE、PCAP、时间线或 `pcap_ref`。
 - 上游响应只取 `choices[0].message.content` 或 SSE `delta.content`；错误映射为统一错误信封并隐藏上游响应体、密钥与内部细节。
 
+### 4.9 主机失陷判定任务（周期扫描与查询）
+
+```
+serve 启动 compromise::supervise（常开，无配置）
+  ├─ 游标 None：max(compromised_alerts.ts)，空表用 now - 14d；再夹取到 now - 14d
+  ├─ 每 60s（首轮立即）：start = min(游标, now - 15m) 到 now，按 1d 分块
+  │    每块：
+  │      SELECT alerts × flows（同 sensor_id/flow_id；flow established|closed 且 flow_id!=0；
+  │        flow 窗口右扩 10m；alert flow_id!=0 且 src_asset/dst_asset 非空；候选 LIMIT 50000）
+  │      → 查块内已有 compromised_alerts.alert_id → 只插入差额（ReplacingMergeTree 兜底）
+  │      → 触顶按 (ts, alert_id) keyset 续页
+  │      → 失败 warn，整轮成功后才推进游标 = now
+  ▼
+ClickHouse compromised_alerts（TTL 180d，按 (sensor_id, ts, alert_id) 去重）
+  ▼
+API 查询：overview/dashboard 计数（uniqExact 资产，排除误报 id）
+          groups 页面组键匹配（页面时间边界）
+          alerts 列表/详情/关联/导出 attach（triage_status=false_positive 强制 false）
+          SSE 新告警默认 host_compromised=false
+```
+
+- 查询侧误报 list 来自 `load_non_open_states` 最近 5000 条非 `open` 状态；所有查询受 `operation_timeout_ms` 与服务端 `SETTINGS` 约束，后台任务失败不影响 HTTP 服务。
+
 ## 5. 部署形态与规格
 
 ### 5.1 当前部署形态
@@ -753,7 +804,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 
 | 对象 | 保留/预算 |
 |---|---|
-| ClickHouse 各事件表 | 按 3.4 节 TTL（alerts 180d、flows 14d、dns/tls/http/pcap/flows_1m 90d、sensor_stats 7d、rule_updates 180d、rule_sources 无 TTL） |
+| ClickHouse 各事件表 | 按 3.4 节 TTL（alerts 180d、compromised_alerts 180d、flows 14d、dns/tls/http/pcap/flows_1m 90d、sensor_stats 7d、rule_updates 180d、rule_sources 无 TTL） |
 | 被动资产测绘 | 不新增表、迁移或持久化聚合；查询时实时聚合，受上表原始 TTL 约束；列表窗口 ≤30 天、画像窗口 ≤90 天（默认 7 天）；每请求受执行时间/线程/结果行数与画像并发 ≤4 保护，超时/不可用映射 503 |
 | 追踪清单 | SQLite 0009 新增 2 张表（`watchlist_groups`/`watchlist_targets`，目标上限 1000、分组 100）；不新增 ClickHouse 表；命中统计查询时实时聚合，受原始 TTL 约束；列表窗口 ≤30 天、详情窗口 ≤90 天（默认 7 天）；每请求受执行时间/线程/结果行数、总预算与并发 ≤4 保护；查询失败按指标/小节降级 |
 | 告警 AI 研判线程 | SQLite `alert_ai_messages`（迁移 0010）按告警共享线程，持久化结论、追问与回答及结论的上下文快照（单份 ≤24 KiB）；当前无自动清理/保留上限，需手动清空或后续加清理；不落 ClickHouse |
@@ -797,6 +848,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 | WebUI 页面与大屏 | 已实现 | 含大屏与总览页头细节（#36） |
 | 深色主题 | 已实现 | `docs/PLAN.md` §16 已更新 |
 | 事件聚合/告警分组 | 已实现 | 折叠组 + 固定 UTC 60 秒事件桶、两级展开与整组/批量组处置；限制见 `docs/KNOWN_ISSUES.md` §4.10 |
+| 主机失陷判定与提醒 | 已实现 | `compromise` 常驻任务（60s/15min/10m 余量/14d 回填/1d 分块/50k 候选）写 `compromised_alerts`（迁移 0004，TTL 180d）；总览与工作台第 5 张「已失陷主机」卡、告警组/原始行徽章与详情抽屉红色横幅；限制见 `docs/KNOWN_ISSUES.md` §4.16 |
 | 大屏时钟与总览控件细节 | 已实现 | 北京时间时钟两行结构化、总览时间窗选中边框与刷新宽度稳定、总览「大屏展示」入口/时间窗口/自动 60s（#36） |
 | 行为分析引擎 | 已实现 | `sentinel serve` 周期任务（默认关闭，需重启生效）；原有四类模型（周期信标/DNS 隧道/疑似挖矿/内网发现与扫描）与新增五个未知威胁基线模型（新增域名/新增 ASN/新增指纹/自签证书/异常外传），共 11 个固定签名（SID 9100001–9100011、6 种行为事件类型）；DNS 隧道仅分析内网源与手工资产网段来源（目的不限，SQL 下推过滤）、熵只算子域且需 TXT/NULL/ANY 或失败率≥0.25；beacon 仅分析内网源与手工资产网段（与 DNS 隧道共用 `DnsSourceScope`，加载失败回退仅内网源）、要求每流总包≥3、同源同端口目的数≤3，且非 UDP 每连接需有回包（UDP 不要求）；非 UDP `connections` 按 `uniqExact(src_port)` 计真实连接、UDP 按 flow 记录 `count()`（避免长连接被流超时切片误报）；new_service/new_asn 与 new_host 目的侧要求协议区分的服务器响应证据（TCP/非 UDP 发起方向 ≥2 包、UDP ≥1 包且目的侧有回包；过滤单包 SYN 与 TCP SYN+RST），new_host 源侧不限回包；new_asn 空 seed 也写 `__baseline__` 标记；scan 活跃冷却在候选截断前过滤（不占名额并计 `skipped_cooldown`），scan 专用候选上限 2,000（其它模型仍 100）；`flow_id=0`、SQLite 冷却与基线（复用 `behavior_seen`，无新迁移/表）；限制见 `docs/KNOWN_ISSUES.md` §4.11 |
 | 协议异常告警接入 | 已实现 | `[anomaly]` 7 项默认仅启用 `applayer`（decode/stream 默认关闭、默认忽略 8 项高噪声应用层事件、每分钟上限 20 条；需重启生效）；87 条已知事件中文映射 + 四类兜底，固定 SID 9200001–9200099、severity 仅 3/4；应用层解析器诊断（`parser`/`proto_parser`/`proto_detect`）固定 severity 4、附加 `解析器诊断` tag，并按事件+无序 `/16` 网段对聚合去重至少 6 小时（配置 0 禁用；仅保留首条；诊断/非诊断各自独立 50,000 条上限，无 IP 用诊断空桶键）；`AnomalyGate` 内存去重/限速与 `try_send`；replay 落 `alerts` 不套实时 gate；无新表/迁移；限制见 `docs/KNOWN_ISSUES.md` §4.14 |
@@ -821,6 +873,7 @@ WebUI /tracking（导航第 7 项/共 9 项，URL 参数 q/type/group/priority/e
 - **协议异常接入（已实现）**：consumer 在既有 EVE 管线上接入 `anomaly` 事件，经纯函数 `AnomalyGate`（总开关/分层开关（默认仅 applayer）/默认忽略 8 项高噪声应用层事件（预计算集合）/固定窗口去重（默认 300 秒；非诊断与诊断使用两个独立有界表、各上限 50,000 条，应用层解析器诊断 `parser`/`proto_parser`/`proto_detect` 按事件+无序 `/16` 网段对聚合、窗口至少 6 小时且配置 0 禁用、无 IP 用诊断空桶键）/60 秒固定窗口限速（默认 20 条/分钟），状态在进程内存）过滤后映射为 `event_type=rule_source="protocol_anomaly"` 告警并 `try_send` 写入 `alerts`（队列满丢弃并计数，不阻塞规则告警）；固定 SID 9200001–9200099（87 条已知事件 + 4 个兜底）、severity 仅 3/4（解析器诊断固定 4 并覆盖已知表）、解析器诊断附加 `解析器诊断` tag、聚合窗口只保留首条 `raw`；`[anomaly]` 7 项全部重启生效并在设置页/设置 API 暴露，默认只影响缺省配置、诊断行为为内置规则无新配置键且旧快照自动生效，`/api/v1/sensor` `ingest` 增加 5 个计数；replay（含 `--mode suricata` 内嵌 `replay.yaml` 显式开启三类 anomaly）同样落 `alerts` 但保留全部输入 anomaly（不套 gate），摘要新增 `anomaly=<n>`；前端把未指定地址统一显示为「—」（含 Geo 不渲染画像链接），空 `proto` 组可展开/分页/整组处置，`/related` 对零元组不串联，抽屉展示「协议异常证据」区块（缺失默认值与 256 字符截断）；不新增表/迁移。Suricata 8 模板仍显式开启 decode/stream/applayer anomaly 类型，Sentinel 默认只收 applayer（decode/stream 被 gate 过滤计入 `anomaly_filtered_total`）；限制见 `docs/KNOWN_ISSUES.md` §4.14、`docs/USER.md` §2.3/§7、`docs/ADMIN.md` §2.11。
 - **被动资产测绘（已实现）**：在既有事件表上提供查询时只读聚合与主机画像（6 个 `/api/v1/passive/*` 端点），前端 `/assets` 新增「被动发现」标签页与主机画像抽屉、告警详情地理信息区可跳转 IP 画像；不新增表/迁移、探针或主动扫描，不自动注册手工资产。GeoIP 使用单一共享 `GeoIpStore`（启动监听前加载一次），city 只在画像返回；列表 ≤30 天、画像 ≤90 天，带窗口/数量/超时/并发保护与 503 降级；限制见 `docs/KNOWN_ISSUES.md` §4.12。
 - **告警详情 AI 研判（已实现）**：`crates/sentinel/src/ai/{mod,client,context,prompt,verdict,store}.rs` 与 `api/ai.rs` 提供四个 `/api/v1/alerts/{alert_id}/ai*` 接口；默认关闭，OpenAI 兼容 `POST {base_url}/chat/completions`（`base_url` 含 `/v1`，请求只带 `model`/`messages`/`max_tokens`/`stream`，不传 `temperature`/`response_format`，无 tool calling）；上下文只投影允许字段并包在数据标签 `<alert_context>`（转义标签边界、24 KiB 上限与裁剪顺序），不发送原始 EVE/PCAP/时间线；`ai.api_key` 走 write-only 密钥库（GET/导出 `***`，不落日志/审计/错误）；SQLite `alert_ai_messages` 按告警共享线程，结论同步、追问 SSE 流式、清空删行并审计，结论不自动改处置状态；全局并发 2/同告警串行/清空与在途互斥，审计动作 `alert.ai.{analyze,ask,clear}` best-effort（取消路径由 guard 写 failure）；限制（`related.counts` 截断口径、OpenAI 兼容差异、代理环境变量、无每日配额、未做真实 ClickHouse 大数据量耗时验证等）见 §3.8 与 `CONTEXT.md` 文末。
+- **主机失陷判定与提醒（已实现）**：`compromise::supervise` 常驻扫描 `alerts` × `flows`（同 `sensor_id`/`flow_id` 且流 `established`/`closed`、至少一端资产），写入 `compromised_alerts`（迁移 0004，`ReplacingMergeTree` 按 `(sensor_id, ts, alert_id)`，TTL 180 天）；总览/筛选工作台 `compromised_hosts`、分组 `host_compromised`、告警 `host_compromised`（列表/详情/关联/导出；SSE 默认 false）误报不计；前端五卡网格、告警徽章与抽屉横幅；实现见 §4.9，限制见 `docs/KNOWN_ISSUES.md` §4.16。
 
 ### 6.3 多传感器方向（待定，仅方向）
 

@@ -6,7 +6,7 @@
 	interface Props {
 		alerts: Pick<
 			OverviewAlerts,
-			'total' | 'high' | 'pending' | 'status_counts' | 'triage_truncated'
+			'total' | 'high' | 'compromised_hosts' | 'pending' | 'status_counts' | 'triage_truncated'
 		>;
 	}
 
@@ -16,6 +16,7 @@
 		workbenchSummary({
 			total_alerts: alerts.total,
 			high_alerts: alerts.high,
+			compromised_hosts: alerts.compromised_hosts,
 			pending_alerts: alerts.pending,
 			status_counts: alerts.status_counts,
 			triage_truncated: alerts.triage_truncated
@@ -28,7 +29,7 @@
 
 <section class="space-y-2" aria-label="关键指标">
 	<h2 class="sr-only">关键指标</h2>
-	<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-4">
+	<div class="grid grid-cols-1 gap-2 md:grid-cols-2 wide:grid-cols-5">
 		<div class="ov-panel relative p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-st-open" aria-hidden="true"></span>
 			<p class="text-[12px] leading-snug font-medium text-ink-3">待处理告警</p>
@@ -66,6 +67,21 @@
 					窗口内无告警
 				{:else}
 					严重级别 · 占当前窗口 {formatPercent(highShare)}
+				{/if}
+			</p>
+		</div>
+
+		<div class="ov-panel relative p-3">
+			<span class="absolute inset-x-0 top-0 h-[3px] bg-danger" aria-hidden="true"></span>
+			<p class="text-[12px] leading-snug font-medium text-ink-3">已失陷主机</p>
+			<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
+				{formatNumber(alerts.compromised_hosts)}
+			</p>
+			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
+				{#if empty}
+					窗口内无告警
+				{:else}
+					告警关联流已建立 · 资产去重
 				{/if}
 			</p>
 		</div>

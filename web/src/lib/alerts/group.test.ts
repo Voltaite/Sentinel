@@ -74,6 +74,7 @@ function groupItem(overrides: Partial<AlertGroupItem> = {}): AlertGroupItem {
 		triage_status: 'open',
 		triage_counts: { open: 5 },
 		rules: [rule()],
+		host_compromised: false,
 		...overrides
 	};
 }

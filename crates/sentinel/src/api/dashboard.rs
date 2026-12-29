@@ -145,6 +145,10 @@ pub struct Workbench {
     pub total_alerts: u64,
     /// Matching alerts with `severity = 1`.
     pub high_alerts: u64,
+    /// Unique assets (hosts) with a host-compromise judgement among alerts
+    /// matching the current filters and window; `false_positive` alerts are
+    /// excluded (same 5000-row capped state map as the triage counts).
+    pub compromised_hosts: u64,
     /// Alerts still `open` (no triage row or an explicit `open` row).
     pub pending_alerts: u64,
     /// Counts for every triage status, including zeros.
@@ -452,6 +456,19 @@ async fn run_dashboard(
     let (status_by_alert, triage_truncated) =
         load_non_open_states(state.auth.pool(), MAX_STATE_IDS).await?;
 
+    // 2b. Compromised hosts under the current filters and window (false
+    //     positives excluded through the same capped state map).
+    let false_positive_ids = super::compromise::false_positive_ids(&status_by_alert);
+    let compromised_hosts = super::compromise::count_compromised_hosts_filtered(
+        state,
+        &conditions,
+        &binds,
+        window.from,
+        window.to,
+        &false_positive_ids,
+    )
+    .await?;
+
     // 3. Top threat sources.
     let top_sources = query_top_sources(state, &conditions, &binds).await?;
 
@@ -588,6 +605,7 @@ async fn run_dashboard(
         workbench: Workbench {
             total_alerts: summary.total,
             high_alerts: summary.high_count,
+            compromised_hosts,
             pending_alerts: open,
             status_counts,
             triage_truncated,

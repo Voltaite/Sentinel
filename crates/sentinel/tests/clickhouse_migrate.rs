@@ -37,8 +37,9 @@ const DROP_LOCK_DATABASE: &str = "sentinel_p2_drop_lock";
 /// Dedicated database for the cancelled-migration test.
 const CANCEL_DATABASE: &str = "sentinel_p2_cancel";
 
-const EXPECTED_TABLES: [&str; 10] = [
+const EXPECTED_TABLES: [&str; 11] = [
     "alerts",
+    "compromised_alerts",
     "dns",
     "flows",
     "flows_1m",
@@ -112,7 +113,8 @@ async fn migrate_creates_schema_and_is_idempotent() {
         vec![
             "0001_schema.sql".to_owned(),
             "0002_alert_criticality.sql".to_owned(),
-            "0003_rule_sources_snapshot.sql".to_owned()
+            "0003_rule_sources_snapshot.sql".to_owned(),
+            "0004_compromised_alerts.sql".to_owned()
         ]
     );
 
@@ -180,7 +182,7 @@ async fn concurrent_migrations_apply_once() {
     // Each migration file may have been applied by only one caller.
     assert_eq!(
         left.len() + right.len(),
-        3,
+        4,
         "every migration must be applied exactly once, got {left:?} and {right:?}"
     );
     let mut union: Vec<&str> = left
@@ -194,7 +196,8 @@ async fn concurrent_migrations_apply_once() {
         [
             "0001_schema.sql",
             "0002_alert_criticality.sql",
-            "0003_rule_sources_snapshot.sql"
+            "0003_rule_sources_snapshot.sql",
+            "0004_compromised_alerts.sql"
         ]
     );
     assert!(
@@ -210,7 +213,7 @@ async fn concurrent_migrations_apply_once() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(rows, 3, "schema_migrations must record each file once");
+    assert_eq!(rows, 4, "schema_migrations must record each file once");
     assert_eq!(
         probe.migration_lock_owner().await.unwrap(),
         None,
@@ -437,7 +440,7 @@ async fn drop_and_immediate_recreate_acquires_the_lock_without_a_sleep() {
         let applied = store.migrate().await.unwrap();
         assert_eq!(
             applied.len(),
-            3,
+            4,
             "first migrate after drop must apply all files"
         );
     }

@@ -67,6 +67,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0003_rule_sources_snapshot.sql",
         include_str!("../../migrations/clickhouse/0003_rule_sources_snapshot.sql"),
     ),
+    (
+        "0004_compromised_alerts.sql",
+        include_str!("../../migrations/clickhouse/0004_compromised_alerts.sql"),
+    ),
 ];
 
 /// ClickHouse-backed telemetry storage.

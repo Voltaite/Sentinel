@@ -14,6 +14,7 @@
 //! - [`enrich`]: asset, GeoIP and rule-metadata lookups for alert rows.
 //! - [`labels`]: SQLite-backed Chinese signature labels with a hot-refresh cache.
 //! - [`consumer`]: the resident EVE socket consumer.
+//! - [`compromise`]: periodic host-compromise judgement against alerts and flows.
 //! - [`spool`]: on-disk batches waiting for a ClickHouse retry.
 //! - [`telemetry`]: counters shared between the ingest tasks and the API.
 //! - [`replay`]: the EVE/PCAP replay pipeline.
@@ -39,6 +40,7 @@ pub mod auth;
 pub mod backup;
 pub mod behavior;
 pub mod cli;
+pub mod compromise;
 pub mod config;
 pub mod consumer;
 pub mod doctor;

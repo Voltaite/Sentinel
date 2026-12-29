@@ -39,6 +39,7 @@ function row(overrides: Partial<AlertItem> = {}): AlertItem {
 		asset_group: '',
 		criticality: '',
 		pcap_ref: '',
+		host_compromised: false,
 		triage_status: 'open',
 		assignee_id: null,
 		triage_updated_at: null,

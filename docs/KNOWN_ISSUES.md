@@ -1548,6 +1548,45 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   结构化输出兼容、上下文查询性能优化及真实 ClickHouse 大数据量验证；均非当前发布
   阻塞项。
 
+### 4.16 主机失陷判定与提醒限制（限制）
+
+- **现状**：`sentinel serve` 常驻 `compromise::supervise`（无配置开关）每 60 秒滚动
+  扫描最近 15 分钟，按同 `(sensor_id, flow_id)` 对 `alerts` × `flows` 判定（流 `established`/
+  `closed`、流窗口右扩 10 分钟、`flow_id != 0`、至少一端资产非空），结果按
+  `(sensor_id, ts, alert_id)` 写入 ClickHouse `compromised_alerts`（迁移 0004，
+  `ReplacingMergeTree`，TTL 180 天）；首次启动/空表回填最近 14 天（1 天分块），
+  重启/旧游标均夹取到 `now - 14 天`，候选 50,000 触顶按 `(ts, alert_id)` keyset
+  续页；查询侧 `AlertOverview.compromised_hosts`、`Workbench.compromised_hosts`、
+  `AlertGroupItem.host_compromised`、`AlertItem.host_compromised` 完成展示，误报按
+  `load_non_open_states`（最近 5000 条非 `open`）排除。
+- **判定启发式与误报**：判定只看同 `sensor_id` + `flow_id` 是否有
+  `established`/`closed` 流且至少一端命中资产，属于启发式；多数 TCP 告警在会话
+  建立后才匹配，命中面可能较大，界面不提供手动标记/解除，判错时把告警标为
+  `false_positive` 即可从计数/徽章/横幅中剔除，改回其他状态恢复。
+- **误报排除 5000 截断与规模风险**：误报 id 来自 `load_non_open_states` 最近 5000
+  条非 `open` 状态（与 `triage_truncated` 同口径），超过后极少数更早误报可能仍被
+  计入/标记；这些误报 id 以 `toString(alert_id) NOT IN (?, ...)` 一次带入 ClickHouse
+  查询，上限 5000 个参数，规模继续增长时需调整查询分块/结构。
+- **流保留与追溯**：`flows` 仅保留 14 天，首次部署/表被清空只回填最近 14 天，更早
+  的告警追溯不到；服务停机期间流已过期的告警在重启后也判不到；表内 `max(ts)` 与
+  长期故障后的旧游标都会夹取到 `now - 14 天` 避免无效长回扫。
+- **长连接与迟到**：只按「流结束时间落在流窗口内」判定；长连接被 Suricata 流超时
+  切成多条记录或流在 15 分钟回看 + 10 分钟余量之后才结束的告警会漏判，下一轮不补。
+- **行为/协议异常与 SSE**：`flow_id = 0` 的行为检测/协议异常告警永远不成立；
+  SSE 新到 pending 告警的 `host_compromised` 固定为 `false`（未查询），保存/刷新后
+  按实际显示。
+- **资产快照**：判定表与查询使用告警上的 `src_asset`/`dst_asset` 名称快照（与告警
+  本身一致），资产改名后旧名仍算一个主机，删掉的资产旧名也照算；两端资产名相同
+  时按去重计一次。
+- **后台任务实现取舍**：每块去重前的 `load_existing_ids` 会无界读取该块所有已有
+  `alert_id`（`max_result_rows=0`），单日命中量极大时内存/延迟需观察；`keyset`
+  续页分支（单块候选超过 50,000 时按 `(ts, alert_id)` 继续翻页）有查询 SQL 但当前
+  集成测试未覆盖超大单块路径；任务失败只记 warn 且不推进游标，恢复后继续，查询侧
+  超时按既有 503 映射。
+- **规避**：误报及时标记 `false_positive`；对超大规模部署观察 `compromised_alerts`
+  行数与任务耗时，必要时调整分块/候选上限或下推去重查询；任务日志 target 为
+  `sentinel::compromise`，仅写入/失败时输出。
+
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
 - **现状**：`cargo test -p sentinel --test api_surface` 中
@@ -1664,8 +1703,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     测试，不替代组件单测；
   - ECharts 全量 chunk 构建超 500 kB 提示（仅图表挂载时动态加载，加载失败可重试）；
   - 响应式：已在 1920×1080、1440×900、1366×768、1080×1080、720×900 验证六个
-    主页面无横向滚动；总览/驾驶舱 KPI 网格 1920/1440 四块一排、1366/1080 2×2、
-    720 单列；未覆盖更多移动设备/横竖屏组合与旧浏览器；
+    主页面无横向滚动；总览/驾驶舱 KPI 网格 1920/1440 五块一排、1366/1080 为
+    2+2+1 换行、720 单列；未覆盖更多移动设备/横竖屏组合与旧浏览器；
   - 2026-12-20 总览与双主题（含三轨审查修复）：新增
     `web/src/lib/theme/{theme,palette,contrast,motion}.ts` 与
     token/对比度/色板/打印调色板/motion 测试、`web/src/lib/overview/*`

@@ -38,6 +38,34 @@ export function severityBadge(code: number): SeverityBadge {
 	};
 }
 
+/** Tooltip explaining the host-compromise judgement shown on badges. */
+export const HOST_COMPROMISED_HINT =
+	'该告警关联的流已建立（流状态：已建立/已关闭），且至少一端命中资产；标记误报后不再提醒';
+
+export function hostCompromisedBadge(): SeverityBadge {
+	return {
+		label: '主机已失陷',
+		className: 'border border-danger-line bg-danger-bg text-danger'
+	};
+}
+
+/** Non-empty asset names involved in a compromised alert, joined for the banner. */
+export function hostCompromisedAssets(
+	alert: Pick<AlertItem, 'src_asset' | 'dst_asset'>
+): string {
+	const names = [alert.src_asset, alert.dst_asset]
+		.map((value) => (value ?? '').trim())
+		.filter(Boolean);
+	return names.length > 0 ? names.join(' / ') : '—';
+}
+
+/** Top-of-drawer warning text for a compromised alert. */
+export function hostCompromisedBannerText(
+	alert: Pick<AlertItem, 'src_asset' | 'dst_asset'>
+): string {
+	return `主机已失陷 —— 该告警关联的流已建立（流状态：已建立/已关闭），涉及资产：${hostCompromisedAssets(alert)}`;
+}
+
 /** Customer-facing status for a detail `pcap_ref`; never expose the raw storage path. */
 export function pcapRefStatusLabel(ref: string | null | undefined): string {
 	return ref && ref.trim() ? '已生成，可在下方抓包取证中下载' : '—';
