@@ -172,6 +172,15 @@
             }
           },
           {
+            "name": "host_compromised",
+            "in": "query",
+            "description": "仅看失陷主机：true 时只返回存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "status",
             "in": "query",
             "description": "Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null",
@@ -502,6 +511,15 @@
             }
           },
           {
+            "name": "host_compromised",
+            "in": "query",
+            "description": "仅看失陷主机：true 时只保留存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "status",
             "in": "query",
             "description": "Triage filter applied before grouping: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing",
@@ -740,6 +758,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "host_compromised",
+            "in": "query",
+            "description": "仅看失陷主机：true 时只保留存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -1061,6 +1088,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "host_compromised",
+            "in": "query",
+            "description": "仅看失陷主机：true 时只统计存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -4130,6 +4166,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "host_compromised",
+            "in": "query",
+            "description": "仅看失陷主机：true 时只统计存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -10503,6 +10548,13 @@
               "null"
             ],
             "description": "Inclusive lower bound on `ts`, RFC 3339."
+          },
+          "host_compromised": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true` keeps only alerts with a persisted host compromise judgement\nwhose triage state is not `false_positive`; `false` or omitted means\nno filter (same as `GET /api/v1/alerts`)."
           },
           "proto": {
             "type": [

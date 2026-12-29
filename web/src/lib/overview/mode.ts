@@ -1,6 +1,11 @@
 import { validateAlertQueryString } from '../alerts/filters';
 
-/** The 15 alert filter parameters shared by `/alerts` and `/dashboard`. */
+/**
+ * The 15 shared alert filter parameters that open the `/dashboard` filtered
+ * view. `host_compromised` is accepted by the shared query parser for `/alerts`
+ * but is dropped for the dashboard (no dashboard filter view/chip), so it is
+ * not listed here.
+ */
 export const ALERT_FILTER_PARAM_KEYS = [
 	'q',
 	'from',

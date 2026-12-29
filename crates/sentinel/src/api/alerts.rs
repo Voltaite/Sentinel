@@ -805,6 +805,12 @@ pub(crate) struct AlertFilters {
     pub(crate) asset_group: Option<String>,
     /// SQL fragment and binds for `asset_group`, resolved from SQLite assets.
     pub(crate) asset_group_condition: Option<(String, Vec<Bind>)>,
+    /// `host_compromised=true`: keep only alerts with a persisted host
+    /// compromise judgement whose triage state is not `false_positive`.
+    pub(crate) host_compromised: bool,
+    /// Alert ids whose current triage state is `false_positive`, loaded only
+    /// when [`AlertFilters::host_compromised`] is enabled.
+    pub(crate) false_positive_ids: Vec<String>,
 }
 
 impl AlertFilters {
@@ -847,6 +853,7 @@ impl AlertFilters {
                 format!("asset_group must be at most {MAX_ASSET_GROUP_BYTES} bytes"),
             ));
         }
+        let host_compromised = parse_optional_bool(params, "host_compromised")?.unwrap_or(false);
         Ok(Self {
             from,
             to,
@@ -863,7 +870,26 @@ impl AlertFilters {
             proto,
             asset_group,
             asset_group_condition: None,
+            host_compromised,
+            false_positive_ids: Vec::new(),
         })
+    }
+
+    /// Load the capped false-positive id set when `host_compromised` is on.
+    pub(crate) async fn resolve_host_compromised(
+        &mut self,
+        state: &AppState,
+    ) -> Result<(), ApiError> {
+        if !self.host_compromised {
+            return Ok(());
+        }
+        let (states, _) = super::dashboard::load_non_open_states(
+            state.auth.pool(),
+            super::dashboard::MAX_STATE_IDS,
+        )
+        .await?;
+        self.false_positive_ids = super::compromise::false_positive_ids(&states);
+        Ok(())
     }
 
     /// Resolve `asset_group` against the current SQLite asset table.
@@ -975,6 +1001,51 @@ impl AlertFilters {
                 binds.push(Bind::Text(group.clone()));
             }
         }
+        if self.host_compromised {
+            let mut sub = String::from(
+                "SELECT DISTINCT c.sensor_id, c.alert_id FROM compromised_alerts AS c",
+            );
+            let mut sub_conditions: Vec<String> = Vec::new();
+            let mut sub_binds: Vec<Bind> = Vec::new();
+            if let Some(from) = self.from {
+                sub_conditions.push("c.ts >= fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
+                sub_binds.push(Bind::Micros(from.timestamp_micros()));
+            }
+            if let Some(to) = self.to {
+                sub_conditions.push("c.ts < fromUnixTimestamp64Micro(?, 'UTC')".to_owned());
+                sub_binds.push(Bind::Micros(to.timestamp_micros()));
+            }
+            if !self.false_positive_ids.is_empty() {
+                let placeholders = vec!["?"; self.false_positive_ids.len()].join(", ");
+                sub_conditions.push(format!("toString(c.alert_id) NOT IN ({placeholders})"));
+                sub_binds.extend(self.false_positive_ids.iter().cloned().map(Bind::Text));
+            }
+            if !sub_conditions.is_empty() {
+                sub.push_str(" WHERE ");
+                sub.push_str(&sub_conditions.join(" AND "));
+            }
+            conditions.push(format!("(sensor_id, alert_id) IN ({sub})"));
+            binds.extend(sub_binds);
+        }
+    }
+}
+
+/// Parse a strict boolean query parameter: `true`/`false` (trimmed,
+/// case-insensitive); omitted means `None`. Anything else is a 400.
+pub(crate) fn parse_optional_bool(
+    params: &HashMap<String, String>,
+    field: &str,
+) -> Result<Option<bool>, ApiError> {
+    let Some(raw) = params.get(field) else {
+        return Ok(None);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(ApiError::invalid_argument(
+            field,
+            format!("{field} must be true or false"),
+        )),
     }
 }
 
@@ -1126,6 +1197,7 @@ pub(crate) async fn parse_alert_query_filters(
         let assets = load_assets(state).await?;
         filters.resolve_asset_group(&assets);
     }
+    filters.resolve_host_compromised(state).await?;
     Ok((filters, status_filter))
 }
 
@@ -1374,6 +1446,7 @@ async fn load_state_statuses(
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
         ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
+        ("host_compromised" = Option<bool>, Query, description = "仅看失陷主机：true 时只返回存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）"),
         ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
     ),
@@ -1749,6 +1822,7 @@ async fn scan_alerts_with_status(
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
         ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes)"),
+        ("host_compromised" = Option<bool>, Query, description = "仅看失陷主机：true 时只统计存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）"),
         ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility")
     ),
@@ -1767,12 +1841,7 @@ pub async fn alert_timeseries(
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<AlertTimeseriesResponse>, ApiError> {
     let bucket_seconds = parse_timeseries_bucket(&params)?;
-    let status_filter = parse_status_filter(&params)?;
-    let mut filters = AlertFilters::from_params(&params)?;
-    if filters.asset_group.is_some() {
-        let assets = load_assets(&state).await?;
-        filters.resolve_asset_group(&assets);
-    }
+    let (mut filters, status_filter) = parse_alert_query_filters(&state, &params).await?;
     let window = resolve_timeseries_window(filters.from, filters.to, Utc::now())?;
     filters.from = Some(window.from);
     filters.to = Some(window.to);
@@ -4758,6 +4827,65 @@ mod tests {
         );
         // from, severity x2, asset x2
         assert_eq!(binds.len(), 5);
+    }
+
+    #[test]
+    fn host_compromised_filter_parses_and_pushes_down() {
+        let absent = AlertFilters::from_params(&params(&[])).unwrap();
+        assert!(!absent.host_compromised);
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        absent.push(&mut conditions, &mut binds);
+        assert!(conditions.is_empty());
+        assert!(binds.is_empty());
+
+        let off = AlertFilters::from_params(&params(&[("host_compromised", " FALSE ")])).unwrap();
+        assert!(!off.host_compromised);
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        off.push(&mut conditions, &mut binds);
+        assert!(conditions.is_empty());
+        assert!(binds.is_empty());
+
+        let on = AlertFilters::from_params(&params(&[
+            ("from", "2026-12-14T00:00:00Z"),
+            ("to", "2026-12-14T01:00:00Z"),
+            ("host_compromised", " True "),
+        ]))
+        .unwrap();
+        assert!(on.host_compromised);
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        on.push(&mut conditions, &mut binds);
+        assert_eq!(
+            conditions,
+            vec![
+                "ts >= fromUnixTimestamp64Micro(?, 'UTC')".to_owned(),
+                "ts < fromUnixTimestamp64Micro(?, 'UTC')".to_owned(),
+                "(sensor_id, alert_id) IN (SELECT DISTINCT c.sensor_id, c.alert_id FROM compromised_alerts AS c WHERE c.ts >= fromUnixTimestamp64Micro(?, 'UTC') AND c.ts < fromUnixTimestamp64Micro(?, 'UTC'))".to_owned(),
+            ]
+        );
+        // outer from/to, then subquery from/to
+        assert_eq!(binds.len(), 4);
+
+        let mut with_fp = on.clone();
+        with_fp.false_positive_ids = vec!["7".to_owned(), "9".to_owned()];
+        let mut conditions = Vec::new();
+        let mut binds = Vec::new();
+        with_fp.push(&mut conditions, &mut binds);
+        assert_eq!(
+            conditions.last().unwrap(),
+            "(sensor_id, alert_id) IN (SELECT DISTINCT c.sensor_id, c.alert_id FROM compromised_alerts AS c WHERE c.ts >= fromUnixTimestamp64Micro(?, 'UTC') AND c.ts < fromUnixTimestamp64Micro(?, 'UTC') AND toString(c.alert_id) NOT IN (?, ?))"
+        );
+        // outer from/to + subquery from/to + two false-positive ids
+        assert_eq!(binds.len(), 6);
+
+        for bad in ["", "yes", "1", "0", "truee", "falsey"] {
+            let error =
+                AlertFilters::from_params(&params(&[("host_compromised", bad)])).unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(error.field(), Some("host_compromised"), "{bad}");
+        }
     }
 
     #[test]

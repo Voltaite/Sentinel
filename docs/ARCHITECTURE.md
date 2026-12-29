@@ -210,7 +210,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 - 告警页默认折叠组视图：`GET /api/v1/alerts/groups`，按 `(sensor_id, src_ip, dst_ip, dst_port, proto)` 折叠，筛选先于分组；组行展示固定 UTC 60 秒事件桶数、原始告警条数、逐条规则命中与来源中文徽标、处置状态（单一或混合状态）。协议为空的零元组协议异常组独立存在：`/groups/events`、分页游标与 `/groups/state` 均接受空 `proto` 组键（前端请求显式携带 `proto=`）；行内未指定地址显示为「—」（两侧均未指定时整体单个「—」），协议为空显示「—」。
 - 两级展开：`GET /api/v1/alerts/groups/events` 列出事件（固定 60 秒桶），展开事件复用 `GET /api/v1/alerts` 列出原始告警并打开原详情抽屉；整组/按组批量处置用 `POST /api/v1/alerts/groups/state`（≤200 组、≤2000 条告警，SQLite 单事务写状态+逐条审计，不修改 ClickHouse 告警行）。
-- 共享筛选新增 `proto`（共 15 个参数）；既有 ClickHouse writer 的 `alert_id` 幂等去重与只读关联查询（见下）仍保留，但它们是不同机制，不是事件折叠。限制见 `docs/KNOWN_ISSUES.md` §4.10 与 `CONTEXT.md` 文末告警聚合小节。
+- 共享筛选新增 `proto` 与 `host_compromised`（共 16 个参数：`q/from/to/sensor_id/signature_id/severity/event_type/asset/asset_name/src_ip/dst_ip/dst_port/proto/asset_group/host_compromised/status`；`host_compromised` 在列表/时序/分组/分组事件/批量处置 scope 下推 ClickHouse，`/dashboard` 前端解析丢弃不进入筛选视图）；既有 ClickHouse writer 的 `alert_id` 幂等去重与只读关联查询（见下）仍保留，但它们是不同机制，不是事件折叠。限制见 `docs/KNOWN_ISSUES.md` §4.10 与 `CONTEXT.md` 文末告警聚合小节。
 
 #### 主机失陷判定与提醒 —— 已实现
 
@@ -247,13 +247,28 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
   `response_content_type`/`response_printable`/`response_length`/`response_truncated`。
   误报排除沿用 `load_non_open_states` 的 5000 条截断口径；4 个新查询均带服务端
   `max_execution_time`/`max_threads=2`/`max_result_rows=10000`。
+- **筛选与跳转**：`/alerts`、`/alerts/timeseries`、`/alerts/groups`、
+  `/alerts/groups/events` 及分组批量处置 `scope` 支持 `host_compromised=true|false`
+  （忽略首尾空白与大小写，非法值 400 `field=host_compromised`；`false`/缺省不过滤）；
+  `true` 时在 SQL 层用 `(sensor_id, alert_id) IN (SELECT DISTINCT c.sensor_id,
+  c.alert_id FROM compromised_alerts AS c WHERE c.ts >= from AND c.ts < to AND
+  toString(c.alert_id) NOT IN (5000 条截断误报 ids))` 下推，筛选先于分页/游标/总数/
+  规则与分组聚合，列表 status 大批量扫描 fallback 同样生效；无 `from`/`to` 时不加
+  时间条件（受 180 天 TTL 约束）；`AlertGroupStateScope.host_compromised` 与前端
+  筛选模型/URL/校验/计数/批量处置 scope/分组事件查询同步。SSE 推送告警未富化，
+  筛选开启时前端「N 条新告警」计数按乐观匹配近似。`/dashboard` 不新增筛选视图/chip，
+  前端解析时丢弃该参数，图表筛选与「查看告警」不会泄漏。
 - **前端**：总览默认与带筛选工作台在 `wide` 断点（≥1440）五卡一排，高危告警右侧新增
   「已失陷主机」卡（`formatNumber(compromised_hosts)`、副文案「响应命中高危内容 ·
-  资产去重」、随空窗口切换、不可点击）；告警页折叠组签名列（窄屏改为移动摘要）与
-  展开后的原始告警行级别徽章后显示红色「主机已失陷」徽章（同一组行只显示一枚），
-  详情抽屉顶部显示 `role="alert"` 红色横幅（内容命中高危内容，涉及 `src_asset`/
-  `dst_asset` 非空者，不再提流状态；交互内容页签展示 payload 接口返回的回包摘录）。
-  边界与已知取舍见 `docs/KNOWN_ISSUES.md` §4.16 与 `CONTEXT.md` 文末。
+  资产去重」、随空窗口切换；外层 `div` 保留，内部为可点击 `<a href>` 链接：总览用
+  `overview.window` + `host_compromised=true`，筛选工作台保留当前筛选/有效窗口并
+  叠加该标记，点击跳 `/alerts` 自动勾选「仅看失陷主机」）；告警页筛选区有「仅看
+  失陷主机」复选框（`data-testid=filter-host-compromised`，title 说明关联流内容
+  请求或响应命中高危内容、误报不计），折叠组签名列（窄屏改为移动摘要）与展开后的
+  原始告警行级别徽章后显示红色「主机已失陷」徽章（同一组行只显示一枚），详情抽屉
+  顶部显示 `role="alert"` 红色横幅（内容命中高危内容，涉及 `src_asset`/`dst_asset`
+  非空者，不再提流状态；交互内容页签展示 payload 接口返回的回包摘录）。
+  边界与已知取舍见 `docs/KNOWN_ISSUES.md` §4.16/§4.18 与 `CONTEXT.md` 文末。
 
 #### 关联告警 —— 已实现
 

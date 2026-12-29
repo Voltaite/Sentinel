@@ -8,9 +8,10 @@
 			OverviewAlerts,
 			'total' | 'high' | 'compromised_hosts' | 'pending' | 'status_counts' | 'triage_truncated'
 		>;
+		compromisedHref: string;
 	}
 
-	let { alerts }: Props = $props();
+	let { alerts, compromisedHref }: Props = $props();
 
 	let summary = $derived(
 		workbenchSummary({
@@ -73,17 +74,29 @@
 
 		<div class="ov-panel relative p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-danger" aria-hidden="true"></span>
-			<p class="text-[12px] leading-snug font-medium text-ink-3">已失陷主机</p>
-			<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
-				{formatNumber(alerts.compromised_hosts)}
-			</p>
-			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				{#if empty}
-					窗口内无告警
-				{:else}
-					响应命中高危内容 · 资产去重
-				{/if}
-			</p>
+			<!-- Dynamic query only; base path is resolved by the dashboard route. -->
+			<!-- eslint-disable svelte/no-navigation-without-resolve -->
+			<a
+				href={compromisedHref}
+				class="group -m-3 block p-3 transition-colors hover:bg-sunken focus-visible:bg-sunken focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+				data-testid="overview-compromised-link"
+				title="查看失陷主机相关告警"
+			>
+				<p class="text-[12px] leading-snug font-medium text-ink-3 group-hover:text-primary group-hover:underline group-hover:underline-offset-2">
+					已失陷主机
+				</p>
+				<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
+					{formatNumber(alerts.compromised_hosts)}
+				</p>
+				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
+					{#if empty}
+						窗口内无告警
+					{:else}
+						响应命中高危内容 · 资产去重
+					{/if}
+				</p>
+			</a>
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		</div>
 
 		<div class="ov-panel relative p-3">

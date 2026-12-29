@@ -186,7 +186,7 @@ describe('group state scope and requests', () => {
 				'&signature_id=2001,2002&severity=3,1&event_type=scan_probe,malware_c2' +
 				'&asset=web-1,db-1&asset_name=web%2Cdb&src_ip=%3A%3Affff%3A10.0.0.5' +
 				'&dst_ip=10.0.0.10&dst_port=0443&proto=TCP&asset_group=core' +
-				'&status=open&q=ssh'
+				'&host_compromised=true&status=open&q=ssh'
 		);
 		expect(buildGroupStateScope(filters)).toEqual({
 			from: '2026-12-16T00:00:00Z',
@@ -202,6 +202,7 @@ describe('group state scope and requests', () => {
 			dst_port: 443,
 			proto: 'TCP',
 			asset_group: 'core',
+			host_compromised: true,
 			status: 'open',
 			q: 'ssh'
 		});
@@ -248,7 +249,7 @@ describe('group events and event alert queries', () => {
 		'from=2026-12-16T03:04:30Z&to=2026-12-16T04:00:00Z&sensor_id=other' +
 			'&signature_id=2001&severity=1&asset=web-1&asset_name=web%2Cdb' +
 			'&src_ip=192.0.2.1&dst_ip=192.0.2.2&dst_port=80&proto=UDP' +
-			'&asset_group=core&status=open&q=ssh'
+			'&asset_group=core&host_compromised=true&status=open&q=ssh'
 	);
 
 	it('builds the events query with the group key authoritative and scope filters kept', () => {
@@ -269,6 +270,7 @@ describe('group events and event alert queries', () => {
 			asset: 'web-1',
 			asset_name: 'web,db',
 			asset_group: 'core',
+			host_compromised: true,
 			status: 'open',
 			q: 'ssh'
 		});
@@ -344,6 +346,7 @@ describe('group events and event alert queries', () => {
 			asset: 'web-1',
 			asset_name: 'web,db',
 			asset_group: 'core',
+			host_compromised: true,
 			status: 'open',
 			q: 'ssh',
 			sensor_id: 'sensor-a',

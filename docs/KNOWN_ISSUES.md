@@ -1737,6 +1737,32 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   截断；需要完整事件时缩小时间窗或直接查询 ClickHouse；AI 出网前评估 `payload_printable`
   的隐私影响。
 
+### 4.18 仅看失陷主机筛选限制（限制）
+
+- **SSE 新告警计数近似**：`host_compromised=true` 的过滤由服务端 ClickHouse 下推
+  （`(sensor_id, alert_id) IN (SELECT ... FROM compromised_alerts)` 并排除误报），
+  刷新后的列表/分组/时序/总数以服务端结果为准；但 SSE 推送的 `AlertItem` 不做失陷
+  富化（`host_compromised` 恒为 `false`），筛选开启时前端无法从推送判定是否命中，
+  「N 条新告警」横幅把新推送按「无法判定 → 视为匹配」计入（可能多于实际命中），
+  刷新后以服务端列表为准。
+- **误报排除 5000 截断**：筛选排除 `false_positive` 沿用 `load_non_open_states`
+  最近 5000 条非 `open` 状态截断口径（与总览/分组统计一致，不精确加载全部误报）；
+  超过后更早的误报可能仍出现在 `host_compromised=true` 结果中，而这些列表项按当页
+  精确 `triage_status` 显示为 `host_compromised=false`，边界上可能与显示不一致。
+- **时间窗口与持久化**：筛选子查询要求 `compromised_alerts.ts` 落在请求 `from`/`to`
+  窗口内（列表为 `ts >= from AND ts < to`，分组/时序使用同请求窗口），无 `from`/`to`
+  时不加时间条件但受 `compromised_alerts` 180 天 TTL 约束；告警本身不在判定表时间
+  范围（或判定尚未写入/已清理）时不会出现在筛选结果中。ClickHouse 侧用 `DISTINCT`
+  子查询避免 `ReplacingMergeTree` 未合并重复行放大列表行数，但大时间窗下该集合
+  子查询仍需扫描 `compromised_alerts` 的对应分区。
+- **前端与 dashboard 边界**：`/alerts` 筛选栏与批量处置 scope 支持该字段；`/dashboard`
+  不新增筛选视图/chip，共享解析/校验但前端解析阶段（`parseDashboardFilters`）同样
+  丢弃 `host_compromised`，`buildDashboardQuery` 构造 `/api/v1/dashboard` 查询时再
+  剔除该字段（URL 携带时不会进入筛选模式，图表点击与「查看告警」跳转均不泄漏该
+  参数）。告警页筛选只在 `true` 时写入 URL/查询参数，`false` 与缺省等价（不加过滤）。
+- **规避**：需要精确命中清单时刷新列表/分组并以服务端结果为准；误报较多时注意
+  5000 条截断；跨天查询缩小时间窗以降低子查询扫描量。
+
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 
 - **现状**：`cargo test -p sentinel --test api_surface` 中

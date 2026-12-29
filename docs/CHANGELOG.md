@@ -2,6 +2,80 @@
 
 ## 未发布
 
+### 告警页「仅看失陷主机」筛选与总览失陷卡跳转（2026-12-29）
+
+**背景**
+
+总览页「已失陷主机」卡只展示数量、不可点击，无法直接下钻到涉及主机失陷的告警；
+告警页也缺少只保留失陷告警/分组的筛选条件。本次新增 `host_compromised` 筛选参数
+并把总览/筛选工作台的失陷卡改为可点击入口。
+
+**主要变化**
+
+- 后端参数（`crates/sentinel/src/api/alerts.rs`、`alert_groups.rs`、`dashboard.rs`）：
+  `host_compromised` 接受 `true`/`false`（trim + 小写，非法值 400
+  `field=host_compromised`），`false` 或缺省不加过滤。过滤谓词下推到 ClickHouse：
+  `(sensor_id, alert_id) IN (SELECT DISTINCT c.sensor_id, c.alert_id FROM
+  compromised_alerts AS c WHERE c.ts >= from AND c.ts < to AND toString(c.alert_id)
+  NOT IN (误报 ids))`，在过滤后再做分页/游标/总数/规则与分组聚合，覆盖
+  `/api/v1/alerts`（含大批量 status 扫描 fallback）、`/api/v1/alerts/timeseries`、
+  `/api/v1/alerts/groups`、`/api/v1/alerts/groups/events`；`AlertGroupStateScope`
+  增加 `host_compromised`（批量处置 scope 一致）。误报 id 在解析阶段用
+  `load_non_open_states`（最近 5000 条非 open）+ `compromise::false_positive_ids`
+  加载，与总览/分组统计同一 5000 条截断口径（列表项展示仍用精确 triage 状态，
+  超限时二者可能与显示不一致，见已知限制）；`/api/v1/dashboard` 仍接受共享解析但
+  前端不提供筛选 chip/视图，dashboard 解析阶段会丢弃该字段避免点击筛选/跳转告警
+  时泄漏参数。
+- OpenAPI 契约与客户端：四类告警接口与 dashboard 加 `host_compromised` 布尔查询
+  参数（中文说明），scope 字段 `AlertGroupStateScope.host_compromised`；重新生成
+  `docs/openapi.json` 与 `web/src/lib/api/schema.ts`，手写 `AlertFilterQuery` 等
+  类型补充该字段。
+- 前端（`web/src/lib/alerts/filters.ts`、`group.ts`、`web/src/routes/alerts/+page.svelte`）：
+  筛选模型/URL/查询/校验/计数全链路支持 `host_compromised`（仅 `true` 写入 URL 与
+  查询参数，非法原始值给出中文校验错误）；告警页筛选区新增「仅看失陷主机」复选框
+  （`data-testid="filter-host-compromised"`，悬停说明内容（请求或响应）命中高危
+  内容、误报不计，切换立即应用，重置与 URL 回填自动生效）；
+  SSE 新告警计数在筛选开启时按「服务端未富化 → 视为匹配」近似计入；批量处置 scope、
+  分组事件与展开原始告警查询自动携带该筛选。`buildDashboardQuery` 剔除
+  `host_compromised`（与 `status` 一样不进入 dashboard 筛选视图/不打开筛选模式）。
+- 总览/工作台入口（`web/src/routes/dashboard/+page.svelte`、`OverviewKpi.svelte`、
+  `DashboardWorkbench.svelte`）：「已失陷主机」卡外层 `div` 容器保留（布局与 e2e
+  选择器不变），内部改为 `<a href={compromisedHref}>` 包裹内容并加悬停/聚焦高亮与
+  `overview-compromised-link`/`workbench-compromised-link` testid；总览 href 用
+  `overview.window` 的 `from`/`to` 与 `host_compromised=true`（其余筛选为空）；
+  筛选工作台 href 保留当前筛选并叠加该标记，窗口用 `dashboard.window`。
+- 文档与测试契约：`docs/USER.md` 参数数量 15→16 并说明复选框、跳转与语义；
+  `docs/KNOWN_ISSUES.md` §4.18 记录 SSE 近似、误报 5000 截断与时间窗口限制；
+  `host-compromise.test.ts` 与 `web/e2e/specs/host-compromise.spec.ts` 从「卡片不可
+  点击」改为断言链接语义、href 与跳转/勾选/请求参数/仅显示失陷分组。
+
+**测试与验证**
+
+- Rust 单测：`alerts.rs` 参数解析（true/false/大小写与空白/非法 400）、缺省不
+  改变 SQL、`AlertFilters::push` 条件与 binds 顺序（含误报 id）、`alert_groups.rs`
+  `AlertGroupStateScope` 往返与校验、`api/mod.rs` OpenAPI 参数与 scope 字段断言。
+- ClickHouse 集成（`crates/sentinel/tests/compromise.rs`，独立测试库，不触碰
+  `sentinel` 生产库）：新增 `host_compromised=true` 的列表/分组/分组事件用例覆盖
+  只返回命中告警与含命中成员的分组、排除 `false_positive`、分页/游标正确；列表
+  断言按 keyset 分页得到的 5 条精确命中集合与未筛选 15 条中的命中/非命中集合
+  精确互补；另覆盖 HTTP 非法值 400 `field=host_compromised`、`false`/缺省/`from`/`to`
+  边界、批量处置 scope 只更新命中成员（同组未命中成员状态不变）与 dashboard 带参
+  聚合。
+- 前端：`filters.test.ts`（解析/序列化/roundtrip/校验/计数/matchesAlertFilters）、
+  `group.test.ts`（scope 与 events/raw 查询带参数）、`params.test.ts`（dashboard
+  剔除参数且不进入筛选模式）、`host-compromise.test.ts`（卡片链接契约）；E2E
+  `host-compromise.spec.ts` 补点卡片跳转、复选框状态、`/api/v1/alerts/groups`
+  带参且仅显示失陷分组、取消勾选恢复列表。
+- 门禁：`bash scripts/ci.sh fmt clippy test web openapi` 与 ClickHouse compromise
+  ignored 测试、相关 E2E spec。
+
+**已知限制**
+
+- SSE 推送告警未富化，`host_compromised=true` 时「N 条新告警」横幅按匹配近似计数，
+  刷新后以服务端结果为准；误报排除沿用 5000 条截断；筛选子查询按请求时间窗扫描
+  `compromised_alerts`，且判定表 180 天 TTL；`/dashboard` URL 携带该参数不进入
+  筛选视图且下发请求时被剔除。详见 `docs/KNOWN_ISSUES.md` §4.18。
+
 ### 告警详情 AI 研判：结构化解析容错与未结构化展示修复（2026-12-29）
 
 **背景**

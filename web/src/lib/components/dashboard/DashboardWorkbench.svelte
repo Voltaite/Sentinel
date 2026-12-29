@@ -3,7 +3,8 @@
 	import { formatPercent, workbenchSummary } from '$lib/dashboard/format';
 	import { formatNumber } from '$lib/utils/format';
 
-	let { workbench }: { workbench: Workbench } = $props();
+	let { workbench, compromisedHref }: { workbench: Workbench; compromisedHref: string } =
+		$props();
 
 	let summary = $derived(workbenchSummary(workbench));
 	let pendingShare = $derived(
@@ -49,17 +50,29 @@
 
 		<div class="relative overflow-hidden border border-line bg-surface p-3">
 			<span class="absolute inset-x-0 top-0 h-[3px] bg-danger" aria-hidden="true"></span>
-			<p class="text-[12px] leading-snug font-medium text-ink-3">已失陷主机</p>
-			<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
-				{formatNumber(workbench.compromised_hosts)}
-			</p>
-			<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
-				{#if workbench.total_alerts === 0}
-					窗口内无告警
-				{:else}
-					响应命中高危内容 · 资产去重
-				{/if}
-			</p>
+			<!-- Dynamic query only; base path is resolved by the dashboard route. -->
+			<!-- eslint-disable svelte/no-navigation-without-resolve -->
+			<a
+				href={compromisedHref}
+				class="group -m-3 block p-3 transition-colors hover:bg-sunken focus-visible:bg-sunken focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+				data-testid="workbench-compromised-link"
+				title="查看失陷主机相关告警"
+			>
+				<p class="text-[12px] leading-snug font-medium text-ink-3 group-hover:text-primary group-hover:underline group-hover:underline-offset-2">
+					已失陷主机
+				</p>
+				<p class="mt-1 font-mono text-[28px] leading-8 font-semibold tabular-nums text-ink">
+					{formatNumber(workbench.compromised_hosts)}
+				</p>
+				<p class="mt-0.5 text-[12px] leading-snug text-ink-3">
+					{#if workbench.total_alerts === 0}
+						窗口内无告警
+					{:else}
+						响应命中高危内容 · 资产去重
+					{/if}
+				</p>
+			</a>
+			<!-- eslint-enable svelte/no-navigation-without-resolve -->
 		</div>
 
 		<div class="relative overflow-hidden border border-line bg-surface p-3">

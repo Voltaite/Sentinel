@@ -1919,6 +1919,25 @@
 			</label>
 		</div>
 
+		<div class="flex flex-wrap items-center gap-2">
+			<label
+				class="check-row min-w-0"
+				title="仅显示关联流内容（请求或响应）命中高危内容的告警，误报不计"
+			>
+				<input
+					type="checkbox"
+					class="checkbox mt-0.5"
+					data-testid="filter-host-compromised"
+					checked={draft.host_compromised}
+					onchange={(event) => {
+						draft.host_compromised = (event.currentTarget as HTMLInputElement).checked;
+						applyNow();
+					}}
+				/>
+				<span class="min-w-0">仅看失陷主机</span>
+			</label>
+		</div>
+
 		<div class="grid grid-cols-1 gap-2 border-t border-line pt-3 sm:grid-cols-2 lg:grid-cols-4">
 			<div class="flex min-w-0 flex-col gap-1 sm:col-span-2">
 				<span class="field-label">时间范围（输入均为北京时间）</span>

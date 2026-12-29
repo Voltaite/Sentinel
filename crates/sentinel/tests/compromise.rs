@@ -144,6 +144,13 @@ async fn login(app: &Router, user: &str) -> String {
 }
 
 fn with_cookie(mut request: Request<Body>, cookie: &str) -> Request<Body> {
+    if !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS") {
+        let secret = cookie.split_once('=').map_or(cookie, |(_, value)| value);
+        request.headers_mut().insert(
+            "x-csrf-token".parse::<header::HeaderName>().unwrap(),
+            auth::csrf_token_for_session(secret).parse().unwrap(),
+        );
+    }
     request
         .headers_mut()
         .insert(header::COOKIE, cookie.parse().unwrap());
@@ -491,7 +498,39 @@ async fn compromise_judgement_and_api_fields() {
     store.migrate().await.unwrap();
 
     let (app, sqlite, store) = build_app(clickhouse.clone()).await;
+    auth::create_user(
+        sqlite.pool(),
+        "analyst1",
+        PASSWORD,
+        Role::Analyst,
+        auth::PasswordConfig {
+            memory_kib: 8,
+            iterations: 1,
+        },
+    )
+    .await
+    .unwrap();
     let viewer = login(&app, "viewer1").await;
+    let analyst = login(&app, "analyst1").await;
+
+    // Invalid host_compromised raw values are rejected at the HTTP layer with
+    // field=host_compromised before any ClickHouse query runs.
+    for uri in [
+        "/api/v1/alerts?host_compromised=maybe",
+        "/api/v1/alerts/timeseries?host_compromised=maybe",
+        "/api/v1/alerts/groups?host_compromised=maybe",
+        "/api/v1/alerts/groups/events?sensor_id=sensor-a&src_ip=10.0.0.1&dst_ip=10.0.0.2&dst_port=80&proto=TCP&host_compromised=maybe",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(with_cookie(get(uri), &viewer))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["field"], "host_compromised", "{uri}: {body}");
+    }
+
     let now = Utc::now();
     let from = now - ChronoDuration::hours(1);
     let to = now + ChronoDuration::hours(1);
@@ -1192,6 +1231,221 @@ async fn compromise_judgement_and_api_fields() {
         );
     }
 
+    // host_compromised=true pushes the predicate down: paged list only has the
+    // five hits, follows the keyset cursor without duplicates, and is the
+    // exact complement of the unfiltered rows.
+    let mut paged_ids: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let mut uri = format!("/api/v1/alerts?{window}&host_compromised=true&limit=2");
+        if let Some(cursor) = &cursor {
+            uri.push_str(&format!("&cursor={cursor}"));
+        }
+        let (_, page) = get_json(&app, &viewer, &uri).await;
+        let items = page["items"].as_array().unwrap();
+        assert!(items.len() <= 2, "page size honoured: {page}");
+        for item in items {
+            assert_eq!(item["host_compromised"], true, "filtered item: {item}");
+            paged_ids.push(item["alert_id"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        cursor = page["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3, "5 rows at limit=2 need three pages");
+    assert_eq!(paged_ids.len(), 5, "paged filter rows: {paged_ids:?}");
+    let paged_set: std::collections::BTreeSet<&str> =
+        paged_ids.iter().map(String::as_str).collect();
+    assert_eq!(
+        paged_set,
+        ["5001", "5005", "5006", "5010", "5012"]
+            .into_iter()
+            .collect(),
+        "filtered list ids: {paged_ids:?}"
+    );
+    // The unfiltered 15-row fixture and the filtered 5-row set are exact
+    // complements: disjoint, union covers every seeded alert.
+    let all_list_ids: std::collections::BTreeSet<&str> = list_items
+        .iter()
+        .map(|item| item["alert_id"].as_str().unwrap())
+        .collect();
+    let non_hit_ids: std::collections::BTreeSet<&str> = list_items
+        .iter()
+        .filter(|item| item["host_compromised"] != true)
+        .map(|item| item["alert_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(all_list_ids.len(), 15);
+    assert_eq!(non_hit_ids.len(), 10);
+    assert!(
+        paged_set.is_disjoint(&non_hit_ids),
+        "filtered and non-hit rows must be disjoint"
+    );
+    assert_eq!(
+        paged_set
+            .union(&non_hit_ids)
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        all_list_ids,
+        "filtered + non-hit must cover all 15 unfiltered rows"
+    );
+    let (_, filtered_all) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts?{window}&host_compromised=true"),
+    )
+    .await;
+    assert_eq!(filtered_all["items"].as_array().unwrap().len(), 5);
+
+    // host_compromised=false does not filter; omitted from/to keeps the
+    // TTL-bounded compromised rows (same five hits).
+    let (_, explicitly_off) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts?{window}&host_compromised=false"),
+    )
+    .await;
+    let mut off_ids: Vec<&str> = explicitly_off["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["alert_id"].as_str().unwrap())
+        .collect();
+    let mut base_ids: Vec<&str> = list_items
+        .iter()
+        .map(|item| item["alert_id"].as_str().unwrap())
+        .collect();
+    off_ids.sort_unstable();
+    base_ids.sort_unstable();
+    assert_eq!(
+        off_ids, base_ids,
+        "host_compromised=false must equal the unfiltered list"
+    );
+    assert_eq!(off_ids.len(), 15);
+    let (_, no_window) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts?host_compromised=true&limit=100",
+    )
+    .await;
+    assert_eq!(
+        no_window["items"].as_array().unwrap().len(),
+        5,
+        "omitted from/to keeps all compromised rows: {no_window}"
+    );
+
+    // Boundary semantics on the compromised judgement ts: `from` is inclusive
+    // and `to` is exclusive (c.ts == to drops the alert).
+    let (_, detail_5001) = get_json(&app, &viewer, &format!("/api/v1/alerts/5001?{window}")).await;
+    let (_, detail_5005) = get_json(&app, &viewer, &format!("/api/v1/alerts/5005?{window}")).await;
+    let boundary_uri = format!(
+        "/api/v1/alerts?from={}&to={}&host_compromised=true",
+        detail_5001["ts"].as_str().unwrap(),
+        detail_5005["ts"].as_str().unwrap()
+    );
+    let (_, boundary) = get_json(&app, &viewer, &boundary_uri).await;
+    let boundary_ids: Vec<&str> = boundary["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["alert_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        boundary_ids,
+        vec!["5001"],
+        "from inclusive keeps 5001, to exclusive drops 5005: {boundary}"
+    );
+
+    // Timeseries applies the same filter (sum of bucket counts = 5).
+    let (_, filtered_series) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/timeseries?{window}&host_compromised=true"),
+    )
+    .await;
+    let series_total: u64 = filtered_series["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        series_total, 5,
+        "timeseries filter total: {filtered_series}"
+    );
+
+    // Groups filter: every returned group has a compromised member and the
+    // filtered group-key set matches the host_compromised groups unfiltered.
+    let (_, base_groups) =
+        get_json(&app, &viewer, &format!("/api/v1/alerts/groups?{window}")).await;
+    let unfiltered_groups = base_groups["items"].as_array().unwrap();
+    let web_group_key = group_key("45.194.92.200", "103.238.187.8", 80, "TCP");
+    let expected_group_ids: std::collections::BTreeSet<String> = unfiltered_groups
+        .iter()
+        .filter(|item| item["host_compromised"] == true)
+        .map(group_key_json)
+        .collect();
+    assert!(!expected_group_ids.is_empty());
+    assert!(
+        expected_group_ids.contains(&web_group_key),
+        "group_key_json must produce the same bare key as group_key: {expected_group_ids:?}"
+    );
+    let (_, filtered_groups) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/groups?{window}&host_compromised=true"),
+    )
+    .await;
+    let filtered_items = filtered_groups["items"].as_array().unwrap();
+    assert!(!filtered_items.is_empty());
+    let mut filtered_ids = std::collections::BTreeSet::new();
+    for item in filtered_items {
+        assert_eq!(item["host_compromised"], true, "filtered group: {item}");
+        filtered_ids.insert(group_key_json(item));
+    }
+    assert_eq!(
+        filtered_ids, expected_group_ids,
+        "filtered groups must equal unfiltered host_compromised groups"
+    );
+    assert_eq!(
+        filtered_groups["total_groups"].as_u64().unwrap() as usize,
+        filtered_ids.len(),
+        "total_groups must count filtered groups: {filtered_groups}"
+    );
+
+    // Group events respect the filter: a hit group has events, a non-hit group
+    // has none.
+    let hit_group_query = format!(
+        "sensor_id=sensor-a&src_ip=45.194.92.200&dst_ip=103.238.187.8&dst_port=80&proto=TCP&{window}&host_compromised=true"
+    );
+    let (_, hit_events) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/groups/events?{hit_group_query}"),
+    )
+    .await;
+    assert_eq!(
+        hit_events["total_events"], 1,
+        "hit group events: {hit_events}"
+    );
+    assert_eq!(hit_events["items"].as_array().unwrap().len(), 1);
+    let miss_group_query = format!(
+        "sensor_id=sensor-a&src_ip=45.194.92.201&dst_ip=103.238.187.9&dst_port=80&proto=TCP&{window}&host_compromised=true"
+    );
+    let (_, miss_events) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/groups/events?{miss_group_query}"),
+    )
+    .await;
+    assert_eq!(
+        miss_events["total_events"], 0,
+        "non-hit group events: {miss_events}"
+    );
+    assert!(miss_events["items"].as_array().unwrap().is_empty());
+
     // Related and export propagate the same flags, including non-hit rows.
     let (_, related) = get_json(
         &app,
@@ -1345,6 +1599,56 @@ async fn compromise_judgement_and_api_fields() {
         overview["alerts"]["compromised_hosts"], 4,
         "overview (fresh 1h preset) must drop the false positive: {overview}"
     );
+    let (_, filtered_list) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts?{window}&host_compromised=true"),
+    )
+    .await;
+    let filtered_ids: Vec<&str> = filtered_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["alert_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        filtered_ids.len(),
+        4,
+        "false positive excluded: {filtered_list}"
+    );
+    assert!(
+        !filtered_ids.contains(&"5001"),
+        "5001 false positive: {filtered_list}"
+    );
+    let (_, filtered_groups) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/groups?{window}&host_compromised=true"),
+    )
+    .await;
+    let fp_group: std::collections::BTreeSet<String> = filtered_groups["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(group_key_json)
+        .collect();
+    // The same helper matched this key while 5001 was compromised above; this
+    // negative assertion therefore fails if the key disappears or formatting
+    // drifts.
+    assert!(
+        !fp_group.contains(&web_group_key),
+        "false-positive group must drop out (key {web_group_key}): {filtered_groups}"
+    );
+    let (_, fp_events) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/groups/events?{hit_group_query}"),
+    )
+    .await;
+    assert_eq!(
+        fp_events["total_events"], 0,
+        "false-positive group events: {fp_events}"
+    );
 
     // Restore to acknowledged: everything comes back.
     sqlx::query("UPDATE alert_state SET status = 'acknowledged' WHERE alert_id = '5001'")
@@ -1370,6 +1674,99 @@ async fn compromise_judgement_and_api_fields() {
         overview["alerts"]["compromised_hosts"], 5,
         "restored alert restores the count: {overview}"
     );
+
+    // Optional dashboard filter check: the shared parser applies it to the
+    // dashboard aggregates too.
+    let (_, filtered_dashboard) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/dashboard?{window}&host_compromised=true"),
+    )
+    .await;
+    assert_eq!(
+        filtered_dashboard["workbench"]["total_alerts"], 5,
+        "{filtered_dashboard}"
+    );
+    assert_eq!(filtered_dashboard["workbench"]["compromised_hosts"], 5);
+
+    // Group-state scope uses the same filter: add a non-compromised alert into
+    // the compromised 5001 group and update with scope.host_compromised=true.
+    // Only the hit member (5001) changes; the non-hit member (5016) keeps no
+    // alert_state row.
+    let non_hit = alert_row(
+        now - ChronoDuration::seconds(30),
+        5016,
+        91,
+        ext,
+        asset_a,
+        51099,
+        80,
+        "scan_probe",
+        2,
+        "",
+        "web",
+        "{}".to_owned(),
+    );
+    insert_alerts(&store, &[non_hit]).await;
+    let (_, mixed_unfiltered) =
+        get_json(&app, &viewer, &format!("/api/v1/alerts/groups?{window}")).await;
+    assert_eq!(
+        find_group(&mixed_unfiltered, &web_group_key)["alert_count"],
+        4,
+        "mixed group has 5001 hit plus non-hit members 5008/5014/5016: {mixed_unfiltered}"
+    );
+    let (_, mixed_filtered) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/alerts/groups?{window}&host_compromised=true"),
+    )
+    .await;
+    assert_eq!(
+        find_group(&mixed_filtered, &web_group_key)["alert_count"],
+        1,
+        "filtered group only aggregates the hit member: {mixed_filtered}"
+    );
+    let state_body = serde_json::json!({
+        "groups": [{
+            "sensor_id": "sensor-a",
+            "src_ip": "45.194.92.200",
+            "dst_ip": "103.238.187.8",
+            "dst_port": 80,
+            "proto": "TCP"
+        }],
+        "scope": {
+            "from": secs(from),
+            "to": secs(to),
+            "host_compromised": true
+        },
+        "status": "closed"
+    });
+    let response = app
+        .clone()
+        .oneshot(with_cookie(
+            json_request("POST", "/api/v1/alerts/groups/state", state_body),
+            &analyst,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let state_response = body_json(response).await;
+    assert_eq!(
+        state_response["updated"], 1,
+        "only the compromised member is updated: {state_response}"
+    );
+    let status_5001: Option<String> =
+        sqlx::query_scalar("SELECT status FROM alert_state WHERE alert_id = '5001'")
+            .fetch_optional(sqlite.pool())
+            .await
+            .unwrap();
+    assert_eq!(status_5001.as_deref(), Some("closed"));
+    let status_5016: Option<String> =
+        sqlx::query_scalar("SELECT status FROM alert_state WHERE alert_id = '5016'")
+            .fetch_optional(sqlite.pool())
+            .await
+            .unwrap();
+    assert_eq!(status_5016, None, "non-hit member must not be updated");
 }
 
 #[tokio::test]

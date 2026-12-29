@@ -176,6 +176,7 @@ export function buildGroupStateScope(filters: AlertFilters): AlertGroupStateScop
 	}
 	if (query.proto) scope.proto = query.proto;
 	if (query.asset_group) scope.asset_group = query.asset_group;
+	if (query.host_compromised === true) scope.host_compromised = true;
 	if (query.status) scope.status = query.status;
 	if (query.q) scope.q = query.q;
 	return scope;
@@ -213,6 +214,7 @@ export function buildGroupEventsQuery(
 	if (query.asset) result.asset = query.asset;
 	if (query.asset_name) result.asset_name = query.asset_name;
 	if (query.asset_group) result.asset_group = query.asset_group;
+	if (query.host_compromised === true) result.host_compromised = true;
 	if (query.status) result.status = query.status;
 	if (query.q) result.q = query.q;
 	return result;

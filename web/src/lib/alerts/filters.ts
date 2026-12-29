@@ -22,6 +22,7 @@ export interface AlertFilters {
 	dst_port: string;
 	proto: string;
 	asset_group: string;
+	host_compromised: boolean;
 	status: string;
 }
 
@@ -50,6 +51,7 @@ export function emptyAlertFilters(): AlertFilters {
 		dst_port: '',
 		proto: '',
 		asset_group: '',
+		host_compromised: false,
 		status: ''
 	};
 }
@@ -347,6 +349,7 @@ export function normalizeAlertFilters(filters: AlertFilters): AlertFilters {
 		dst_port: normalizePortField(filters.dst_port),
 		proto: cleanText(filters.proto),
 		asset_group: cleanText(filters.asset_group),
+		host_compromised: filters.host_compromised === true,
 		status: cleanText(filters.status)
 	};
 }
@@ -369,6 +372,8 @@ export function parseAlertFilters(input: URLSearchParams | string): AlertFilters
 		dst_port: params.get('dst_port') ?? '',
 		proto: params.get('proto') ?? '',
 		asset_group: params.get('asset_group') ?? '',
+		host_compromised:
+			(params.get('host_compromised') ?? '').trim().toLowerCase() === 'true',
 		status: params.get('status') ?? ''
 	});
 }
@@ -397,6 +402,7 @@ export function serializeAlertFilters(filters: AlertFilters): URLSearchParams {
 	for (const [key, value] of entries) {
 		if (value) params.set(key, value);
 	}
+	if (filters.host_compromised === true) params.set('host_compromised', 'true');
 	return params;
 }
 
@@ -434,6 +440,7 @@ export function buildAlertListQuery(filters: AlertFilters): AlertFilterQuery {
 	if (dstPort) query.dst_port = dstPort;
 	if (proto) query.proto = proto;
 	if (assetGroup) query.asset_group = assetGroup;
+	if (filters.host_compromised === true) query.host_compromised = true;
 	if (status) query.status = status;
 	if (q) query.q = q;
 	return query;
@@ -724,6 +731,14 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
 		}
 	}
 
+	if (filters.host_compromised === true) {
+		// SSE-pushed alerts are not enriched (`host_compromised` is always
+		// false), so this filter cannot be decided here. Keep the alert for the
+		// SSE "new alerts" counter (optimistic match); the refreshed server list
+		// is authoritative. The branch is explicit so adding more fields later
+		// cannot silently change this behavior.
+	}
+
 	const alertMs = Date.parse(alert.ts);
 	if (!Number.isNaN(alertMs)) {
 		const fromRaw = cleanText(filters.from);
@@ -742,6 +757,13 @@ export function matchesAlertFilters(alert: AlertItem, filters: AlertFilters): bo
  */
 export function validateAlertQueryString(input: URLSearchParams | string): string | null {
 	const params = typeof input === 'string' ? new URLSearchParams(input) : input;
+	const hostCompromisedRaw = params.get('host_compromised');
+	if (hostCompromisedRaw !== null) {
+		const normalized = hostCompromisedRaw.trim().toLowerCase();
+		if (normalized !== 'true' && normalized !== 'false') {
+			return '仅看失陷主机取值无效';
+		}
+	}
 	for (const [field, message] of [
 		['src_ip', '来源 IP 不能为空'],
 		['dst_ip', '目标 IP 不能为空'],
