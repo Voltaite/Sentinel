@@ -3757,17 +3757,17 @@ async fn fetch_flow_record_summary(
 }
 
 #[derive(Debug, clickhouse::Row, Deserialize)]
-struct AlertResponseRow {
-    http_status: u16,
-    content_type: String,
-    response_length: u32,
-    excerpt: String,
-    truncated: u8,
+pub(crate) struct AlertResponseRow {
+    pub(crate) http_status: u16,
+    pub(crate) content_type: String,
+    pub(crate) response_length: u32,
+    pub(crate) excerpt: String,
+    pub(crate) truncated: u8,
 }
 
 /// Latest persisted response excerpt for `base` (ReplacingMergeTree keeps the
 /// newest `detected_at` row; the explicit ORDER BY also works before merges).
-async fn fetch_alert_response(
+pub(crate) async fn fetch_alert_response(
     state: &AppState,
     base: &AlertRow,
 ) -> Result<Option<AlertResponseRow>, ApiError> {

@@ -4,30 +4,34 @@
 //! related samples are capped, suppressions and signature history are bounded,
 //! and raw EVE is never included. Ordinary Suricata alerts may include only the
 //! sanitized, size-bounded `payload_printable` (never the raw EVE line or the
-//! Base64 `payload`); behavior/anomaly alerts keep their bounded evidence
-//! summary.
+//! Base64 `payload`); alerts with a persisted response excerpt or host-compromise
+//! judgement also include bounded, sanitized `response` and `compromise`
+//! segments (never the raw response archive or PCAP); behavior/anomaly alerts
+//! keep their bounded evidence summary.
 //!
 //! Size limits:
 //! - every string segment is at most [`MAX_STRING_CHARS`] characters, except
-//!   `triage.note` (at most [`MAX_TRIAGE_NOTE_CHARS`]) and `payload`
-//!   (at most [`MAX_PAYLOAD_BYTES`] bytes);
+//!   `triage.note` (at most [`MAX_TRIAGE_NOTE_CHARS`]), `payload`
+//!   (at most [`MAX_PAYLOAD_BYTES`] bytes), `response.excerpt` (at most
+//!   [`MAX_RESPONSE_BYTES`] bytes) and `compromise.evidence_snippet` (at most
+//!   [`MAX_COMPROMISE_SNIPPET_BYTES`] bytes);
 //! - at most [`MAX_SAMPLES_PER_GROUP`] samples per related group;
 //! - at most [`MAX_SUPPRESSIONS`] matching suppressions;
 //! - serialized JSON is at most [`MAX_CONTEXT_BYTES`] bytes. When over the
 //!   limit the builder drops `samples`, then `evidence.summary`, then
-//!   `payload`, then the tail of `suppressions`, then `alert.tags` and
-//!   `alert.cve`.
+//!   `response`, then `payload`, then `compromise`, then the tail of
+//!   `suppressions`, then `alert.tags` and `alert.cve`.
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::warn;
 
 use crate::api::alerts::{
-    self, AlertItem, AlertRelatedResponse, fetch_alert, fetch_alert_raw, read_alert_state,
-    sanitize_raw_eve, sanitize_string,
+    self, AlertItem, AlertRelatedResponse, AlertResponseRow, AlertRow, fetch_alert,
+    fetch_alert_raw, read_alert_state, sanitize_raw_eve, sanitize_string,
 };
 use crate::api::{ApiError, Bind, bind_all, rfc3339};
 use crate::enrich::asset::canonical_ip;
@@ -50,6 +54,11 @@ pub const MAX_TRIAGE_NOTE_CHARS: usize = 1024;
 pub const MAX_CONTEXT_BYTES: usize = 24 * 1024;
 /// Maximum UTF-8 bytes kept from the sanitized `payload_printable` (2 KiB).
 pub const MAX_PAYLOAD_BYTES: usize = 2 * 1024;
+/// Maximum UTF-8 bytes kept from the sanitized response excerpt (4 KiB).
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024;
+/// Maximum UTF-8 bytes kept from the sanitized compromise evidence snippet
+/// (matching the 512-byte `compromised_alerts.evidence_snippet` cap).
+pub const MAX_COMPROMISE_SNIPPET_BYTES: usize = 512;
 /// Maximum `alert.tags` entries kept in the context.
 pub const MAX_ALERT_TAGS: usize = 20;
 /// Maximum `alert.cve` entries kept in the context.
@@ -174,6 +183,51 @@ pub struct ContextPayload {
     pub truncated: bool,
 }
 
+/// Sanitized, bounded reassembled response excerpt for the AI context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextResponse {
+    /// HTTP response status code; absent for non-HTTP or unparseable
+    /// responses (`alert_responses.http_status = 0`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// HTTP Content-Type header value; absent when empty or non-HTTP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// Total reassembled response payload bytes reported by
+    /// `alert_responses.response_length` (capped at 1 MiB at capture time).
+    pub response_length: u64,
+    /// Sanitized printable response excerpt, cut to at most
+    /// [`MAX_RESPONSE_BYTES`] UTF-8 bytes.
+    pub excerpt: String,
+    /// True when the persisted `alert_responses.excerpt` was already
+    /// truncated by the collector (8 KiB excerpt cap or the 1 MiB flow cap).
+    pub db_truncated: bool,
+    /// True when cutting the sanitized excerpt to [`MAX_RESPONSE_BYTES`]
+    /// removed trailing bytes for this AI context.
+    pub context_truncated: bool,
+}
+
+/// Sanitized, bounded host-compromise judgement for the AI context.
+///
+/// Reflects the raw persisted `compromised_alerts` judgement: the segment is
+/// kept (with `host_compromised = true`) even when `triage.status` is
+/// `false_positive`, so the model can still inspect the original evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContextCompromise {
+    /// Always true when this segment is present.
+    pub host_compromised: bool,
+    /// Sanitized comma-separated evidence labels from
+    /// `compromised_alerts.evidence` (for example `id_root,response,-`).
+    pub evidence: String,
+    /// Sanitized matched-content snippet from
+    /// `compromised_alerts.evidence_snippet`, cut to at most
+    /// [`MAX_COMPROMISE_SNIPPET_BYTES`] UTF-8 bytes.
+    pub evidence_snippet: String,
+    /// True when cutting the sanitized snippet to
+    /// [`MAX_COMPROMISE_SNIPPET_BYTES`] removed trailing bytes.
+    pub evidence_snippet_truncated: bool,
+}
+
 /// Typed context sent to the AI provider for one alert.
 #[derive(Debug, Clone, Serialize)]
 pub struct AlertAiContext {
@@ -185,6 +239,14 @@ pub struct AlertAiContext {
     /// behavior/anomaly alerts without a payload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<ContextPayload>,
+    /// Sanitized bounded persisted response excerpt; absent when
+    /// `alert_responses` has no row for this alert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<ContextResponse>,
+    /// Bounded host-compromise judgement; absent when `compromised_alerts`
+    /// has no row for this alert.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compromise: Option<ContextCompromise>,
     /// Current triage state.
     pub triage: ContextTriage,
     /// Correlated alerts summary.
@@ -376,6 +438,9 @@ pub async fn build_context(
         .and_then(payload_context_from_printable);
     let raw = sanitize_raw_eve(&raw_original);
 
+    let response = load_response_context(state, &base).await;
+    let compromise = load_compromise_context(state, &base).await;
+
     let related_response = alerts::build_related(state, &base, RELATED_WINDOW_SECONDS).await?;
     let related = related_context(related_response);
 
@@ -408,6 +473,8 @@ pub async fn build_context(
         },
         alert: context_alert(&alert_item),
         payload,
+        response,
+        compromise,
         triage,
         related,
         signature_history,
@@ -438,12 +505,105 @@ pub fn serialize_context(context: &AlertAiContext) -> Result<String, crate::ai::
         .map_err(|_| crate::ai::AiError::Internal("无法序列化 AI 上下文".to_owned()))
 }
 
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct CompromiseContextRow {
+    evidence: String,
+    evidence_snippet: String,
+}
+
+/// Best-effort response lookup. Missing rows and query failures both produce
+/// `None` (a warning is logged only for query failures), so the model sees the
+/// same omitted key in either case. Uses `fetch_alert_response`'s existing
+/// `sensor_id + ts ±1h + alert_id` window.
+async fn load_response_context(state: &AppState, base: &AlertRow) -> Option<ContextResponse> {
+    match alerts::fetch_alert_response(state, base).await {
+        Ok(row) => row.as_ref().map(response_context),
+        Err(err) => {
+            warn!(
+                target: "sentinel::ai",
+                "response excerpt query failed for AI context: {err}"
+            );
+            None
+        }
+    }
+}
+
+fn response_context(row: &AlertResponseRow) -> ContextResponse {
+    let content_type = if row.content_type.trim().is_empty() {
+        None
+    } else {
+        let sanitized = truncate_chars(&sanitize_string(&row.content_type), MAX_STRING_CHARS);
+        (!sanitized.is_empty()).then_some(sanitized)
+    };
+    let sanitized = sanitize_string(&row.excerpt);
+    let (excerpt, context_truncated) = truncate_utf8(&sanitized, MAX_RESPONSE_BYTES);
+    ContextResponse {
+        http_status: (row.http_status != 0).then_some(row.http_status),
+        content_type,
+        response_length: u64::from(row.response_length),
+        excerpt,
+        db_truncated: row.truncated != 0,
+        context_truncated,
+    }
+}
+
+/// Best-effort host-compromise lookup using the same `sensor_id + ts ±1h +
+/// alert_id` window as `fetch_alert_response`; missing rows and query failures
+/// both omit `compromise` from the model-visible context.
+async fn load_compromise_context(state: &AppState, base: &AlertRow) -> Option<ContextCompromise> {
+    let from = base.ts - ChronoDuration::hours(1);
+    let to = base.ts + ChronoDuration::hours(1);
+    let sql = "SELECT evidence, evidence_snippet \
+               FROM compromised_alerts \
+               WHERE sensor_id = ? \
+                 AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+                 AND ts <= fromUnixTimestamp64Micro(?, 'UTC') \
+                 AND alert_id = ? \
+               ORDER BY detected_at DESC LIMIT 1";
+    let binds = vec![
+        Bind::Text(base.sensor_id.clone()),
+        Bind::Micros(from.timestamp_micros()),
+        Bind::Micros(to.timestamp_micros()),
+        Bind::U64(base.alert_id),
+    ];
+    let query = bind_all(state.store.client().query(sql), binds);
+    match crate::api::timed(
+        state,
+        "failed to query host-compromise detail",
+        async move { query.fetch_all::<CompromiseContextRow>().await },
+    )
+    .await
+    {
+        Ok(rows) => rows.first().map(compromise_context),
+        Err(err) => {
+            warn!(
+                target: "sentinel::ai",
+                "host-compromise query failed for AI context: {err}"
+            );
+            None
+        }
+    }
+}
+
+fn compromise_context(row: &CompromiseContextRow) -> ContextCompromise {
+    let evidence = truncate_chars(&sanitize_string(&row.evidence), MAX_STRING_CHARS);
+    let sanitized = sanitize_string(&row.evidence_snippet);
+    let (evidence_snippet, evidence_snippet_truncated) =
+        truncate_utf8(&sanitized, MAX_COMPROMISE_SNIPPET_BYTES);
+    ContextCompromise {
+        host_compromised: true,
+        evidence,
+        evidence_snippet,
+        evidence_snippet_truncated,
+    }
+}
+
 /// Apply per-segment string limits and the 24 KiB serialized cap in place.
 ///
 /// Returns the final serialized JSON. Trimming order when over the byte cap:
-/// `samples` -> `evidence.summary` -> `payload` -> tail of `suppressions` ->
-/// `alert.tags` -> `alert.cve`. A final safety shrink of `alert` string fields
-/// guarantees the cap for pathological input.
+/// `samples` -> `evidence.summary` -> `response` -> `payload` -> `compromise`
+/// -> tail of `suppressions` -> `alert.tags` -> `alert.cve`. A final safety
+/// shrink of `alert` string fields guarantees the cap for pathological input.
 pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::AiError> {
     truncate_context_strings(context);
     let mut json = serialize_context(context)?;
@@ -470,7 +630,15 @@ pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::Ai
         }
     }
 
-    // 3. Drop the triggering payload.
+    // 3. Drop the response excerpt.
+    if context.response.take().is_some() {
+        json = serialize_context(context)?;
+        if json.len() <= MAX_CONTEXT_BYTES {
+            return Ok(json);
+        }
+    }
+
+    // 4. Drop the triggering payload.
     if context.payload.take().is_some() {
         json = serialize_context(context)?;
         if json.len() <= MAX_CONTEXT_BYTES {
@@ -478,7 +646,15 @@ pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::Ai
         }
     }
 
-    // 4. Drop suppress tail one at a time.
+    // 5. Drop the compromise judgement.
+    if context.compromise.take().is_some() {
+        json = serialize_context(context)?;
+        if json.len() <= MAX_CONTEXT_BYTES {
+            return Ok(json);
+        }
+    }
+
+    // 6. Drop suppress tail one at a time.
     while !context.suppressions.is_empty() {
         context.suppressions.pop();
         json = serialize_context(context)?;
@@ -487,7 +663,7 @@ pub fn fit_context(context: &mut AlertAiContext) -> Result<String, crate::ai::Ai
         }
     }
 
-    // 5. Drop alert tag/CVE lists.
+    // 7. Drop alert tag/CVE lists.
     if !context.alert.tags.is_empty() {
         context.alert.tags.clear();
         json = serialize_context(context)?;
@@ -659,6 +835,22 @@ fn truncate_context_strings(context: &mut AlertAiContext) {
         payload.payload_printable = text;
         if cut {
             payload.truncated = true;
+        }
+    }
+    if let Some(response) = &mut context.response {
+        truncate_option(&mut response.content_type, MAX_STRING_CHARS);
+        let (text, cut) = truncate_utf8(&response.excerpt, MAX_RESPONSE_BYTES);
+        response.excerpt = text;
+        if cut {
+            response.context_truncated = true;
+        }
+    }
+    if let Some(compromise) = &mut context.compromise {
+        truncate_string(&mut compromise.evidence, MAX_STRING_CHARS);
+        let (text, cut) = truncate_utf8(&compromise.evidence_snippet, MAX_COMPROMISE_SNIPPET_BYTES);
+        compromise.evidence_snippet = text;
+        if cut {
+            compromise.evidence_snippet_truncated = true;
         }
     }
     truncate_string(&mut context.triage.status, MAX_STRING_CHARS);
@@ -949,6 +1141,8 @@ mod tests {
             },
             alert: context_alert(&sample_alert()),
             payload: None,
+            response: None,
+            compromise: None,
             triage: ContextTriage {
                 status: "open".to_owned(),
                 note: None,
@@ -1024,6 +1218,8 @@ mod tests {
         let json = fit_context(&mut sample_context()).unwrap();
         let value: Value = serde_json::from_str(&json).unwrap();
         assert!(value.get("payload").is_none(), "{value}");
+        assert!(value.get("response").is_none(), "{value}");
+        assert!(value.get("compromise").is_none(), "{value}");
     }
 
     #[test]
@@ -1054,6 +1250,355 @@ mod tests {
             !value["suppressions"].as_array().unwrap().is_empty(),
             "some suppressions should survive after dropping the payload"
         );
+    }
+
+    fn sample_response_row() -> AlertResponseRow {
+        AlertResponseRow {
+            http_status: 200,
+            content_type: "text/html; charset=utf-8".to_owned(),
+            response_length: 42,
+            excerpt:
+                "HTTP/1.1 200 OK\r\nAuthorization: Bearer resp-secret\r\n\r\nPOST /login?token=resp-token HTTP/1.1\r\npassword=topsecret uid=0(root)"
+                    .to_owned(),
+            truncated: 0,
+        }
+    }
+
+    fn sample_compromise_row() -> CompromiseContextRow {
+        CompromiseContextRow {
+            evidence: "id_root,response,-".to_owned(),
+            evidence_snippet:
+                "uid=0(root)\nAuthorization: Bearer comp-secret\napi_key=comp-token\npassword=topsecret"
+                    .to_owned(),
+        }
+    }
+
+    #[test]
+    fn response_and_compromise_are_sanitized_and_truncated_on_utf8_boundary() {
+        let mut row = sample_response_row();
+        row.truncated = 1;
+        let response = response_context(&row);
+        assert_eq!(response.http_status, Some(200));
+        assert_eq!(
+            response.content_type.as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(response.response_length, 42);
+        assert!(response.db_truncated);
+        assert!(!response.context_truncated);
+        assert!(!response.excerpt.contains("resp-secret"), "{response:?}");
+        assert!(!response.excerpt.contains("resp-token"), "{response:?}");
+        assert!(!response.excerpt.contains("topsecret"), "{response:?}");
+        assert!(response.excerpt.contains("Authorization: [REDACTED]"));
+        assert!(response.excerpt.contains("password=[REDACTED]"));
+        assert!(!response.excerpt.contains("]]"), "{response:?}");
+        assert_eq!(
+            sanitize_string(&response.excerpt),
+            response.excerpt,
+            "sanitized response excerpt must be idempotent"
+        );
+
+        row.excerpt = "中".repeat(MAX_RESPONSE_BYTES);
+        let response = response_context(&row);
+        assert!(response.context_truncated);
+        let expected_response_len = (MAX_RESPONSE_BYTES / 3) * 3;
+        assert_eq!(response.excerpt.len(), expected_response_len);
+        assert_eq!(response.excerpt.chars().count() * 3, expected_response_len);
+        assert!(!response.excerpt.contains("]]"));
+
+        let mut zero = sample_response_row();
+        zero.http_status = 0;
+        zero.content_type = String::new();
+        let response = response_context(&zero);
+        assert!(response.http_status.is_none());
+        assert!(response.content_type.is_none());
+
+        let mut snippet_row = sample_compromise_row();
+        let compromise = compromise_context(&snippet_row);
+        assert!(compromise.host_compromised);
+        assert_eq!(compromise.evidence, "id_root,response,-");
+        assert!(!compromise.evidence_snippet_truncated);
+        assert!(!compromise.evidence_snippet.contains("comp-secret"));
+        assert!(!compromise.evidence_snippet.contains("comp-token"));
+        assert!(!compromise.evidence_snippet.contains("topsecret"));
+        assert!(
+            compromise
+                .evidence_snippet
+                .contains("Authorization: [REDACTED]")
+        );
+        assert!(compromise.evidence_snippet.contains("password=[REDACTED]"));
+        assert!(compromise.evidence_snippet.contains("api_key=[REDACTED]"));
+
+        snippet_row.evidence = "e".repeat(MAX_STRING_CHARS + 10);
+        snippet_row.evidence_snippet = "中".repeat(MAX_COMPROMISE_SNIPPET_BYTES);
+        let compromise = compromise_context(&snippet_row);
+        assert_eq!(compromise.evidence.chars().count(), MAX_STRING_CHARS);
+        assert!(compromise.evidence_snippet_truncated);
+        let expected_snippet_len = (MAX_COMPROMISE_SNIPPET_BYTES / 3) * 3;
+        assert_eq!(compromise.evidence_snippet.len(), expected_snippet_len);
+
+        let mut empty_response_row = sample_response_row();
+        empty_response_row.excerpt = String::new();
+        let empty_response = response_context(&empty_response_row);
+        assert_eq!(empty_response.excerpt, "");
+        assert!(!empty_response.context_truncated);
+        let empty_compromise = compromise_context(&CompromiseContextRow {
+            evidence: String::new(),
+            evidence_snippet: String::new(),
+        });
+        assert_eq!(empty_compromise.evidence, "");
+        assert_eq!(empty_compromise.evidence_snippet, "");
+        assert!(!empty_compromise.evidence_snippet_truncated);
+
+        let mut context = sample_context();
+        context.response = Some(response_context(&sample_response_row()));
+        context.compromise = Some(compromise_context(&sample_compromise_row()));
+        let json = fit_context(&mut context).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["response"]["http_status"], 200);
+        assert_eq!(
+            value["response"]["content_type"],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(value["response"]["response_length"], 42);
+        assert_eq!(value["response"]["db_truncated"], false);
+        assert_eq!(value["response"]["context_truncated"], false);
+        assert_eq!(value["compromise"]["host_compromised"], true);
+        assert_eq!(value["compromise"]["evidence"], "id_root,response,-");
+        let mut empty_context = sample_context();
+        empty_context.response = Some(empty_response);
+        empty_context.compromise = Some(empty_compromise);
+        let empty_json = fit_context(&mut empty_context).unwrap();
+        let empty_value: Value = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(empty_value["response"]["excerpt"], "");
+        assert_eq!(empty_value["compromise"]["evidence"], "");
+        assert_eq!(empty_value["compromise"]["evidence_snippet"], "");
+        assert!(!json.contains("resp-secret"));
+        assert!(!json.contains("resp-token"));
+        assert!(!json.contains("topsecret"));
+        assert!(!json.contains("comp-secret"));
+        assert!(!json.contains("comp-token"));
+    }
+
+    fn order_test_context(pad_chars: usize) -> AlertAiContext {
+        let mut context = sample_context();
+        context.response = Some(response_context(&AlertResponseRow {
+            http_status: 200,
+            content_type: "text/plain".to_owned(),
+            response_length: 4096,
+            excerpt: "r".repeat(MAX_RESPONSE_BYTES),
+            truncated: 0,
+        }));
+        context.payload = payload_context_from_printable(&"p".repeat(MAX_PAYLOAD_BYTES));
+        context.compromise = Some(compromise_context(&CompromiseContextRow {
+            evidence: "id_root,response,-".to_owned(),
+            evidence_snippet: "s".repeat(MAX_COMPROMISE_SNIPPET_BYTES),
+        }));
+        context.suppressions.push(ContextSuppression {
+            match_type: "signature".to_owned(),
+            match_value: "keep-suppression".to_owned(),
+            expires_at: None,
+        });
+        context.alert.tags = vec!["keep-tag".to_owned()];
+        let mut remaining = pad_chars;
+        while remaining > 0 {
+            let take = remaining.min(MAX_STRING_CHARS);
+            context.alert.cve.push("x".repeat(take));
+            remaining -= take;
+        }
+        context
+    }
+
+    fn find_order_pad(mut predicate: impl FnMut(usize) -> bool) -> usize {
+        let mut low = 0usize;
+        let mut high = MAX_ALERT_CVE * MAX_STRING_CHARS;
+        assert!(
+            predicate(high),
+            "test padding capacity must exceed the 24 KiB cap"
+        );
+        while low < high {
+            let mid = (low + high) / 2;
+            if predicate(mid) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low
+    }
+
+    #[test]
+    fn oversize_context_drops_response_then_payload_then_compromise_in_order() {
+        // Stage 1: pad until adding response pushes the context over 24 KiB;
+        // dropping response must bring it back under without touching the
+        // lower-priority payload/compromise/suppressions/tags.
+        let pad1 = find_order_pad(|pad| {
+            serialize_context(&order_test_context(pad)).unwrap().len() > MAX_CONTEXT_BYTES
+        });
+        let mut without_response = order_test_context(pad1);
+        without_response.response = None;
+        assert!(
+            serialize_context(&without_response).unwrap().len() <= MAX_CONTEXT_BYTES,
+            "stage 1 padding should fit once response is dropped"
+        );
+        let mut context = order_test_context(pad1);
+        let json = fit_context(&mut context).unwrap();
+        assert!(json.len() <= MAX_CONTEXT_BYTES, "{}", json.len());
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(value.get("response").is_none(), "{value}");
+        assert!(value.get("payload").is_some(), "{value}");
+        assert!(value.get("compromise").is_some(), "{value}");
+        assert_eq!(value["alert"]["tags"], serde_json::json!(["keep-tag"]));
+        assert!(!value["suppressions"].as_array().unwrap().is_empty());
+
+        // Stage 2: with response already gone, pad until payload pushes the
+        // context over the cap; dropping payload must fit while compromise
+        // stays.
+        let pad2 = find_order_pad(|pad| {
+            let mut context = order_test_context(pad);
+            context.response = None;
+            serialize_context(&context).unwrap().len() > MAX_CONTEXT_BYTES
+        });
+        let mut without_payload = order_test_context(pad2);
+        without_payload.response = None;
+        without_payload.payload = None;
+        assert!(
+            serialize_context(&without_payload).unwrap().len() <= MAX_CONTEXT_BYTES,
+            "stage 2 padding should fit once payload is dropped"
+        );
+        let mut context = order_test_context(pad2);
+        let json = fit_context(&mut context).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(value.get("response").is_none(), "{value}");
+        assert!(value.get("payload").is_none(), "{value}");
+        assert!(value.get("compromise").is_some(), "{value}");
+        assert_eq!(value["alert"]["tags"], serde_json::json!(["keep-tag"]));
+        assert!(!value["suppressions"].as_array().unwrap().is_empty());
+
+        // Stage 3: with response/payload gone, pad until compromise pushes
+        // the context over the cap; all three new segments are then dropped
+        // before suppressions/tags.
+        let pad3 = find_order_pad(|pad| {
+            let mut context = order_test_context(pad);
+            context.response = None;
+            context.payload = None;
+            serialize_context(&context).unwrap().len() > MAX_CONTEXT_BYTES
+        });
+        let mut without_compromise = order_test_context(pad3);
+        without_compromise.response = None;
+        without_compromise.payload = None;
+        without_compromise.compromise = None;
+        assert!(
+            serialize_context(&without_compromise).unwrap().len() <= MAX_CONTEXT_BYTES,
+            "stage 3 padding should fit once compromise is dropped"
+        );
+        let mut context = order_test_context(pad3);
+        let json = fit_context(&mut context).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(value.get("response").is_none(), "{value}");
+        assert!(value.get("payload").is_none(), "{value}");
+        assert!(value.get("compromise").is_none(), "{value}");
+        assert_eq!(value["alert"]["tags"], serde_json::json!(["keep-tag"]));
+        assert!(!value["suppressions"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oversize_context_drops_new_segments_before_suppressions_and_tags() {
+        let mut context = sample_context();
+        context.response = Some(response_context(&AlertResponseRow {
+            http_status: 200,
+            content_type: "text/plain".to_owned(),
+            response_length: 4096,
+            excerpt: "r".repeat(MAX_RESPONSE_BYTES),
+            truncated: 0,
+        }));
+        context.payload = payload_context_from_printable(&"p".repeat(MAX_PAYLOAD_BYTES));
+        context.compromise = Some(compromise_context(&CompromiseContextRow {
+            evidence: "id_root,response,-".to_owned(),
+            evidence_snippet: "s".repeat(MAX_COMPROMISE_SNIPPET_BYTES),
+        }));
+        for _ in 0..MAX_SUPPRESSIONS {
+            context.suppressions.push(ContextSuppression {
+                match_type: "中".repeat(MAX_STRING_CHARS),
+                match_value: "文".repeat(MAX_STRING_CHARS),
+                expires_at: Some("值".repeat(MAX_STRING_CHARS)),
+            });
+        }
+        context.suppressions[0].match_value = "head".to_owned();
+        context.alert.tags = vec!["keep-tag".to_owned()];
+        context.alert.cve = vec!["CVE-KEEP".to_owned()];
+
+        let json = fit_context(&mut context).unwrap();
+        assert!(json.len() <= MAX_CONTEXT_BYTES, "{}", json.len());
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value.get("response").is_none(),
+            "response must be dropped before suppressions/tags/cve"
+        );
+        assert!(
+            value.get("payload").is_none(),
+            "payload must be dropped before suppressions/tags/cve"
+        );
+        assert!(
+            value.get("compromise").is_none(),
+            "compromise must be dropped before suppressions/tags/cve"
+        );
+        assert_eq!(value["alert"]["tags"], serde_json::json!(["keep-tag"]));
+        assert_eq!(value["alert"]["cve"], serde_json::json!(["CVE-KEEP"]));
+        let remaining = value["suppressions"].as_array().unwrap();
+        assert!(!remaining.is_empty());
+        assert_eq!(remaining[0]["match_value"], "head");
+    }
+
+    #[test]
+    fn fit_context_caps_new_segment_strings_when_constructed_directly() {
+        let mut context = sample_context();
+        context.response = Some(ContextResponse {
+            http_status: Some(500),
+            content_type: Some("c".repeat(MAX_STRING_CHARS + 10)),
+            response_length: 1,
+            excerpt: "中".repeat(MAX_RESPONSE_BYTES),
+            db_truncated: false,
+            context_truncated: false,
+        });
+        context.compromise = Some(ContextCompromise {
+            host_compromised: true,
+            evidence: "证".repeat(MAX_STRING_CHARS + 10),
+            evidence_snippet: "据".repeat(MAX_COMPROMISE_SNIPPET_BYTES),
+            evidence_snippet_truncated: false,
+        });
+        let json = fit_context(&mut context).unwrap();
+        assert!(json.len() <= MAX_CONTEXT_BYTES);
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["response"]["content_type"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_STRING_CHARS
+        );
+        assert_eq!(
+            value["response"]["excerpt"].as_str().unwrap().len(),
+            (MAX_RESPONSE_BYTES / 3) * 3
+        );
+        assert_eq!(value["response"]["context_truncated"], true);
+        assert_eq!(
+            value["compromise"]["evidence"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_STRING_CHARS
+        );
+        assert_eq!(
+            value["compromise"]["evidence_snippet"]
+                .as_str()
+                .unwrap()
+                .len(),
+            (MAX_COMPROMISE_SNIPPET_BYTES / 3) * 3
+        );
+        assert_eq!(value["compromise"]["evidence_snippet_truncated"], true);
     }
 
     #[test]

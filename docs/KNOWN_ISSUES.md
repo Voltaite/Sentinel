@@ -1508,10 +1508,13 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   不自动修改 `alert_state`/处置状态，无每日配额。线程按告警共享并持久化（verdict 行的
   `context_json` 随 `GET /ai` 的 `messages` 返回，刷新/重新打开抽屉仍可恢复上下文）；
   `available=false`（未启用或缺少 `base_url`/`model`）时前端按设计不渲染历史内容，
-  仅管理员显示未配置提示，历史行仍保留在 SQLite。最近一次定向验证：后端 ai 单测
-  **47 passed**、`ai_analysis` **12 passed**、`openapi check` 通过；Vitest
-  **1193 passed**（`ai.test.ts` **40 passed**）；Playwright `alert-ai` +
-  `settings-form-layout` **11 passed**。
+  仅管理员显示未配置提示，历史行仍保留在 SQLite。此前（PR #60 解析修复）定向验证：
+  后端 ai 单测 **47 passed**、`ai_analysis` **12 passed**、`openapi check` 通过；
+  Vitest **1193 passed**（`ai.test.ts` **40 passed**）；Playwright `alert-ai` +
+  `settings-form-layout` **11 passed**。本次（加入回包/失陷上下文；未改前端、未复跑
+  前端测试）定向验证：后端 ai 单测 **52 passed**、`ai_analysis` **14 passed**、全量
+  `cargo test --workspace` 通过；`alert_payload_flow_timeline` 真实 ClickHouse ignored
+  用例 **1 passed**。
 - **限制**：
   - `related.counts` 是 `/related` 返回的组内行数（每组查询上限 200），`truncated=true`
     时可能小于真实总数而非精确全局计数；`signature_history` 查询失败时返回 null。
@@ -1570,14 +1573,24 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     负责人用户名、匹配抑制、行为/协议异常证据摘要），追问还会发送问题与历史问答；
     **不发送原始 EVE/PCAP/时间线或 `pcap_ref`**；普通规则告警有触发载荷时会发送经
     脱敏并截断到 2 KB 的 `payload_printable`（`payload.truncated`，不含 Base64
-    `payload`，见 §4.17）。启用前需评估数据出网合规与模型服务条款。
+    `payload`）；`alert_responses` 有记录时发送经脱敏并截断到 4 KiB 的 `response`
+    （`excerpt`/`db_truncated`/`context_truncated` 等，见 §4.17）；`compromised_alerts`
+    有记录时发送 `compromise`（`host_compromised`/`evidence`/≤512 B 脱敏
+    `evidence_snippet`）。启用前需评估数据出网合规与模型服务条款。
   - 无每日配额/费用上限/自动重试；每次研判或追问都会调用上游并可能按 token 计费。
     全局并发 2、`ai.timeout_secs`（5..=600，默认 60）与 `max_output_tokens`
     （64..=8192，默认 1024）只是资源保护；同告警串行、清空与在途互斥（在途 409）。
-  - 上下文整体上限 24 KiB，超限按 `related.samples` → `evidence.summary` →
-    `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩裁剪；字符串段
-    ≤512 字符（`triage.note` ≤1024）、每组样本 ≤5、tags ≤20、CVE ≤50、证据深度/数组/
-    键有界；裁剪会丢失部分关联或证据信息。
+  - 上下文整体上限 24 KiB（序列化 JSON 上限；`escape_context_json` 会转义
+    `<`/`>`/`&` 后再拼入上游消息，实际消息体积可能更大，既有机制），超限按
+    `related.samples` → `evidence.summary` → `response` → `payload` → `compromise`
+    → `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩裁剪；字符串
+    段 ≤512 字符（`triage.note` ≤1024）、`payload.payload_printable` ≤2 KiB、
+    `response.excerpt` ≤4 KiB、`compromise.evidence_snippet` ≤512 B、每组样本 ≤5、
+    tags ≤20、CVE ≤50、证据深度/数组/键有界；裁剪会丢失部分关联或证据信息。
+    `response`/`compromise` 点查沿用 `sensor_id + ts ±1h + alert_id` 窗口；失败仅
+    warn 并省略，对模型与无记录不可区分；`compromise` 保留原始检测判定
+    （`triage.status=false_positive` 仍为 `host_compromised=true`）；有记录但
+    excerpt/snippet 为空时保留空字符串段；旧 verdict 快照不回填。
   - 流式追问持久化：上游部分失败保存部分回答并标 `complete=false`（界面「未完成」）；
     上游失败且无文本或空 SSE 删除空 answer；客户端断开取消上游并删除未完成 answer、
     保留 question。`alert.ai.analyze`/`ask`/`clear` 审计为 best-effort（写失败只记
@@ -1721,11 +1734,22 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 - **结构化时间线脱敏范围**：仅 HTTP `uri` 经 `sanitize_string` 脱敏；`http.hostname`、
   `dns.query`、`tls.sni` 沿用既有未脱敏口径，`dns.answers`、证书字段等也未逐项脱敏。
   `TimelineEntry.summary` 保留兼容，旧响应缺结构化字段时前端回退 summary。
-- **AI 上下文与 payload 隐私**：普通规则告警有 `payload_printable` 时，AI 上下文会
-  携带经脱敏并截断到 2 KB 的 `payload_printable`（`payload.truncated` 标记是否截断），
-  不发送 Base64 `payload` 或原始 EVE；这会把触发报文文本发送给管理员配置的模型服务
-  （可能经代理出网），启用前需评估数据出网与隐私合规。上下文整体仍受 24 KiB 上限
-  裁剪（超限时在 `evidence.summary` 之后丢弃整个 payload 段）。历史线程的
+- **AI 上下文与 payload/回包/失陷隐私**：普通规则告警有 `payload_printable` 时，AI
+  上下文会携带经脱敏并截断到 2 KiB 的 `payload_printable`（`payload.truncated` 标记
+  是否截断），不发送 Base64 `payload` 或原始 EVE；`alert_responses` 有记录时携带经
+  `sanitize_string` 并截断到 4 KiB 的 `response`（`http_status`/`content_type`/
+  `response_length`/`excerpt`/`db_truncated`/`context_truncated`），`compromised_alerts`
+  有记录时携带 `compromise`（`host_compromised=true`/`evidence`/≤512 B 脱敏
+  `evidence_snippet`/`evidence_snippet_truncated`）；`compromise` 反映原始检测判定
+  （即使当前 `triage.status=false_positive` 也保留原始证据供参考）；`response`/
+  `compromise` 查询沿用 `sensor_id + ts ±1h + alert_id` 窗口，查询失败与无记录对模型
+  都表现为省略对应 key（仅服务端日志区分）；有记录但 excerpt/snippet 为空时保留空
+  字符串段。均来自不可信攻击者可控数据，仍会把触发报文、回包摘录与失陷证据发送给
+  管理员配置的模型服务（可能经代理出网），启用前需评估数据出网与隐私合规。上下文整体
+  仍受 24 KiB 上限裁剪（序列化 JSON 上限；`escape_context_json` 转义 `<`/`>`/`&` 后
+  发往上游的消息体积可能更大），超限依次丢弃 samples、evidence.summary、response、
+  payload、compromise…；无记录省略 key，点查失败 warn 并省略。旧 verdict 的
+  `context_json` 快照不回填，需重新研判才会带新字段；历史线程的
   `GET /api/v1/alerts/{alert_id}/ai` 读取快照不写 `alert.payload` 审计；只有打开抽屉
   交互内容页签/调用 payload 接口才写 `alert.payload`。
 - **接口与超时**：payload 接口复用告警查找与 `alerts.raw` 点查，无 raw/raw 解析失败
@@ -1734,8 +1758,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   best-effort。
 - **规避**：对载荷有合规要求时关闭模板 `payload` 选项并重新 `capture render` +
   重启 Suricata；不要把 Base64 `payload` 视为已脱敏；关注 14 天流保留与 200 条时间线
-  截断；需要完整事件时缩小时间窗或直接查询 ClickHouse；AI 出网前评估 `payload_printable`
-  的隐私影响。
+  截断；需要完整事件时缩小时间窗或直接查询 ClickHouse；AI 出网前评估
+  `payload_printable`、`response.excerpt` 与 `compromise.evidence_snippet` 的隐私影响。
 
 ### 4.18 仅看失陷主机筛选限制（限制）
 

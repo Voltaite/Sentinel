@@ -379,6 +379,23 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
         .await
         .unwrap();
 
+    // Persisted host-compromise judgement for 3001: the AI context includes
+    // its evidence metadata and sanitized snippet but never the raw secret.
+    store
+        .client()
+        .query(
+            "INSERT INTO compromised_alerts \
+             (ts, sensor_id, alert_id, flow_id, flow_state, src_asset, dst_asset, \
+              evidence, evidence_snippet) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-a', 3001, 7001, \
+                     'closed', 'asset-a', '', 'id_root,response,-', ?)",
+        )
+        .bind(ts.timestamp_micros())
+        .bind("uid=0(root)\nAuthorization: Bearer compsecret")
+        .execute()
+        .await
+        .unwrap();
+
     // Flows table rows:
     // - 7001 has different counters than alerts.raw so the detail endpoint can
     //   prove `alert_flow` wins; the timeline reads the flows table row.
@@ -748,6 +765,48 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
     assert!(!context_payload.contains("secret"));
     assert!(!context_payload.contains("hdr"));
     assert_eq!(context["payload"]["truncated"], false);
+    let context_response = &context["response"];
+    assert_eq!(context_response["http_status"], 200, "{context_response}");
+    assert_eq!(
+        context_response["content_type"], "text/plain",
+        "{context_response}"
+    );
+    assert_eq!(
+        context_response["response_length"], 42,
+        "{context_response}"
+    );
+    assert_eq!(
+        context_response["db_truncated"], false,
+        "{context_response}"
+    );
+    assert_eq!(
+        context_response["context_truncated"], false,
+        "{context_response}"
+    );
+    let response_excerpt = context_response["excerpt"].as_str().unwrap();
+    assert!(
+        response_excerpt.contains("Authorization: [REDACTED]"),
+        "{response_excerpt}"
+    );
+    assert!(
+        response_excerpt.contains("password=[REDACTED]"),
+        "{response_excerpt}"
+    );
+    assert!(!response_excerpt.contains("hdr"), "{response_excerpt}");
+    assert!(
+        !response_excerpt.contains("topsecret"),
+        "{response_excerpt}"
+    );
+    let compromise = &context["compromise"];
+    assert_eq!(compromise["host_compromised"], true, "{compromise}");
+    assert_eq!(compromise["evidence"], "id_root,response,-", "{compromise}");
+    let snippet = compromise["evidence_snippet"].as_str().unwrap();
+    assert!(snippet.contains("Authorization: [REDACTED]"), "{snippet}");
+    assert!(!snippet.contains("compsecret"), "{snippet}");
+    assert_eq!(
+        compromise["evidence_snippet_truncated"], false,
+        "{compromise}"
+    );
 
     let context_json =
         sentinel::ai::context::build_context_json(&state, 3005, Some("sensor-a"), None, None)
@@ -779,6 +838,14 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
         assert!(
             context.get("payload").is_none(),
             "alert {alert_id} (behavior={rule_source_behavior}) must omit payload: {context}"
+        );
+        assert!(
+            context.get("response").is_none(),
+            "alert {alert_id} (behavior={rule_source_behavior}) must omit response: {context}"
+        );
+        assert!(
+            context.get("compromise").is_none(),
+            "alert {alert_id} (behavior={rule_source_behavior}) must omit compromise: {context}"
         );
     }
 }
