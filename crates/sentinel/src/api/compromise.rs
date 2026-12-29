@@ -1,10 +1,12 @@
 //! Read helpers for host-compromise judgements (`compromised_alerts`).
 //!
-//! A host is marked compromised when an alert's linked flow (`same sensor_id`
-//! and `flow_id`) is `established` or `closed` and at least one end matches an
-//! asset. Persisted judgements exclude alerts whose current triage state is
-//! `false_positive`; the false-positive ids come from the same capped
-//! `load_non_open_states` map used by the dashboard (5000 rows).
+//! A host is marked compromised when the actual content of an alert's linked
+//! flow (`same sensor_id` and `flow_id`) matches a high-risk rule: a response
+//! payload hit (HTTP must be 2xx; non-HTTP is matched directly), or a request
+//! payload hit when the flow initiator is an asset. Persisted judgements
+//! exclude alerts whose current triage state is `false_positive`; the
+//! false-positive ids come from the same capped `load_non_open_states` map
+//! used by the dashboard (5000 rows).
 
 use std::collections::{HashMap, HashSet};
 

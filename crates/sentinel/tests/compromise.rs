@@ -1,4 +1,5 @@
-//! ClickHouse integration tests for host-compromise judgement and API fields.
+//! ClickHouse integration tests for content-based host-compromise judgement
+//! and API fields.
 //!
 //! Ignored by default because they need a live ClickHouse server:
 //!
@@ -15,6 +16,7 @@
 //! - `SENTINEL_TEST_CLICKHOUSE_USER`   (default `default`)
 //! - `SENTINEL_TEST_CLICKHOUSE_PASSWORD` (default empty)
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -179,6 +181,149 @@ fn secs(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "sentinel-compromise-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// --- synthetic ring pcap helpers -----------------------------------------
+
+fn pcap_bytes(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&[0u8; 8]);
+    bytes.extend_from_slice(&262_144u32.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    for (index, frame) in frames.iter().enumerate() {
+        bytes.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        bytes.extend_from_slice(&(index as u32).to_le_bytes());
+        bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(frame);
+    }
+    bytes
+}
+
+fn tcp_frame(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total_ip = 20 + 20 + payload.len();
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+    frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    frame.push(0x45);
+    frame.push(0);
+    frame.extend_from_slice(&(total_ip as u16).to_be_bytes());
+    frame.extend_from_slice(&1u16.to_be_bytes());
+    frame.extend_from_slice(&0x4000u16.to_be_bytes());
+    frame.push(64);
+    frame.push(6);
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&src);
+    frame.extend_from_slice(&dst);
+    frame.extend_from_slice(&sport.to_be_bytes());
+    frame.extend_from_slice(&dport.to_be_bytes());
+    frame.extend_from_slice(&seq.to_be_bytes());
+    frame.extend_from_slice(&0u32.to_be_bytes());
+    frame.push(0x50);
+    frame.push(0x18);
+    frame.extend_from_slice(&[0; 2]);
+    frame.extend_from_slice(&[0; 2]);
+    frame.extend_from_slice(&[0; 2]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn write_flow_pcap(
+    path: &Path,
+    client: ([u8; 4], u16),
+    server: ([u8; 4], u16),
+    request: &[u8],
+    response_parts: &[&[u8]],
+) -> String {
+    let mut frames = Vec::new();
+    if !request.is_empty() {
+        frames.push(tcp_frame(
+            client.0, server.0, client.1, server.1, 1000, request,
+        ));
+    }
+    let mut seq = 5000u32;
+    for part in response_parts {
+        if part.is_empty() {
+            continue;
+        }
+        frames.push(tcp_frame(server.0, client.0, server.1, client.1, seq, part));
+        seq = seq.wrapping_add(u32::try_from(part.len()).unwrap());
+    }
+    std::fs::write(path, pcap_bytes(&frames)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn raw_with_flow(
+    capture_file: &str,
+    src: &str,
+    src_port: u16,
+    dest: &str,
+    dest_port: u16,
+) -> String {
+    serde_json::json!({
+        "event_type": "alert",
+        "capture_file": capture_file,
+        "flow": {
+            "pkts_toserver": 4,
+            "pkts_toclient": 3,
+            "start": "2026-12-29T06:00:47.000000+0000",
+            "src_ip": src,
+            "dest_ip": dest,
+            "src_port": src_port,
+            "dest_port": dest_port
+        }
+    })
+    .to_string()
+}
+
+fn raw_without_flow(capture_file: &str) -> String {
+    serde_json::json!({
+        "event_type": "alert",
+        "capture_file": capture_file
+    })
+    .to_string()
+}
+
+fn ip_string(octets: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn alert_row(
     ts: DateTime<Utc>,
@@ -186,11 +331,13 @@ fn alert_row(
     flow_id: u64,
     src: [u8; 4],
     dst: [u8; 4],
+    src_port: u16,
     dst_port: u16,
     event_type: &str,
     severity: u8,
     src_asset: &str,
     dst_asset: &str,
+    raw: String,
 ) -> AlertRow {
     AlertRow {
         ts,
@@ -199,7 +346,7 @@ fn alert_row(
         flow_id,
         community_id: "1:test".to_owned(),
         src_ip: ipv4(src[0], src[1], src[2], src[3]),
-        src_port: 12345,
+        src_port,
         dest_ip: ipv4(dst[0], dst[1], dst[2], dst[3]),
         dest_port: dst_port,
         proto: "TCP".to_owned(),
@@ -232,20 +379,29 @@ fn alert_row(
         dst_asn: 0,
         dst_org: String::new(),
         pcap_ref: String::new(),
-        raw: "{}".to_owned(),
+        raw,
     }
 }
 
-fn flow_row(ts: DateTime<Utc>, flow_id: u64, flow_state: &str) -> FlowRow {
+#[allow(clippy::too_many_arguments)]
+fn flow_row(
+    ts: DateTime<Utc>,
+    flow_id: u64,
+    src: [u8; 4],
+    src_port: u16,
+    dst: [u8; 4],
+    dst_port: u16,
+    flow_state: &str,
+) -> FlowRow {
     FlowRow {
         ts,
         sensor_id: SENSOR.to_owned(),
         flow_id,
         community_id: "1:test".to_owned(),
-        src_ip: ipv4(10, 0, 0, 1),
-        src_port: 12345,
-        dest_ip: ipv4(10, 0, 0, 10),
-        dest_port: 443,
+        src_ip: ipv4(src[0], src[1], src[2], src[3]),
+        src_port,
+        dest_ip: ipv4(dst[0], dst[1], dst[2], dst[3]),
+        dest_port: dst_port,
         proto: "TCP".to_owned(),
         app_proto: "http".to_owned(),
         flow_state: flow_state.to_owned(),
@@ -298,6 +454,26 @@ fn find_group<'a>(body: &'a serde_json::Value, key: &str) -> &'a serde_json::Val
         .unwrap_or_else(|| panic!("group {key} missing from {body}"))
 }
 
+#[derive(Debug, clickhouse::Row, serde::Deserialize)]
+struct HitProbe {
+    alert_id: u64,
+    flow_state: String,
+    evidence: String,
+    evidence_snippet: String,
+}
+
+#[derive(Debug, clickhouse::Row, serde::Deserialize)]
+struct ResponseProbe {
+    alert_id: u64,
+    http_status: u16,
+    content_type: String,
+    response_length: u32,
+    excerpt: String,
+    truncated: u8,
+}
+
+const SHADOW_LINE: &str = "root:$6$abcdefgh$klmnopqrstuvwx:19000:0:99999:7:::";
+
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
 async fn compromise_judgement_and_api_fields() {
@@ -319,130 +495,460 @@ async fn compromise_judgement_and_api_fields() {
     let now = Utc::now();
     let from = now - ChronoDuration::hours(1);
     let to = now + ChronoDuration::hours(1);
+    let ring = TempDir::new("main-ring");
+    let ring_dir = ring.path();
 
-    // A: flow_id 77 has both `new` and `established` rows -> hit, asset web.
-    // B: flow_id 78 only `new` -> no hit.
-    // C: flow_id 0 (behavior/protocol anomaly) with assets -> never hit.
-    // D: flow_id 79 closed but no asset -> no hit.
-    // E: flow_id 80 closed, both ends are assets -> hit, assets app + files.
-    let alerts = vec![
+    let shadow_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+        SHADOW_LINE.len() + 1,
+        SHADOW_LINE
+    );
+    let normal_page = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 39\r\n\r\n<html><body>Hello, world!</body></html>";
+    let not_found = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 38\r\n\r\n<html><body>404 not found</body></html>";
+    let request_shadow = format!("GET /?q={SHADOW_LINE} HTTP/1.1\r\nHost: example\r\n\r\n");
+    let post_shadow = format!(
+        "POST /upload HTTP/1.1\r\nHost: example\r\nContent-Length: {}\r\n\r\n{}",
+        SHADOW_LINE.len() + 1,
+        SHADOW_LINE
+    );
+
+    let ext = [45, 194, 92, 200];
+    let ext2 = [45, 194, 92, 201];
+    let ext3 = [203, 0, 113, 5];
+    let ext4 = [203, 0, 113, 6];
+    let asset_a = [103, 238, 187, 8];
+    let asset_b = [103, 238, 187, 9];
+    let asset_c = [10, 0, 0, 10];
+    let asset_d = [10, 0, 0, 11];
+    let asset_e = [10, 0, 0, 5];
+    let asset_f = [10, 0, 0, 6];
+    let asset_g = [10, 0, 0, 5];
+    let remote_e = [198, 51, 100, 9];
+    let remote_f = [198, 51, 100, 10];
+    let remote_g = [198, 51, 100, 11];
+    let asset_j = [10, 0, 0, 13];
+
+    let path_a = ring_dir.join("sentinel-alert-1-5001.pcap");
+    let raw_a = write_flow_pcap(
+        &path_a,
+        (ext, 51088),
+        (asset_a, 80),
+        b"GET /index.php HTTP/1.1\r\nHost: victim\r\n\r\n",
+        &[shadow_response.as_bytes()],
+    );
+    let path_b = ring_dir.join("sentinel-alert-1-5002.pcap");
+    let raw_b = write_flow_pcap(
+        &path_b,
+        (ext2, 51089),
+        (asset_b, 80),
+        b"GET /missing HTTP/1.1\r\n\r\n",
+        &[not_found.as_bytes()],
+    );
+    let path_c = ring_dir.join("sentinel-alert-1-5003.pcap");
+    let raw_c = write_flow_pcap(
+        &path_c,
+        (ext3, 40000),
+        (asset_c, 443),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[normal_page.as_bytes()],
+    );
+    let path_d = ring_dir.join("sentinel-alert-1-5004.pcap");
+    let raw_d = write_flow_pcap(
+        &path_d,
+        (ext4, 40001),
+        (asset_d, 80),
+        request_shadow.as_bytes(),
+        &[normal_page.as_bytes()],
+    );
+    let path_e = ring_dir.join("sentinel-alert-1-5005.pcap");
+    let raw_e = write_flow_pcap(
+        &path_e,
+        (asset_e, 40000),
+        (remote_e, 80),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[shadow_response.as_bytes()],
+    );
+    let path_f = ring_dir.join("sentinel-alert-1-5006.pcap");
+    let raw_f = write_flow_pcap(
+        &path_f,
+        (asset_f, 40001),
+        (remote_f, 80),
+        post_shadow.as_bytes(),
+        &[b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"],
+    );
+    let path_g = ring_dir.join("sentinel-alert-1-5007.pcap");
+    let raw_g = write_flow_pcap(
+        &path_g,
+        (asset_g, 40002),
+        (remote_g, 80),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[normal_page.as_bytes()],
+    );
+    // Request only: no response payload yet, but the asset-initiated request
+    // content hits a high-risk rule, so it must still mark compromised without
+    // writing an alert_responses row.
+    let path_h3 = ring_dir.join("sentinel-alert-1-5010.pcap");
+    let raw_h3 = write_flow_pcap(
+        &path_h3,
+        (asset_c, 41000),
+        (ext3, 80),
+        post_shadow.as_bytes(),
+        &[],
+    );
+    let missing_path = ring_dir.join("sentinel-alert-1-5009-missing.pcap");
+    let raw_h2 = missing_path.to_string_lossy().into_owned();
+    // Flow metadata is only in raw for most alerts; this file should never be
+    // used because alert 5011 has neither raw.flow nor a flows row.
+    let path_i = ring_dir.join("sentinel-alert-1-5011.pcap");
+    let raw_i = write_flow_pcap(
+        &path_i,
+        (ext3, 42000),
+        (asset_c, 80),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[shadow_response.as_bytes()],
+    );
+    let path_j = ring_dir.join("sentinel-alert-1-5012.pcap");
+    let raw_j = write_flow_pcap(
+        &path_j,
+        (ext4, 42001),
+        (asset_j, 80),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[shadow_response.as_bytes()],
+    );
+    // Path outside the ring directory must be rejected.
+    let outside_path = "/etc/hosts";
+    let path_m = ring_dir.join("sentinel-alert-1-5015.pcap");
+    let raw_m = write_flow_pcap(
+        &path_m,
+        (ext, 43000),
+        (ext2, 80),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[shadow_response.as_bytes()],
+    );
+
+    let mut alerts = vec![
         alert_row(
             now - ChronoDuration::minutes(10),
             5001,
             77,
-            [10, 0, 0, 1],
-            [10, 0, 0, 10],
-            443,
+            ext,
+            asset_a,
+            51088,
+            80,
             "scan_probe",
             1,
             "",
             "web",
+            raw_with_flow(&raw_a, &ip_string(ext), 51088, &ip_string(asset_a), 80),
         ),
         alert_row(
             now - ChronoDuration::minutes(9),
             5002,
             78,
-            [10, 0, 0, 5],
-            [10, 0, 0, 20],
-            443,
+            ext2,
+            asset_b,
+            51089,
+            80,
             "scan_probe",
             2,
             "",
-            "api",
+            "web-api",
+            raw_with_flow(&raw_b, &ip_string(ext2), 51089, &ip_string(asset_b), 80),
         ),
         alert_row(
             now - ChronoDuration::minutes(8),
             5003,
-            0,
-            [10, 0, 0, 3],
-            [10, 0, 0, 30],
-            80,
-            "protocol_anomaly",
-            3,
-            "db",
+            79,
+            ext3,
+            asset_c,
+            40000,
+            443,
+            "scan_probe",
+            2,
             "",
+            "site",
+            raw_with_flow(&raw_c, &ip_string(ext3), 40000, &ip_string(asset_c), 443),
         ),
         alert_row(
             now - ChronoDuration::minutes(7),
             5004,
-            79,
-            [10, 0, 0, 4],
-            [10, 0, 0, 40],
-            8080,
+            80,
+            ext4,
+            asset_d,
+            40001,
+            80,
             "scan_probe",
             2,
             "",
-            "",
+            "portal",
+            raw_with_flow(&raw_d, &ip_string(ext4), 40001, &ip_string(asset_d), 80),
         ),
         alert_row(
             now - ChronoDuration::minutes(6),
             5005,
+            81,
+            asset_e,
+            remote_e,
+            40000,
             80,
-            [10, 0, 0, 5],
-            [10, 0, 0, 50],
-            443,
             "mining",
             2,
             "app",
-            "files",
+            "",
+            raw_with_flow(&raw_e, &ip_string(asset_e), 40000, &ip_string(remote_e), 80),
         ),
-        // F: flow_id 82 has no flow row at all -> no hit.
         alert_row(
             now - ChronoDuration::minutes(5),
             5006,
             82,
-            [10, 0, 0, 6],
-            [10, 0, 0, 60],
-            443,
+            asset_f,
+            remote_f,
+            40001,
+            80,
+            "scan_probe",
+            2,
+            "files",
+            "",
+            raw_with_flow(&raw_f, &ip_string(asset_f), 40001, &ip_string(remote_f), 80),
+        ),
+        alert_row(
+            now - ChronoDuration::minutes(4),
+            5007,
+            83,
+            asset_g,
+            remote_g,
+            40002,
+            80,
+            "other",
+            3,
+            "app",
+            "",
+            raw_with_flow(&raw_g, &ip_string(asset_g), 40002, &ip_string(remote_g), 80),
+        ),
+        // 5008: raw has no capture_file -> excluded by the candidate query.
+        alert_row(
+            now - ChronoDuration::minutes(3),
+            5008,
+            84,
+            ext,
+            asset_a,
+            41000,
+            80,
             "scan_probe",
             2,
             "",
-            "noflow",
+            "legacy",
+            r#"{"event_type":"alert","flow":{"src_ip":"45.194.92.200","src_port":41000,"dest_ip":"103.238.187.8","dest_port":80}}"#.to_owned(),
+        ),
+        // 5009: capture_file does not exist.
+        alert_row(
+            now - ChronoDuration::minutes(3),
+            5009,
+            85,
+            ext2,
+            asset_b,
+            41001,
+            80,
+            "scan_probe",
+            2,
+            "",
+            "gone",
+            raw_with_flow(&raw_h2, &ip_string(ext2), 41001, &ip_string(asset_b), 80),
+        ),
+        // 5010: pcap exists with an asset-initiated request hit but no response.
+        alert_row(
+            now - ChronoDuration::minutes(2),
+            5010,
+            86,
+            asset_c,
+            ext3,
+            41000,
+            80,
+            "scan_probe",
+            2,
+            "site",
+            "",
+            raw_with_flow(&raw_h3, &ip_string(asset_c), 41000, &ip_string(ext3), 80),
+        ),
+        // 5011: capture_file exists but no raw flow and no flows row.
+        alert_row(
+            now - ChronoDuration::minutes(2),
+            5011,
+            87,
+            ext3,
+            asset_c,
+            42000,
+            80,
+            "scan_probe",
+            2,
+            "",
+            "nometa",
+            raw_without_flow(&raw_i),
+        ),
+        // 5012: raw flow missing, falls back to the flows table.
+        alert_row(
+            now - ChronoDuration::minutes(1),
+            5012,
+            88,
+            ext4,
+            asset_j,
+            42001,
+            80,
+            "other",
+            3,
+            "",
+            "db",
+            raw_without_flow(&raw_j),
+        ),
+        // 5013: protocol anomaly with flow_id=0 and protocol_anomaly type.
+        alert_row(
+            now - ChronoDuration::minutes(1),
+            5013,
+            0,
+            asset_e,
+            remote_e,
+            43000,
+            80,
+            "protocol_anomaly",
+            3,
+            "app",
+            "",
+            r#"{"event_type":"anomaly"}"#.to_owned(),
+        ),
+        // 5014: capture_file outside ring directory.
+        alert_row(
+            now - ChronoDuration::minutes(1),
+            5014,
+            89,
+            ext,
+            asset_a,
+            43001,
+            80,
+            "scan_probe",
+            2,
+            "",
+            "outside",
+            raw_with_flow(
+                outside_path,
+                &ip_string(ext),
+                43001,
+                &ip_string(asset_a),
+                80,
+            ),
+        ),
+        // 5015: no asset at all -> excluded.
+        alert_row(
+            now - ChronoDuration::minutes(1),
+            5015,
+            90,
+            ext,
+            ext2,
+            43000,
+            80,
+            "scan_probe",
+            2,
+            "",
+            "",
+            raw_with_flow(&raw_m, &ip_string(ext), 43000, &ip_string(ext2), 80),
         ),
     ];
+    alerts[0].app_proto = "http".to_owned();
     insert_alerts(&store, &alerts).await;
     let flows = vec![
-        flow_row(now - ChronoDuration::minutes(10), 77, "new"),
         flow_row(
-            now - ChronoDuration::minutes(10) + ChronoDuration::seconds(1),
+            now - ChronoDuration::minutes(10),
             77,
-            "established",
+            ext,
+            51088,
+            asset_a,
+            80,
+            "closed",
         ),
-        flow_row(now - ChronoDuration::minutes(9), 78, "new"),
-        flow_row(now - ChronoDuration::minutes(7), 79, "closed"),
-        flow_row(now - ChronoDuration::minutes(6), 80, "closed"),
+        flow_row(
+            now - ChronoDuration::minutes(1),
+            88,
+            ext4,
+            42001,
+            asset_j,
+            80,
+            "closed",
+        ),
     ];
     insert_flows(&store, &flows).await;
 
-    // Empty table: the first round backfills 14 days in daily chunks.
-    let mut cursor = None;
-    let outcome = compromise::run_round(&store, SENSOR, &mut cursor, now)
+    let first = compromise::run_round(&store, SENSOR, ring_dir, now)
         .await
         .unwrap();
-    assert_eq!(outcome.inserted, 2, "A and E must be judged compromised");
-    assert_eq!(outcome.chunks, 14, "empty table starts at now - 14 days");
-    assert_eq!(cursor, Some(now));
+    assert_eq!(
+        first.inserted, 5,
+        "5001, 5005, 5006, 5010 (request-only) and 5012 hit"
+    );
+    assert_eq!(first.responses, 8, "eight alerts yielded a response");
 
-    let hit_rows: u64 = store
+    let hits: Vec<HitProbe> = store
         .client()
-        .query("SELECT count() FROM compromised_alerts WHERE sensor_id = ?")
+        .query(
+            "SELECT alert_id, flow_state, evidence, evidence_snippet \
+             FROM compromised_alerts WHERE sensor_id = ? ORDER BY alert_id",
+        )
         .bind(SENSOR)
-        .fetch_one()
+        .fetch_all()
         .await
         .unwrap();
-    assert_eq!(hit_rows, 2);
+    assert_eq!(
+        hits.iter().map(|row| row.alert_id).collect::<Vec<_>>(),
+        vec![5001, 5005, 5006, 5010, 5012]
+    );
+    let hit_by_id = |id: u64| hits.iter().find(|row| row.alert_id == id).unwrap();
+    assert_eq!(hit_by_id(5001).evidence, "shadow_hash,response,200");
+    assert_eq!(hit_by_id(5001).flow_state, "closed");
+    assert!(hit_by_id(5001).evidence_snippet.contains("root:$6$"));
+    assert_eq!(hit_by_id(5005).evidence, "shadow_hash,response,200");
+    assert_eq!(hit_by_id(5005).flow_state, "");
+    assert_eq!(hit_by_id(5006).evidence, "shadow_hash,request,-");
+    assert_eq!(hit_by_id(5010).evidence, "shadow_hash,request,-");
+    assert_eq!(hit_by_id(5010).flow_state, "");
+    assert_eq!(hit_by_id(5012).evidence, "shadow_hash,response,200");
+    assert_eq!(hit_by_id(5012).flow_state, "closed");
+    for row in &hits {
+        assert!(!row.evidence_snippet.is_empty(), "alert {}", row.alert_id);
+        assert!(row.evidence_snippet.len() <= 512);
+    }
 
-    // Duplicate scan must not insert again or change the unique asset count.
-    let mut repeated = Some(now);
-    let again = compromise::run_round(
-        &store,
-        SENSOR,
-        &mut repeated,
-        now + ChronoDuration::seconds(1),
-    )
-    .await
-    .unwrap();
-    assert_eq!(again.inserted, 0, "repeat scan must be a no-op");
+    let responses: Vec<ResponseProbe> = store
+        .client()
+        .query(
+            "SELECT alert_id, http_status, content_type, response_length, excerpt, truncated \
+             FROM alert_responses WHERE sensor_id = ? ORDER BY alert_id",
+        )
+        .bind(SENSOR)
+        .fetch_all()
+        .await
+        .unwrap();
+    assert_eq!(
+        responses.iter().map(|row| row.alert_id).collect::<Vec<_>>(),
+        vec![5001, 5002, 5003, 5004, 5005, 5006, 5007, 5012]
+    );
+    let response_by_id = |id: u64| responses.iter().find(|row| row.alert_id == id).unwrap();
+    assert_eq!(response_by_id(5001).http_status, 200);
+    assert_eq!(response_by_id(5001).content_type, "text/plain");
+    assert!(response_by_id(5001).excerpt.contains("root:$6$"));
+    assert_eq!(response_by_id(5001).truncated, 0);
+    assert_eq!(response_by_id(5002).http_status, 404);
+    assert_eq!(response_by_id(5002).content_type, "text/html");
+    assert!(response_by_id(5002).excerpt.contains("404 not found"));
+    assert_eq!(response_by_id(5003).http_status, 200);
+    assert!(response_by_id(5004).excerpt.contains("Hello, world!"));
+    assert!(response_by_id(5006).excerpt.contains("200 OK"));
+    assert!(response_by_id(5006).response_length < 128);
+
+    // Repeat scan is a no-op (existing response ids are skipped; an existing
+    // hit is not re-inserted, including the request-only hit with no response).
+    let again = compromise::run_round(&store, SENSOR, ring_dir, now + ChronoDuration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(again.inserted, 0, "repeat scan must not insert hits");
+    assert_eq!(again.responses, 0, "repeat scan must not insert responses");
     let hit_rows_after: u64 = store
         .client()
         .query("SELECT count() FROM compromised_alerts WHERE sensor_id = ?")
@@ -450,19 +956,76 @@ async fn compromise_judgement_and_api_fields() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(hit_rows_after, 2);
+    assert_eq!(hit_rows_after, 5);
+    let response_rows_after: u64 = store
+        .client()
+        .query("SELECT count() FROM alert_responses WHERE sensor_id = ?")
+        .bind(SENSOR)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(response_rows_after, 8);
+
+    // Simulate a round where the hit write succeeded but alert_responses did
+    // not: the next round must fill only the missing response row and keep the
+    // existing hit without re-inserting it.
+    store
+        .client()
+        .query(
+            "ALTER TABLE alert_responses DELETE WHERE sensor_id = ? AND alert_id = ? \
+             SETTINGS mutations_sync = 1",
+        )
+        .bind(SENSOR)
+        .bind(5001_u64)
+        .execute()
+        .await
+        .unwrap();
+    let repaired =
+        compromise::run_round(&store, SENSOR, ring_dir, now + ChronoDuration::seconds(2))
+            .await
+            .unwrap();
+    assert_eq!(repaired.inserted, 0, "existing hit must not be re-inserted");
+    assert_eq!(repaired.responses, 1, "missing response row must be filled");
+    let hit_rows_repaired: u64 = store
+        .client()
+        .query("SELECT count() FROM compromised_alerts WHERE sensor_id = ?")
+        .bind(SENSOR)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(hit_rows_repaired, 5);
+    let response_rows_repaired: u64 = store
+        .client()
+        .query("SELECT count() FROM alert_responses WHERE sensor_id = ?")
+        .bind(SENSOR)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(response_rows_repaired, 8);
+    let restored_response: ResponseProbe = store
+        .client()
+        .query(
+            "SELECT alert_id, http_status, content_type, response_length, excerpt, truncated \
+             FROM alert_responses WHERE sensor_id = ? AND alert_id = ? \
+             ORDER BY detected_at DESC LIMIT 1",
+        )
+        .bind(SENSOR)
+        .bind(5001_u64)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert!(restored_response.excerpt.contains("root:$6$"));
 
     let window = format!("from={}&to={}", secs(from), secs(to));
 
-    // Overview: 3 unique assets (web, app, files) in the 24h window. Each
-    // preset is queried once because the overview cache is process-wide.
+    // Overview: 5 unique compromised assets (web, app, files, site, db).
     let (_, overview) = get_json(&app, &viewer, "/api/v1/overview?window=24h").await;
-    assert_eq!(overview["alerts"]["compromised_hosts"], 3, "{overview}");
+    assert_eq!(overview["alerts"]["compromised_hosts"], 5, "{overview}");
 
     // Dashboard unfiltered and filtered counts.
     let (_, dashboard) = get_json(&app, &viewer, &format!("/api/v1/dashboard?{window}")).await;
     assert_eq!(
-        dashboard["workbench"]["compromised_hosts"], 3,
+        dashboard["workbench"]["compromised_hosts"], 5,
         "{dashboard}"
     );
     let (_, severity_one) = get_json(
@@ -473,7 +1036,17 @@ async fn compromise_judgement_and_api_fields() {
     .await;
     assert_eq!(
         severity_one["workbench"]["compromised_hosts"], 1,
-        "severity=1 keeps only A (web): {severity_one}"
+        "severity=1 keeps only 5001 (web): {severity_one}"
+    );
+    let (_, severity_two) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/dashboard?{window}&severity=2"),
+    )
+    .await;
+    assert_eq!(
+        severity_two["workbench"]["compromised_hosts"], 3,
+        "severity=2 keeps 5005 (app), 5006 (files) and 5010 (site): {severity_two}"
     );
     let (_, mining) = get_json(
         &app,
@@ -482,8 +1055,18 @@ async fn compromise_judgement_and_api_fields() {
     )
     .await;
     assert_eq!(
-        mining["workbench"]["compromised_hosts"], 2,
-        "mining keeps E (app + files): {mining}"
+        mining["workbench"]["compromised_hosts"], 1,
+        "mining keeps 5005 (app): {mining}"
+    );
+    let (_, scan_probe) = get_json(
+        &app,
+        &viewer,
+        &format!("/api/v1/dashboard?{window}&event_type=scan_probe"),
+    )
+    .await;
+    assert_eq!(
+        scan_probe["workbench"]["compromised_hosts"], 3,
+        "scan_probe keeps 5001 (web), 5006 (files) and 5010 (site): {scan_probe}"
     );
     let (_, anomaly) = get_json(
         &app,
@@ -495,40 +1078,63 @@ async fn compromise_judgement_and_api_fields() {
         anomaly["workbench"]["compromised_hosts"], 0,
         "flow_id=0 alert is never compromised: {anomaly}"
     );
-    let (_, no_asset) = get_json(
+    let (_, db_asset) = get_json(
         &app,
         &viewer,
         &format!("/api/v1/dashboard?{window}&asset=db"),
     )
     .await;
     assert_eq!(
-        no_asset["workbench"]["compromised_hosts"], 0,
-        "C (db) has flow_id=0: {no_asset}"
+        db_asset["workbench"]["compromised_hosts"], 1,
+        "db fallback hit counts: {db_asset}"
     );
 
     // Groups: only groups with a compromised (non-false-positive) alert.
     let group_keys = [
-        (group_key("10.0.0.1", "10.0.0.10", 443, "TCP"), true, "A"),
         (
-            group_key("10.0.0.5", "10.0.0.20", 443, "TCP"),
-            false,
-            "B (only new flow)",
+            group_key("45.194.92.200", "103.238.187.8", 80, "TCP"),
+            true,
+            "5001 hit",
         ),
         (
-            group_key("10.0.0.3", "10.0.0.30", 80, "TCP"),
+            group_key("45.194.92.201", "103.238.187.9", 80, "TCP"),
             false,
-            "C (flow_id=0)",
+            "5002 404",
         ),
         (
-            group_key("10.0.0.4", "10.0.0.40", 8080, "TCP"),
+            group_key("203.0.113.5", "10.0.0.10", 443, "TCP"),
             false,
-            "D (no asset)",
+            "5003 normal 200",
         ),
-        (group_key("10.0.0.5", "10.0.0.50", 443, "TCP"), true, "E"),
         (
-            group_key("10.0.0.6", "10.0.0.60", 443, "TCP"),
+            group_key("203.0.113.6", "10.0.0.11", 80, "TCP"),
             false,
-            "F (no flow row)",
+            "5004 external request shadow",
+        ),
+        (
+            group_key("10.0.0.5", "198.51.100.9", 80, "TCP"),
+            true,
+            "5005 outbound response hit",
+        ),
+        (
+            group_key("10.0.0.6", "198.51.100.10", 80, "TCP"),
+            true,
+            "5006 outbound request hit",
+        ),
+        (
+            group_key("10.0.0.5", "198.51.100.11", 80, "TCP"),
+            false,
+            "5007 outbound normal",
+        ),
+        (
+            group_key("10.0.0.10", "203.0.113.5", 80, "TCP"),
+            true,
+            "5010 request-only hit",
+        ),
+        (
+            group_key("203.0.113.6", "10.0.0.13", 80, "TCP"),
+            true,
+            "5012 flow fallback hit",
         ),
     ];
     let (_, groups) = get_json(&app, &viewer, &format!("/api/v1/alerts/groups?{window}")).await;
@@ -544,7 +1150,13 @@ async fn compromise_judgement_and_api_fields() {
         (5003, false),
         (5004, false),
         (5005, true),
-        (5006, false),
+        (5006, true),
+        (5007, false),
+        (5010, true),
+        (5012, true),
+        (5011, false),
+        (5014, false),
+        (5015, false),
     ] {
         let (_, detail) = get_json(
             &app,
@@ -558,7 +1170,7 @@ async fn compromise_judgement_and_api_fields() {
         );
     }
 
-    // Alert list carries the same flags (false-positive handling tested below).
+    // Alert list carries the same flags.
     let find_list_item = |list: &serde_json::Value, alert_id: &str| -> serde_json::Value {
         list["items"]
             .as_array()
@@ -570,17 +1182,17 @@ async fn compromise_judgement_and_api_fields() {
     };
     let (_, list) = get_json(&app, &viewer, &format!("/api/v1/alerts?{window}")).await;
     let list_items = list["items"].as_array().unwrap();
-    assert_eq!(list_items.len(), 6);
+    assert_eq!(list_items.len(), 15);
     for item in list_items {
         let alert_id = item["alert_id"].as_str().unwrap();
-        let expected = matches!(alert_id, "5001" | "5005");
+        let expected = matches!(alert_id, "5001" | "5005" | "5006" | "5010" | "5012");
         assert_eq!(
             item["host_compromised"], expected,
             "list item {alert_id}: {item}"
         );
     }
 
-    // Related and export propagate the same flags, including non-hit related rows.
+    // Related and export propagate the same flags, including non-hit rows.
     let (_, related) = get_json(
         &app,
         &viewer,
@@ -589,12 +1201,12 @@ async fn compromise_judgement_and_api_fields() {
     .await;
     assert_eq!(related["base"]["host_compromised"], true, "{related}");
     let related_same_src = related["same_src"].as_array().unwrap();
-    let related_b = related_same_src
+    let related_g = related_same_src
         .iter()
-        .find(|item| item["alert_id"] == "5002")
-        .unwrap_or_else(|| panic!("alert 5002 missing from related same_src: {related}"));
+        .find(|item| item["alert_id"] == "5007")
+        .unwrap_or_else(|| panic!("alert 5007 missing from related same_src: {related}"));
     assert_eq!(
-        related_b["host_compromised"], false,
+        related_g["host_compromised"], false,
         "related non-hit row must stay false: {related}"
     );
     let (_, export) = get_json(
@@ -604,13 +1216,71 @@ async fn compromise_judgement_and_api_fields() {
     )
     .await;
     assert_eq!(export["alert"]["host_compromised"], true, "{export}");
-    let export_related_b = export["related"]["same_src"]
+    let export_related_g = export["related"]["same_src"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["alert_id"] == "5002")
-        .unwrap_or_else(|| panic!("alert 5002 missing from export related same_src: {export}"));
-    assert_eq!(export_related_b["host_compromised"], false, "{export}");
+        .find(|item| item["alert_id"] == "5007")
+        .unwrap_or_else(|| panic!("alert 5007 missing from export related same_src: {export}"));
+    assert_eq!(export_related_g["host_compromised"], false, "{export}");
+
+    // Payload endpoint exposes the persisted response excerpt.
+    let (_, payload_a) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/5001/payload?sensor_id=sensor-a",
+    )
+    .await;
+    assert_eq!(payload_a["has_payload"], false, "{payload_a}");
+    assert_eq!(payload_a["has_response"], true, "{payload_a}");
+    assert_eq!(payload_a["response_status"], 200, "{payload_a}");
+    assert_eq!(
+        payload_a["response_content_type"], "text/plain",
+        "{payload_a}"
+    );
+    let printable_a = payload_a["response_printable"].as_str().unwrap();
+    assert!(printable_a.contains("root:$6$"), "{printable_a}");
+    assert!(payload_a["response_length"].as_u64().unwrap() > 0);
+    assert_eq!(payload_a["response_truncated"], false, "{payload_a}");
+
+    let (_, payload_b) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/5002/payload?sensor_id=sensor-a",
+    )
+    .await;
+    assert_eq!(payload_b["has_response"], true, "{payload_b}");
+    assert_eq!(payload_b["response_status"], 404, "{payload_b}");
+    assert!(
+        payload_b["response_printable"]
+            .as_str()
+            .unwrap()
+            .contains("404 not found")
+    );
+
+    let (_, payload_pending) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/5010/payload?sensor_id=sensor-a",
+    )
+    .await;
+    assert_eq!(payload_pending["has_response"], false, "{payload_pending}");
+    assert!(
+        payload_pending["response_status"].is_null(),
+        "{payload_pending}"
+    );
+    assert!(
+        payload_pending["response_printable"].is_null(),
+        "{payload_pending}"
+    );
+    assert!(
+        payload_pending["response_length"].is_null(),
+        "{payload_pending}"
+    );
+    assert_eq!(
+        payload_pending["response_truncated"], false,
+        "{payload_pending}"
+    );
 
     // Persisted judgement survives deleting the flows rows (14-day expiry).
     store
@@ -630,9 +1300,9 @@ async fn compromise_judgement_and_api_fields() {
         "persisted hit must survive flow deletion: {detail}"
     );
     let (_, dashboard) = get_json(&app, &viewer, &format!("/api/v1/dashboard?{window}")).await;
-    assert_eq!(dashboard["workbench"]["compromised_hosts"], 3);
+    assert_eq!(dashboard["workbench"]["compromised_hosts"], 5);
 
-    // Mark A false_positive: it drops out of counts, marks and groups.
+    // Mark 5001 false_positive: it drops out of counts, marks and groups.
     sqlx::query(
         "INSERT INTO alert_state (id, alert_id, status) VALUES ('state-5001', '5001', 'false_positive')",
     )
@@ -646,12 +1316,15 @@ async fn compromise_judgement_and_api_fields() {
     );
     let (_, groups) = get_json(&app, &viewer, &format!("/api/v1/alerts/groups?{window}")).await;
     assert_eq!(
-        find_group(&groups, &group_key("10.0.0.1", "10.0.0.10", 443, "TCP"))["host_compromised"],
+        find_group(
+            &groups,
+            &group_key("45.194.92.200", "103.238.187.8", 80, "TCP")
+        )["host_compromised"],
         false
     );
     let (_, dashboard) = get_json(&app, &viewer, &format!("/api/v1/dashboard?{window}")).await;
     assert_eq!(
-        dashboard["workbench"]["compromised_hosts"], 2,
+        dashboard["workbench"]["compromised_hosts"], 4,
         "false_positive removes web from the count: {dashboard}"
     );
     let (_, severity_one) = get_json(
@@ -669,7 +1342,7 @@ async fn compromise_judgement_and_api_fields() {
     );
     let (_, overview) = get_json(&app, &viewer, "/api/v1/overview?window=1h").await;
     assert_eq!(
-        overview["alerts"]["compromised_hosts"], 2,
+        overview["alerts"]["compromised_hosts"], 4,
         "overview (fresh 1h preset) must drop the false positive: {overview}"
     );
 
@@ -682,25 +1355,28 @@ async fn compromise_judgement_and_api_fields() {
     assert_eq!(detail["host_compromised"], true, "{detail}");
     let (_, groups) = get_json(&app, &viewer, &format!("/api/v1/alerts/groups?{window}")).await;
     assert_eq!(
-        find_group(&groups, &group_key("10.0.0.1", "10.0.0.10", 443, "TCP"))["host_compromised"],
+        find_group(
+            &groups,
+            &group_key("45.194.92.200", "103.238.187.8", 80, "TCP")
+        )["host_compromised"],
         true
     );
     let (_, dashboard) = get_json(&app, &viewer, &format!("/api/v1/dashboard?{window}")).await;
-    assert_eq!(dashboard["workbench"]["compromised_hosts"], 3);
+    assert_eq!(dashboard["workbench"]["compromised_hosts"], 5);
     let (_, list) = get_json(&app, &viewer, &format!("/api/v1/alerts?{window}")).await;
     assert_eq!(find_list_item(&list, "5001")["host_compromised"], true);
     let (_, overview) = get_json(&app, &viewer, "/api/v1/overview?window=7d").await;
     assert_eq!(
-        overview["alerts"]["compromised_hosts"], 3,
+        overview["alerts"]["compromised_hosts"], 5,
         "restored alert restores the count: {overview}"
     );
 }
 
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
-async fn restart_clamps_stale_max_ts_to_fourteen_days() {
+async fn response_excerpt_sanitization_truncation_and_non_http() {
     sentinel::logging::init_tracing();
-    let database = unique_database("compromise_clamp");
+    let database = unique_database("compromise_excerpt");
     let clickhouse = clickhouse_config(&database);
     let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), &database);
     let store = ClickHouseStore::connect(&clickhouse).await.unwrap();
@@ -712,53 +1388,260 @@ async fn restart_clamps_stale_max_ts_to_fourteen_days() {
         .unwrap();
     store.migrate().await.unwrap();
 
+    let (app, _sqlite, store) = build_app(clickhouse.clone()).await;
+    let viewer = login(&app, "viewer1").await;
     let now = Utc::now();
-    let stale_ts = now - ChronoDuration::days(30);
-    store
+    let ring = TempDir::new("excerpt-ring");
+    let ring_dir = ring.path();
+    let ext = [203, 0, 113, 20];
+    let asset = [10, 0, 0, 20];
+
+    // 6001: huge HTTP 200 body with secrets that must be redacted in the
+    // excerpt, and > 8 KiB so the excerpt is truncated.
+    let padding = "A".repeat(10_000);
+    let body = format!(
+        "Authorization: Bearer supersecret\r\npassword=topsecretpass\r\n{SHADOW_LINE}\r\n{padding}\r\n"
+    );
+    let huge = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let path1 = ring_dir.join("sentinel-alert-1-6001.pcap");
+    let raw1 = write_flow_pcap(
+        &path1,
+        (ext, 45001),
+        (asset, 80),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[huge.as_bytes()],
+    );
+
+    // 6002: non-HTTP response containing a command-execution echo.
+    let path2 = ring_dir.join("sentinel-alert-1-6002.pcap");
+    let raw2 = write_flow_pcap(
+        &path2,
+        (ext, 45002),
+        (asset, 4444),
+        b"id\n",
+        &[b"uid=0(root) gid=0(root) groups=0(root)\n"],
+    );
+
+    // 6003: HTTP 500 with high-risk content must not mark compromised (status
+    // not 2xx).
+    let internal_error = format!(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+        SHADOW_LINE.len(),
+        SHADOW_LINE
+    );
+    let path3 = ring_dir.join("sentinel-alert-1-6003.pcap");
+    let raw3 = write_flow_pcap(
+        &path3,
+        (ext, 45003),
+        (asset, 80),
+        b"GET /error HTTP/1.1\r\n\r\n",
+        &[internal_error.as_bytes()],
+    );
+
+    // 6004: HTTP payload with an unparseable status line: no response hit and
+    // http_status = 0.
+    let bad_status = format!("HTTP/1.1 BAD\r\nContent-Type: text/plain\r\n\r\n{SHADOW_LINE}");
+    let path4 = ring_dir.join("sentinel-alert-1-6004.pcap");
+    let raw4 = write_flow_pcap(
+        &path4,
+        (ext, 45004),
+        (asset, 80),
+        b"GET / HTTP/1.1\r\n\r\n",
+        &[bad_status.as_bytes()],
+    );
+
+    let missing = ring_dir.join("sentinel-alert-1-6005-missing.pcap");
+    let alerts = vec![
+        alert_row(
+            now - ChronoDuration::minutes(5),
+            6001,
+            101,
+            ext,
+            asset,
+            45001,
+            80,
+            "scan_probe",
+            1,
+            "",
+            "leak",
+            raw_with_flow(&raw1, &ip_string(ext), 45001, &ip_string(asset), 80),
+        ),
+        alert_row(
+            now - ChronoDuration::minutes(4),
+            6002,
+            102,
+            ext,
+            asset,
+            45002,
+            4444,
+            "scan_probe",
+            1,
+            "",
+            "shell",
+            raw_with_flow(&raw2, &ip_string(ext), 45002, &ip_string(asset), 4444),
+        ),
+        alert_row(
+            now - ChronoDuration::minutes(3),
+            6003,
+            103,
+            ext,
+            asset,
+            45003,
+            80,
+            "scan_probe",
+            2,
+            "",
+            "err",
+            raw_with_flow(&raw3, &ip_string(ext), 45003, &ip_string(asset), 80),
+        ),
+        alert_row(
+            now - ChronoDuration::minutes(2),
+            6004,
+            104,
+            ext,
+            asset,
+            45004,
+            80,
+            "scan_probe",
+            2,
+            "",
+            "bad",
+            raw_with_flow(&raw4, &ip_string(ext), 45004, &ip_string(asset), 80),
+        ),
+        alert_row(
+            now - ChronoDuration::minutes(1),
+            6005,
+            105,
+            ext,
+            asset,
+            45005,
+            80,
+            "scan_probe",
+            2,
+            "",
+            "noresp",
+            raw_with_flow(
+                &missing.to_string_lossy(),
+                &ip_string(ext),
+                45005,
+                &ip_string(asset),
+                80,
+            ),
+        ),
+    ];
+    insert_alerts(&store, &alerts).await;
+
+    let outcome = compromise::run_round(&store, SENSOR, ring_dir, now)
+        .await
+        .unwrap();
+    assert_eq!(outcome.inserted, 2, "6001 and 6002 hit");
+    assert_eq!(outcome.responses, 4, "four alerts yielded a response");
+
+    let responses: Vec<ResponseProbe> = store
         .client()
         .query(
-            "INSERT INTO compromised_alerts \
-             (ts, sensor_id, alert_id, flow_id, flow_state, src_asset, dst_asset) \
-             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), ?, ?, ?, ?, ?, ?)",
+            "SELECT alert_id, http_status, content_type, response_length, excerpt, truncated \
+             FROM alert_responses WHERE sensor_id = ? ORDER BY alert_id",
         )
-        .bind(stale_ts.timestamp_micros())
         .bind(SENSOR)
-        .bind(1_u64)
-        .bind(2_u64)
-        .bind("closed")
-        .bind("")
-        .bind("old-hit")
-        .execute()
-        .await
-        .unwrap();
-
-    let mut cursor = None;
-    let outcome = compromise::run_round(&store, SENSOR, &mut cursor, now)
+        .fetch_all()
         .await
         .unwrap();
     assert_eq!(
-        outcome.chunks, 14,
-        "stale max(ts) older than 14 days must be clamped to now - 14 days"
+        responses.iter().map(|row| row.alert_id).collect::<Vec<_>>(),
+        vec![6001, 6002, 6003, 6004]
     );
-    assert_eq!(cursor, Some(now));
+    let by_id = |id: u64| responses.iter().find(|row| row.alert_id == id).unwrap();
+    let huge_row = by_id(6001);
+    assert_eq!(huge_row.http_status, 200);
+    assert_eq!(huge_row.content_type, "text/plain");
+    assert!(huge_row.response_length > 8 * 1024);
+    assert_eq!(huge_row.truncated, 1);
+    assert!(huge_row.excerpt.len() <= 8 * 1024);
+    assert!(huge_row.excerpt.is_char_boundary(huge_row.excerpt.len()));
+    assert!(!huge_row.excerpt.contains("supersecret"));
+    assert!(!huge_row.excerpt.contains("topsecretpass"));
+    assert!(huge_row.excerpt.contains("[REDACTED]"));
+    assert!(huge_row.excerpt.contains("root:$6$"));
 
-    // A stale in-memory cursor from a long outage is clamped the same way.
-    let mut stale_cursor = Some(now - ChronoDuration::days(30));
-    let outcome = compromise::run_round(&store, SENSOR, &mut stale_cursor, now)
+    let non_http = by_id(6002);
+    assert_eq!(non_http.http_status, 0);
+    assert_eq!(non_http.content_type, "");
+    assert!(non_http.excerpt.contains("uid=0(root)"));
+    assert_eq!(by_id(6003).http_status, 500);
+    assert_eq!(by_id(6004).http_status, 0);
+    assert!(by_id(6004).excerpt.contains("HTTP/1.1 BAD"));
+
+    // Confirm the compromised rows for 6001/6002 without needing to decode
+    // the generic query above.
+    let hits: Vec<HitProbe> = store
+        .client()
+        .query(
+            "SELECT alert_id, flow_state, evidence, evidence_snippet \
+             FROM compromised_alerts WHERE sensor_id = ? ORDER BY alert_id",
+        )
+        .bind(SENSOR)
+        .fetch_all()
         .await
         .unwrap();
     assert_eq!(
-        outcome.chunks, 14,
-        "stale cursor older than 14 days must also be clamped to now - 14 days"
+        hits.iter().map(|row| row.alert_id).collect::<Vec<_>>(),
+        vec![6001, 6002]
     );
-    assert_eq!(stale_cursor, Some(now));
+    assert_eq!(hits[0].evidence, "shadow_hash,response,200");
+    assert_eq!(hits[1].evidence, "id_root,response,-");
+
+    let (_, payload1) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/6001/payload?sensor_id=sensor-a",
+    )
+    .await;
+    assert_eq!(payload1["has_response"], true, "{payload1}");
+    assert_eq!(payload1["response_status"], 200, "{payload1}");
+    assert_eq!(payload1["response_truncated"], true, "{payload1}");
+    let printable = payload1["response_printable"].as_str().unwrap();
+    assert!(printable.len() <= 8 * 1024);
+    assert!(!printable.contains("supersecret"));
+    assert!(!printable.contains("topsecretpass"));
+    assert!(printable.contains("[REDACTED]"));
+
+    let (_, payload2) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/6002/payload?sensor_id=sensor-a",
+    )
+    .await;
+    assert_eq!(payload2["has_response"], true, "{payload2}");
+    assert!(payload2["response_status"].is_null(), "{payload2}");
+    assert!(payload2["response_content_type"].is_null(), "{payload2}");
+    assert!(
+        payload2["response_printable"]
+            .as_str()
+            .unwrap()
+            .contains("uid=0(root)")
+    );
+
+    let (_, payload5) = get_json(
+        &app,
+        &viewer,
+        "/api/v1/alerts/6005/payload?sensor_id=sensor-a",
+    )
+    .await;
+    assert_eq!(payload5["has_response"], false, "{payload5}");
+    assert_eq!(payload5["response_truncated"], false, "{payload5}");
+    assert!(payload5["response_length"].is_null(), "{payload5}");
 }
 
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
-async fn empty_table_backfills_recent_fourteen_days() {
+async fn startup_catchup_processes_existing_ring_files_for_old_alerts() {
     sentinel::logging::init_tracing();
-    let database = unique_database("compromise_backfill");
+    let database = unique_database("compromise_catchup");
     let clickhouse = clickhouse_config(&database);
     let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), &database);
     let store = ClickHouseStore::connect(&clickhouse).await.unwrap();
@@ -770,73 +1653,244 @@ async fn empty_table_backfills_recent_fourteen_days() {
         .unwrap();
     store.migrate().await.unwrap();
 
+    let (app, _sqlite, store) = build_app(clickhouse.clone()).await;
+    let viewer = login(&app, "viewer1").await;
     let now = Utc::now();
     let old_ts = now - ChronoDuration::days(3);
+    let ring = TempDir::new("catchup-ring");
+    let ring_dir = ring.path();
+    let ext = [203, 0, 113, 30];
+    let asset = [10, 0, 0, 30];
+    let shadow_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+        SHADOW_LINE.len() + 1,
+        SHADOW_LINE
+    );
+    let path = ring_dir.join("sentinel-alert-6-1798510902.pcap");
+    let capture_file = write_flow_pcap(
+        &path,
+        (ext, 51088),
+        (asset, 80),
+        b"GET /old HTTP/1.1\r\n\r\n",
+        &[shadow_response.as_bytes()],
+    );
     insert_alerts(
         &store,
         &[alert_row(
             old_ts,
-            6001,
-            91,
-            [10, 1, 0, 1],
-            [10, 1, 0, 2],
-            443,
+            7001,
+            201,
+            ext,
+            asset,
+            51088,
+            80,
             "scan_probe",
-            2,
+            1,
             "",
             "old-web",
+            raw_with_flow(&capture_file, &ip_string(ext), 51088, &ip_string(asset), 80),
         )],
     )
     .await;
-    insert_flows(&store, &[flow_row(old_ts, 91, "closed")]).await;
 
-    let (app, _sqlite, store) = build_app(clickhouse).await;
-    let viewer = login(&app, "viewer1").await;
-    let mut cursor = None;
-    let outcome = compromise::run_round(&store, SENSOR, &mut cursor, now)
+    // The rolling round only covers the last 15 minutes, so it sees nothing.
+    let rolling = compromise::run_round(&store, SENSOR, ring_dir, now)
         .await
         .unwrap();
-    assert_eq!(outcome.inserted, 1);
-    assert_eq!(outcome.chunks, 14);
+    assert_eq!(rolling.inserted, 0);
+    assert_eq!(rolling.responses, 0);
+
+    let catchup = compromise::run_startup_catchup(&store, SENSOR, ring_dir)
+        .await
+        .unwrap();
+    assert_eq!(catchup.inserted, 1);
+    assert_eq!(catchup.responses, 1);
+
+    let repeated = compromise::run_startup_catchup(&store, SENSOR, ring_dir)
+        .await
+        .unwrap();
+    assert_eq!(repeated.inserted, 0);
+    assert_eq!(repeated.responses, 0);
 
     let detail_uri = format!(
-        "/api/v1/alerts/6001?from={}&to={}",
-        secs(now - ChronoDuration::days(4)),
-        secs(now + ChronoDuration::hours(1))
+        "/api/v1/alerts/7001?from={}&to={}",
+        secs(old_ts - ChronoDuration::hours(1)),
+        secs(old_ts + ChronoDuration::hours(1))
     );
     let (_, detail) = get_json(&app, &viewer, &detail_uri).await;
     assert_eq!(
         detail["host_compromised"], true,
-        "3-day-old alert must be backfilled: {detail}"
+        "old alert caught up from existing ring file: {detail}"
     );
+    let (_, payload) = get_json(
+        &app,
+        &viewer,
+        &format!(
+            "/api/v1/alerts/7001/payload?sensor_id=sensor-a&from={}&to={}",
+            secs(old_ts - ChronoDuration::hours(1)),
+            secs(old_ts + ChronoDuration::hours(1))
+        ),
+    )
+    .await;
+    assert_eq!(payload["has_response"], true, "{payload}");
+    assert_eq!(payload["response_status"], 200, "{payload}");
 }
 
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
-async fn failed_round_keeps_cursor_and_supervisor_exits_cleanly() {
+async fn startup_catchup_pages_past_page_limit_and_isolates_bad_files() {
+    sentinel::logging::init_tracing();
+    let database = unique_database("compromise_catchup_pages");
+    let clickhouse = clickhouse_config(&database);
+    let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), &database);
+    let store = ClickHouseStore::connect(&clickhouse).await.unwrap();
+    store
+        .bootstrap_client()
+        .query(&format!("DROP DATABASE IF EXISTS {database}"))
+        .execute()
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+
+    let now = Utc::now();
+    let old_ts = now - ChronoDuration::days(5);
+    let ring = TempDir::new("catchup-pages");
+    let ring_dir = ring.path();
+    let ext = [203, 0, 113, 40];
+    let asset = [10, 0, 0, 40];
+    let shadow_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{}",
+        SHADOW_LINE.len() + 1,
+        SHADOW_LINE
+    );
+    let good_path = ring_dir.join("zz-good.pcap");
+    let capture_file = write_flow_pcap(
+        &good_path,
+        (ext, 52000),
+        (asset, 80),
+        b"GET /old HTTP/1.1\r\n\r\n",
+        &[shadow_response.as_bytes()],
+    );
+    let bad_path = ring_dir.join("aa-bad.pcap");
+    std::fs::write(&bad_path, b"not a classic pcap").unwrap();
+    let bad_capture = bad_path.to_string_lossy().into_owned();
+
+    let page_alerts = compromise::CATCHUP_PAGE_LIMIT + 1;
+    let mut alerts = Vec::with_capacity(page_alerts + 4);
+    for index in 0..page_alerts {
+        let alert_id = 100_000 + index as u64;
+        let ts = old_ts + ChronoDuration::seconds(index as i64);
+        alerts.push(alert_row(
+            ts,
+            alert_id,
+            900 + index as u64 % 7,
+            ext,
+            asset,
+            52000,
+            80,
+            "scan_probe",
+            1,
+            "",
+            "paged",
+            raw_with_flow(&capture_file, &ip_string(ext), 52000, &ip_string(asset), 80),
+        ));
+    }
+    // An alert pointing at a corrupt ring file must be skipped without
+    // aborting the remaining ring files.
+    alerts.push(alert_row(
+        old_ts,
+        99_999,
+        1,
+        ext,
+        asset,
+        52001,
+        80,
+        "scan_probe",
+        1,
+        "",
+        "badpcap",
+        raw_with_flow(&bad_capture, &ip_string(ext), 52001, &ip_string(asset), 80),
+    ));
+    // Empty/malformed raw rows: ClickHouse 26.8 returns an empty string from
+    // JSONExtractString for invalid JSON, so they are excluded, not an error.
+    let invalid_ts = now - ChronoDuration::minutes(5);
+    for (offset, invalid_raw) in ["", "not json", "{\"capture_file\":"]
+        .into_iter()
+        .enumerate()
+    {
+        alerts.push(alert_row(
+            invalid_ts,
+            99_990 + offset as u64,
+            10 + offset as u64,
+            ext,
+            asset,
+            52002 + offset as u16,
+            80,
+            "scan_probe",
+            1,
+            "",
+            "badraw",
+            invalid_raw.to_owned(),
+        ));
+    }
+    insert_alerts(&store, &alerts).await;
+
+    let rolling = compromise::run_round(&store, SENSOR, ring_dir, now)
+        .await
+        .unwrap();
+    assert_eq!(rolling.inserted, 0);
+    assert_eq!(rolling.responses, 0);
+
+    let catchup = compromise::run_startup_catchup(&store, SENSOR, ring_dir)
+        .await
+        .unwrap();
+    assert_eq!(catchup.inserted, page_alerts, "all paged alerts hit");
+    assert_eq!(
+        catchup.responses, page_alerts,
+        "all paged alerts got a response row"
+    );
+    assert!(catchup.skipped >= 1, "corrupt pcap alert was skipped");
+
+    let hit_count: u64 = store
+        .client()
+        .query("SELECT count() FROM compromised_alerts WHERE sensor_id = ?")
+        .bind(SENSOR)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(hit_count, u64::try_from(page_alerts).unwrap());
+    let response_count: u64 = store
+        .client()
+        .query("SELECT count() FROM alert_responses WHERE sensor_id = ?")
+        .bind(SENSOR)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(response_count, u64::try_from(page_alerts).unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server; set SENTINEL_TEST_CLICKHOUSE=1"]
+async fn failed_round_and_supervisor_exit_cleanly() {
     sentinel::logging::init_tracing();
     let database = unique_database("compromise_missing");
     let clickhouse = clickhouse_config(&database);
     let _db_guard = support::TestDatabaseGuard::new(clickhouse.clone(), &database);
     let store = Arc::new(ClickHouseStore::connect(&clickhouse).await.unwrap());
+    let ring = TempDir::new("missing-ring");
+    let ring_dir = ring.path();
 
-    let old_cursor = Utc::now() - ChronoDuration::minutes(5);
-    let mut cursor = Some(old_cursor);
-    let result = compromise::run_round(&store, SENSOR, &mut cursor, Utc::now()).await;
+    let result = compromise::run_round(&store, SENSOR, ring_dir, Utc::now()).await;
     assert!(
         result.is_err(),
         "missing table/database must fail the round"
-    );
-    assert_eq!(
-        cursor,
-        Some(old_cursor),
-        "failed round must not advance the cursor"
     );
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut handle = tokio::spawn(compromise::supervise(
         Arc::clone(&store),
         SENSOR.to_owned(),
+        ring_dir.to_path_buf(),
         stop_rx,
     ));
     tokio::time::sleep(StdDuration::from_millis(300)).await;
@@ -850,13 +1904,11 @@ async fn failed_round_keeps_cursor_and_supervisor_exits_cleanly() {
         }
     }
 
-    // Once the database is migrated, the next round resumes and advances.
+    // Once the database is migrated, the next round succeeds and is a no-op.
     store.migrate().await.unwrap();
-    let mut recovered_cursor = Some(old_cursor);
-    let recovered_at = Utc::now();
-    let recovered = compromise::run_round(&store, SENSOR, &mut recovered_cursor, recovered_at)
+    let recovered = compromise::run_round(&store, SENSOR, ring_dir, Utc::now())
         .await
         .unwrap();
     assert_eq!(recovered.inserted, 0);
-    assert_eq!(recovered_cursor, Some(recovered_at));
+    assert_eq!(recovered.responses, 0);
 }

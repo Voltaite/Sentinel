@@ -45,8 +45,10 @@ describe('host compromise labels', () => {
 			label: '主机已失陷',
 			className: 'border border-danger-line bg-danger-bg text-danger'
 		});
-		expect(HOST_COMPROMISED_HINT).toContain('流已建立');
-		expect(HOST_COMPROMISED_HINT).toContain('误报');
+		expect(HOST_COMPROMISED_HINT).toContain('关联流内容命中高危内容');
+		expect(HOST_COMPROMISED_HINT).toContain('系统凭据、私钥、数据库连接串等');
+		expect(HOST_COMPROMISED_HINT).toContain('标记误报后不再提醒');
+		expect(HOST_COMPROMISED_HINT).not.toContain('流已建立');
 	});
 
 	it('lists only non-empty assets and formats the drawer banner', () => {
@@ -54,9 +56,11 @@ describe('host compromise labels', () => {
 		expect(hostCompromisedAssets({ src_asset: 'app', dst_asset: '   ' })).toBe('app');
 		expect(hostCompromisedAssets({ src_asset: 'app', dst_asset: 'web' })).toBe('app / web');
 		expect(hostCompromisedAssets({ src_asset: '', dst_asset: '' })).toBe('—');
-		expect(hostCompromisedBannerText({ src_asset: 'app', dst_asset: 'web' })).toBe(
-			'主机已失陷 —— 该告警关联的流已建立（流状态：已建立/已关闭），涉及资产：app / web'
+		const banner = hostCompromisedBannerText({ src_asset: 'app', dst_asset: 'web' });
+		expect(banner).toBe(
+			'主机已失陷 —— 该告警关联流内容命中高危内容（系统凭据、私钥、数据库连接串等），涉及资产：app / web'
 		);
+		expect(banner).not.toContain('流状态');
 	});
 });
 

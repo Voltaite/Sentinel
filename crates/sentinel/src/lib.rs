@@ -14,7 +14,7 @@
 //! - [`enrich`]: asset, GeoIP and rule-metadata lookups for alert rows.
 //! - [`labels`]: SQLite-backed Chinese signature labels with a hot-refresh cache.
 //! - [`consumer`]: the resident EVE socket consumer.
-//! - [`compromise`]: periodic host-compromise judgement against alerts and flows.
+//! - [`compromise`]: periodic host-compromise judgement over ring pcap flow content.
 //! - [`spool`]: on-disk batches waiting for a ClickHouse retry.
 //! - [`telemetry`]: counters shared between the ingest tasks and the API.
 //! - [`replay`]: the EVE/PCAP replay pipeline.

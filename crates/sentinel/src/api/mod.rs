@@ -1910,6 +1910,12 @@ mod tests {
             "payload_printable",
             "payload",
             "payload_length",
+            "has_response",
+            "response_status",
+            "response_content_type",
+            "response_printable",
+            "response_length",
+            "response_truncated",
         ] {
             assert!(
                 doc["components"]["schemas"]["AlertPayloadResponse"]["properties"]

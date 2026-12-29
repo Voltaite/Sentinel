@@ -2077,8 +2077,9 @@ export interface components {
             flow_id: string;
             flow_summary?: components["schemas"]["FlowSummary"] | null;
             /**
-             * @description True when this alert's linked flow (`same sensor_id` and `flow_id`) was
-             *     `established` or `closed` and at least one end matches an asset, and the
+             * @description True when the actual content of this alert's linked flow (`same
+             *     sensor_id` and `flow_id`) matched a high-risk rule (response payload,
+             *     or request payload when the flow initiator is an asset), and the
              *     alert's current triage state is not `false_positive`. Persisted in
              *     `compromised_alerts`; `false` on SSE items until refreshed.
              */
@@ -2218,12 +2219,26 @@ export interface components {
              */
             triage_truncated: boolean;
         };
-        /** @description Payload of the packet that triggered one alert. */
+        /**
+         * @description Payload of the packet that triggered one alert, plus the persisted flow
+         *     response excerpt when the compromise task parsed one.
+         *
+         *     Serialization notes: `payload_printable`, `payload` and `payload_length`
+         *     are omitted when absent (`skip_serializing_if`), while the `response_*`
+         *     `Option` fields are always present and serialize as `null` when absent.
+         *     The OpenAPI schema marks every `Option` field optional (not `required`) and
+         *     nullable, matching the existing payload fields.
+         */
         AlertPayloadResponse: {
             /** @description Alert id as a decimal string. */
             alert_id: string;
             /** @description Whether the raw EVE row carried any payload field. */
             has_payload: boolean;
+            /**
+             * @description Whether `alert_responses` has a persisted response excerpt for this
+             *     alert.
+             */
+            has_response: boolean;
             /** @description Base64 payload as Suricata emitted it; never decoded or redacted. */
             payload?: string | null;
             /**
@@ -2231,8 +2246,33 @@ export interface components {
              * @description Emitted payload length in bytes (capped by Suricata's payload buffer).
              */
             payload_length?: number | null;
-            /** @description Sanitized lossy printable payload view; absent when there is no payload. */
+            /** @description Sanitized lossy printable payload view; omitted when there is no payload. */
             payload_printable?: string | null;
+            /** @description HTTP `Content-Type` header value (at most 128 bytes); `null` when absent. */
+            response_content_type?: string | null;
+            /**
+             * Format: int64
+             * @description Total reassembled response payload length in bytes (capped at 1 MiB);
+             *     `null` when there is no response row.
+             */
+            response_length?: number | null;
+            /**
+             * @description Sanitized printable excerpt of the reassembled response payload (at
+             *     most 8 KiB, UTF-8 boundary); `null` when there is no response row.
+             */
+            response_printable?: string | null;
+            /**
+             * Format: int32
+             * @description HTTP response status code when the response was HTTP; `null` when there
+             *     is no response, the protocol is not HTTP, or the status line was
+             *     unparseable.
+             */
+            response_status?: number | null;
+            /**
+             * @description Whether the response excerpt was truncated (8 KiB excerpt cap or the
+             *     1 MiB per-direction pcap reassembly cap).
+             */
+            response_truncated: boolean;
         };
         /** @description Sanitized original EVE row for one alert. */
         AlertRawResponse: {
@@ -8250,7 +8290,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Triggering packet payload, or has_payload=false for legacy/behavior alerts */
+            /** @description Triggering packet payload and persisted flow response excerpt; has_payload/has_response are false when absent */
             200: {
                 headers: {
                     [name: string]: unknown;

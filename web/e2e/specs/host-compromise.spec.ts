@@ -8,7 +8,7 @@ async function expectCompromisedCard(card: Locator): Promise<void> {
 	await expect(card).toHaveCount(1);
 	await expect(card.getByText('已失陷主机', { exact: true })).toBeVisible();
 	await expect(card.locator('p.font-mono')).toHaveText('1');
-	await expect(card).toContainText('告警关联流已建立 · 资产去重');
+	await expect(card).toContainText('响应命中高危内容 · 资产去重');
 	await expect(card.locator('a')).toHaveCount(0);
 }
 
@@ -78,7 +78,7 @@ test('host compromise KPI card, alert badges and drawer banner', async ({ page }
 	const groupBadge = groupRow.getByTestId('alert-group-host-compromised');
 	await expect(groupBadge).toBeVisible();
 	await expect(groupBadge).toHaveText('主机已失陷');
-	await expect(groupBadge).toHaveAttribute('title', /流已建立/);
+	await expect(groupBadge).toHaveAttribute('title', /高危内容/);
 
 	const groupItem = await expandAllGroupEvents(page, groupRow);
 	const highAlertRow = groupItem.locator(
@@ -102,7 +102,7 @@ test('host compromise KPI card, alert badges and drawer banner', async ({ page }
 	await expect(banner).toBeVisible();
 	await expect(banner).toHaveAttribute('role', 'alert');
 	await expect(banner).toContainText(
-		`主机已失陷 —— 该告警关联的流已建立（流状态：已建立/已关闭），涉及资产：${HIGH_ALERT.dstAsset}`
+		`主机已失陷 —— 该告警关联流内容命中高危内容（系统凭据、私钥、数据库连接串等），涉及资产：${HIGH_ALERT.dstAsset}`
 	);
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
 	await expect(drawer).toHaveCount(0);

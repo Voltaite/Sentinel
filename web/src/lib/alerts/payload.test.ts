@@ -9,7 +9,16 @@ import {
 	payloadHasPrintable,
 	payloadHexMessage,
 	payloadLengthLabel,
-	payloadText
+	payloadText,
+	RESPONSE_EMPTY_MESSAGE,
+	RESPONSE_SCOPE_NOTE,
+	RESPONSE_TRUNCATED_NOTICE,
+	responseContentTypeLabel,
+	responseEmptyMessage,
+	responseHasPrintable,
+	responseLengthLabel,
+	responseStatusLabel,
+	responseText
 } from './payload';
 
 describe('payload base64 decoding', () => {
@@ -53,6 +62,8 @@ describe('payload presentation', () => {
 			payloadText({
 				alert_id: '1',
 				has_payload: true,
+				has_response: false,
+				response_truncated: false,
 				payload_printable: 'GET / HTTP/1.1\r\n'
 			})
 		).toBe('GET / HTTP/1.1\r\n');
@@ -60,16 +71,20 @@ describe('payload presentation', () => {
 			payloadText({
 				alert_id: '1',
 				has_payload: true,
+				has_response: false,
+				response_truncated: false,
 				payload: 'SGVsbG8='
 			})
 		).toBe('');
-		expect(payloadHasPrintable({ alert_id: '1', has_payload: true, payload: 'SGVsbG8=' })).toBe(
+		expect(payloadHasPrintable({ alert_id: '1', has_response: false, response_truncated: false, has_payload: true, payload: 'SGVsbG8=' })).toBe(
 			false
 		);
 		expect(
 			payloadHasPrintable({
 				alert_id: '1',
 				has_payload: true,
+				has_response: false,
+				response_truncated: false,
 				payload_printable: 'text'
 			})
 		).toBe(true);
@@ -77,6 +92,8 @@ describe('payload presentation', () => {
 			payloadHasPrintable({
 				alert_id: '1',
 				has_payload: true,
+				has_response: false,
+				response_truncated: false,
 				payload_printable: ''
 			})
 		).toBe(false);
@@ -84,6 +101,8 @@ describe('payload presentation', () => {
 			payloadText({
 				alert_id: '1',
 				has_payload: false,
+				has_response: false,
+				response_truncated: false,
 				payload: 'SGVsbG8='
 			})
 		).toBe('');
@@ -94,6 +113,8 @@ describe('payload presentation', () => {
 			payloadHexMessage({
 				alert_id: '1',
 				has_payload: true,
+				has_response: false,
+				response_truncated: false,
 				payload_printable: 'text',
 				payload_length: 4
 			})
@@ -102,6 +123,8 @@ describe('payload presentation', () => {
 			payloadHexMessage({
 				alert_id: '1',
 				has_payload: true,
+				has_response: false,
+				response_truncated: false,
 				payload: '***'
 			})
 		).toBe('载荷无法按 Base64 解码。');
@@ -109,13 +132,15 @@ describe('payload presentation', () => {
 			payloadHexMessage({
 				alert_id: '1',
 				has_payload: true,
+				has_response: false,
+				response_truncated: false,
 				payload: 'SGVsbG8='
 			})
 		).toBeNull();
-		expect(payloadHasBase64({ alert_id: '1', has_payload: true, payload: 'SGVsbG8=' })).toBe(
+		expect(payloadHasBase64({ alert_id: '1', has_response: false, response_truncated: false, has_payload: true, payload: 'SGVsbG8=' })).toBe(
 			true
 		);
-		expect(payloadHasBase64({ alert_id: '1', has_payload: true, payload_printable: 'x' })).toBe(
+		expect(payloadHasBase64({ alert_id: '1', has_response: false, response_truncated: false, has_payload: true, payload_printable: 'x' })).toBe(
 			false
 		);
 	});
@@ -129,5 +154,83 @@ describe('payload presentation', () => {
 		expect(payloadLengthLabel(null)).toBe('长度未知');
 		expect(PAYLOAD_SCOPE_NOTE).toContain('单报文');
 		expect(PAYLOAD_SCOPE_NOTE).toContain('4KB');
+	});
+});
+
+describe('response excerpt presentation', () => {
+	it('only exposes the sanitized excerpt when a response row exists', () => {
+		expect(
+			responseText({
+				alert_id: '1',
+				has_payload: false,
+				has_response: true,
+				response_truncated: false,
+				response_printable: 'HTTP/1.1 200 OK\r\n\r\nbody'
+			})
+		).toBe('HTTP/1.1 200 OK\r\n\r\nbody');
+		expect(
+			responseText({
+				alert_id: '1',
+				has_payload: false,
+				has_response: false,
+				response_truncated: false,
+				response_printable: 'stale excerpt'
+			})
+		).toBe('');
+		expect(
+			responseText({
+				alert_id: '1',
+				has_payload: false,
+				has_response: true,
+				response_truncated: false,
+				response_printable: null
+			})
+		).toBe('');
+		expect(
+			responseHasPrintable({
+				alert_id: '1',
+				has_payload: false,
+				has_response: true,
+				response_truncated: false,
+				response_printable: 'body'
+			})
+		).toBe(true);
+		expect(
+			responseHasPrintable({
+				alert_id: '1',
+				has_payload: false,
+				has_response: true,
+				response_truncated: false,
+				response_printable: ''
+			})
+		).toBe(false);
+		expect(
+			responseHasPrintable({
+				alert_id: '1',
+				has_payload: false,
+				has_response: false,
+				response_truncated: false,
+				response_printable: 'body'
+			})
+		).toBe(false);
+	});
+
+	it('labels status, content type, length and truncation/empty hints', () => {
+		expect(responseStatusLabel(200)).toBe('200');
+		expect(responseStatusLabel(null)).toBe('—');
+		expect(responseStatusLabel(undefined)).toBe('—');
+		expect(responseStatusLabel(Number.NaN)).toBe('—');
+		expect(responseContentTypeLabel('application/json')).toBe('application/json');
+		expect(responseContentTypeLabel('  text/plain  ')).toBe('text/plain');
+		expect(responseContentTypeLabel(null)).toBe('—');
+		expect(responseContentTypeLabel('   ')).toBe('—');
+		expect(responseLengthLabel(8192)).toBe('8192 字节');
+		expect(responseLengthLabel(null)).toBe('长度未知');
+		expect(RESPONSE_SCOPE_NOTE).toContain('8 KiB');
+		expect(RESPONSE_TRUNCATED_NOTICE).toContain('截断');
+		expect(RESPONSE_TRUNCATED_NOTICE).toContain('8 KiB');
+		expect(responseEmptyMessage()).toBe(RESPONSE_EMPTY_MESSAGE);
+		expect(RESPONSE_EMPTY_MESSAGE).toContain('无回包摘录');
+		expect(RESPONSE_EMPTY_MESSAGE).toContain('14 天');
 	});
 });

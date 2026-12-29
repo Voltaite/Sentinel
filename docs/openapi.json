@@ -2010,7 +2010,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Triggering packet payload, or has_payload=false for legacy/behavior alerts",
+            "description": "Triggering packet payload and persisted flow response excerpt; has_payload/has_response are false when absent",
             "content": {
               "application/json": {
                 "schema": {
@@ -10719,7 +10719,7 @@
           },
           "host_compromised": {
             "type": "boolean",
-            "description": "True when this alert's linked flow (`same sensor_id` and `flow_id`) was\n`established` or `closed` and at least one end matches an asset, and the\nalert's current triage state is not `false_positive`. Persisted in\n`compromised_alerts`; `false` on SSE items until refreshed."
+            "description": "True when the actual content of this alert's linked flow (`same\nsensor_id` and `flow_id`) matched a high-risk rule (response payload,\nor request payload when the flow initiator is an asset), and the\nalert's current triage state is not `false_positive`. Persisted in\n`compromised_alerts`; `false` on SSE items until refreshed."
           },
           "mitre_tactic_id": {
             "type": "string",
@@ -10976,10 +10976,12 @@
       },
       "AlertPayloadResponse": {
         "type": "object",
-        "description": "Payload of the packet that triggered one alert.",
+        "description": "Payload of the packet that triggered one alert, plus the persisted flow\nresponse excerpt when the compromise task parsed one.\n\nSerialization notes: `payload_printable`, `payload` and `payload_length`\nare omitted when absent (`skip_serializing_if`), while the `response_*`\n`Option` fields are always present and serialize as `null` when absent.\nThe OpenAPI schema marks every `Option` field optional (not `required`) and\nnullable, matching the existing payload fields.",
         "required": [
           "alert_id",
-          "has_payload"
+          "has_payload",
+          "has_response",
+          "response_truncated"
         ],
         "properties": {
           "alert_id": {
@@ -10989,6 +10991,10 @@
           "has_payload": {
             "type": "boolean",
             "description": "Whether the raw EVE row carried any payload field."
+          },
+          "has_response": {
+            "type": "boolean",
+            "description": "Whether `alert_responses` has a persisted response excerpt for this\nalert."
           },
           "payload": {
             "type": [
@@ -11011,7 +11017,43 @@
               "string",
               "null"
             ],
-            "description": "Sanitized lossy printable payload view; absent when there is no payload."
+            "description": "Sanitized lossy printable payload view; omitted when there is no payload."
+          },
+          "response_content_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP `Content-Type` header value (at most 128 bytes); `null` when absent."
+          },
+          "response_length": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Total reassembled response payload length in bytes (capped at 1 MiB);\n`null` when there is no response row.",
+            "minimum": 0
+          },
+          "response_printable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sanitized printable excerpt of the reassembled response payload (at\nmost 8 KiB, UTF-8 boundary); `null` when there is no response row."
+          },
+          "response_status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "HTTP response status code when the response was HTTP; `null` when there\nis no response, the protocol is not HTTP, or the status line was\nunparseable.",
+            "minimum": 0
+          },
+          "response_truncated": {
+            "type": "boolean",
+            "description": "Whether the response excerpt was truncated (8 KiB excerpt cap or the\n1 MiB per-direction pcap reassembly cap)."
           }
         }
       },

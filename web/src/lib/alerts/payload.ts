@@ -97,3 +97,44 @@ export function payloadLengthLabel(length: number | null | undefined): string {
 	if (length === null || length === undefined || !Number.isFinite(length)) return '长度未知';
 	return `${length} 字节`;
 }
+
+export const RESPONSE_SCOPE_NOTE = '失陷判定的流回包摘录（最多 8 KiB）';
+
+export const RESPONSE_EMPTY_MESSAGE = '无回包摘录（无回包、旧告警或超过 14 天保留期）。';
+
+export const RESPONSE_TRUNCATED_NOTICE = '响应摘录已截断（最多展示 8 KiB）。';
+
+/** Sanitized printable response excerpt; empty when no response row exists. */
+export function responseText(payload: AlertPayload | null | undefined): string {
+	if (!payload || !payload.has_response) return '';
+	return payload.response_printable ?? '';
+}
+
+export function responseHasPrintable(payload: AlertPayload | null | undefined): boolean {
+	return Boolean(
+		payload &&
+			payload.has_response &&
+			payload.response_printable !== null &&
+			payload.response_printable !== undefined &&
+			payload.response_printable.length > 0
+	);
+}
+
+/** HTTP status code, or an em dash for non-HTTP/unparseable responses. */
+export function responseStatusLabel(status: number | null | undefined): string {
+	if (status === null || status === undefined || !Number.isFinite(status)) return '—';
+	return String(status);
+}
+
+export function responseContentTypeLabel(contentType: string | null | undefined): string {
+	const trimmed = (contentType ?? '').trim();
+	return trimmed || '—';
+}
+
+export function responseLengthLabel(length: number | null | undefined): string {
+	return payloadLengthLabel(length);
+}
+
+export function responseEmptyMessage(): string {
+	return RESPONSE_EMPTY_MESSAGE;
+}

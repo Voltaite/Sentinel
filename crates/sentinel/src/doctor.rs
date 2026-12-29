@@ -30,7 +30,8 @@ use crate::observe::{IFF_PROMISC, IFF_UP, disk_usage, parse_flags};
 use crate::store::ClickHouseStore;
 
 /// Tables expected after `ClickHouseStore::migrate`.
-pub const EXPECTED_CLICKHOUSE_TABLES: [&str; 11] = [
+pub const EXPECTED_CLICKHOUSE_TABLES: [&str; 12] = [
+    "alert_responses",
     "alerts",
     "compromised_alerts",
     "dns",

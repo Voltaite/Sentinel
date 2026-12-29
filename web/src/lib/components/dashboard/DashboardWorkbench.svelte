@@ -57,7 +57,7 @@
 				{#if workbench.total_alerts === 0}
 					窗口内无告警
 				{:else}
-					告警关联流已建立 · 资产去重
+					响应命中高危内容 · 资产去重
 				{/if}
 			</p>
 		</div>
