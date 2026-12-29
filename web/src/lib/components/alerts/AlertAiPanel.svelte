@@ -13,6 +13,7 @@
 		formatAiConfidence,
 		formatAiTimestamp,
 		formatContextJson,
+		formatVerdictRaw,
 		getAlertAi,
 		invalidAiResponse,
 		normalizeAiVerdict,
@@ -60,6 +61,10 @@
 	let askAbort: AbortController | null = null;
 	let clearAbort: AbortController | null = null;
 
+	let parsedVerdict = $derived(verdictEntry ? normalizeAiVerdict(verdictEntry.parsed) : null);
+	let rawView = $derived(
+		verdictEntry && parsedVerdict === null ? formatVerdictRaw(verdictEntry.raw) : null
+	);
 	let isAdmin = $derived($sessionStore.user?.effective_role === 'admin');
 	let isBusy = $derived(analyzing || asking || clearing);
 	let orderedMessages = $derived(sortAiMessages(messages));
@@ -463,9 +468,9 @@
 		{/if}
 
 		{#if verdictEntry}
-			{@const parsed = normalizeAiVerdict(verdictEntry.parsed)}
 			<div class="panel space-y-3 border-line bg-surface p-3" data-testid="alert-ai-verdict">
-				{#if parsed}
+				{#if parsedVerdict}
+					{@const parsed = parsedVerdict}
 					{@const meta = aiVerdictMeta(parsed.verdict)}
 					<div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
 						<span class="badge {meta.className}" data-testid="alert-ai-verdict-badge">
@@ -520,15 +525,43 @@
 						</div>
 					</dl>
 				{:else}
-					<div class="flex flex-wrap items-center gap-1.5">
-						<span class="badge border-warn-line bg-warn-bg text-warn" data-testid="alert-ai-unparsed">
-							{AI_VERDICT_UNPARSED_NOTICE}
-						</span>
-						<span class="text-[11px] text-ink-3">以下为模型原始返回</span>
+					<div class="space-y-2" data-testid="alert-ai-unparsed-block">
+						<div class="flex flex-wrap items-center gap-1.5">
+							<span class="badge border-warn-line bg-warn-bg text-warn" data-testid="alert-ai-unparsed">
+								{AI_VERDICT_UNPARSED_NOTICE}
+							</span>
+							<span class="text-[11px] text-ink-3">模型输出未能解析为约定结构</span>
+						</div>
+						<p class="text-[12px] leading-snug text-ink-2" data-testid="alert-ai-unparsed-hint">
+							模型未按约定 JSON 结构或字段返回（也可能因上游未提供 finish_reason 而被截断）。
+							{#if canWrite}
+								可点击「重新研判」重试；
+							{:else}
+								请由分析员或管理员重新研判；
+							{/if}
+							若反复出现，请管理员检查模型配置与 <span class="font-mono">max_output_tokens</span> 上限。
+						</p>
+						{#if rawView?.hasThinking && rawView.thinking}
+							<details class="border border-line bg-sunken" data-testid="alert-ai-thinking">
+								<summary class="cursor-pointer px-2.5 py-1.5 text-[12px] font-medium text-ink-2">
+									模型思考过程
+								</summary>
+								<pre
+									class="max-h-60 overflow-auto border-t border-line p-2.5 font-mono text-[12px] leading-5 break-words whitespace-pre-wrap text-ink-2"
+									data-testid="alert-ai-thinking-text">{rawView.thinking}</pre
+								>
+							</details>
+						{/if}
+						<div class="space-y-1">
+							<p class="field-label">
+								{rawView?.isJson ? '模型返回内容（已格式化 JSON）' : '模型原始返回（未解析为 JSON）'}
+							</p>
+							<pre
+								class="max-h-80 overflow-auto border border-line bg-sunken p-2.5 font-mono text-[12px] leading-5 break-words whitespace-pre-wrap text-ink-2"
+								data-testid="alert-ai-raw-body">{rawView?.body || '—'}</pre
+							>
+						</div>
 					</div>
-					<pre
-						class="border border-line bg-sunken p-2 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap text-ink-2">{verdictEntry.raw || '—'}</pre
-					>
 				{/if}
 				<div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-line pt-2 text-[11px] text-ink-3">
 					<span>模型：{verdictEntry.model?.trim() || '—'}</span>

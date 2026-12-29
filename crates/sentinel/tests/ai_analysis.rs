@@ -611,6 +611,19 @@ impl FakeAi {
         });
     }
 
+    fn push_json_with_finish(&self, content: &str, finish_reason: Option<&str>) {
+        let mut choice = json!({"message": {"content": content}});
+        if let Some(reason) = finish_reason {
+            choice["finish_reason"] = json!(reason);
+        }
+        let body = json!({"choices": [choice]}).to_string();
+        self.push(AiScript::Json {
+            status: 200,
+            body,
+            delay_ms: 0,
+        });
+    }
+
     fn push_json_delayed(&self, content: &str, delay_ms: u64) {
         let body = json!({"choices": [{"message": {"content": content}}]}).to_string();
         self.push(AiScript::Json {
@@ -1631,4 +1644,206 @@ async fn cancelled_analyze_records_failure_audit_and_releases_gate() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn truncated_verdict_reports_clear_error_without_saving_row() {
+    let ch = FakeClickHouse::start().await;
+    let ai = FakeAi::start().await;
+    let test = create_app(&ch.url, ai_config(&ai.base_url, 5)).await;
+    let analyst = login(&test.app, "analyst1").await;
+
+    let truncated =
+        r#"{"verdict":"true_positive","confidence":90,"summary":"TRUNCATED_BODY_MARKER"#;
+    ai.push_json_with_finish(truncated, Some("length"));
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let text = body_text(response).await;
+    assert!(text.contains("模型输出达到上限被截断"), "{text}");
+    assert!(text.contains("ai.max_output_tokens"), "{text}");
+    assert!(!text.contains(AI_SECRET), "{text}");
+    assert!(!text.contains("TRUNCATED_BODY_MARKER"), "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["error"]["code"], "unavailable");
+
+    // No verdict row or misleading thread state is persisted.
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM alert_ai_messages WHERE alert_id = '424242'")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    let response = call(&test.app, &analyst, "GET", "/api/v1/alerts/424242/ai", None).await;
+    let thread = body_json(response).await;
+    assert!(thread["verdict"].is_null());
+    assert!(thread["messages"].as_array().unwrap().is_empty());
+
+    // The failure is still audited with only the allowed detail keys.
+    let rows = audit_rows(test.store.pool()).await;
+    let failure = rows
+        .iter()
+        .find(|(action, result, _)| action == "alert.ai.analyze" && result == "failure")
+        .expect("failure audit row");
+    let details = failure.2.as_deref().unwrap();
+    let parsed_details: Value = serde_json::from_str(details).unwrap();
+    let mut keys: Vec<&str> = parsed_details
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["duration_ms", "model", "verdict"], "{details}");
+    assert!(parsed_details["verdict"].is_null(), "{details}");
+    assert!(!details.contains(AI_SECRET), "{details}");
+    assert!(!details.contains("TRUNCATED_BODY_MARKER"), "{details}");
+
+    // Content filter also yields a clear unavailable error, not a raw format error.
+    ai.push_json_with_finish("blocked content", Some("content_filter"));
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let text = body_text(response).await;
+    assert!(text.contains("内容安全策略"), "{text}");
+    assert!(!text.contains(AI_SECRET), "{text}");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM alert_ai_messages WHERE alert_id = '424242'")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+
+    // Real OpenAI-compatible content_filter/length responses may carry
+    // message.content = null (or omit message entirely); keep finish_reason.
+    let null_filter = json!({
+        "choices": [{"message": {"content": null}, "finish_reason": "content_filter"}]
+    })
+    .to_string();
+    ai.push(AiScript::Json {
+        status: 200,
+        body: null_filter,
+        delay_ms: 0,
+    });
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let text = body_text(response).await;
+    assert!(text.contains("内容安全策略"), "{text}");
+    assert!(!text.contains(AI_SECRET), "{text}");
+
+    let null_length = json!({
+        "choices": [{"message": {"content": null}, "finish_reason": " LENGTH "}]
+    })
+    .to_string();
+    ai.push(AiScript::Json {
+        status: 200,
+        body: null_length,
+        delay_ms: 0,
+    });
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let text = body_text(response).await;
+    assert!(text.contains("模型输出达到上限被截断"), "{text}");
+    assert!(!text.contains(AI_SECRET), "{text}");
+
+    let missing_message = json!({"choices": [{"finish_reason": "length"}]}).to_string();
+    ai.push(AiScript::Json {
+        status: 200,
+        body: missing_message,
+        delay_ms: 0,
+    });
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let text = body_text(response).await;
+    assert!(text.contains("模型输出达到上限被截断"), "{text}");
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM alert_ai_messages WHERE alert_id = '424242'")
+            .fetch_one(test.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+
+    // A normal missing-finish_reason parse failure still persists raw with verdict:null.
+    ai.push_json_with_finish("not a json verdict", None);
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(body["verdict"].is_null());
+    assert_eq!(body["raw"], "not a json verdict");
+
+    // If the verdict parsed before finish_reason=length, it is still a valid
+    // complete verdict and is stored normally.
+    let complete_before_length = verdict_content("true_positive", 90, "complete before length");
+    ai.push_json_with_finish(&complete_before_length, Some("length"));
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["verdict"]["verdict"], "true_positive");
+    assert_eq!(body["raw"], complete_before_length);
+
+    // All analyze failure audit rows keep only the allowed detail keys.
+    let rows = audit_rows(test.store.pool()).await;
+    for (action, result, details) in &rows {
+        if action == "alert.ai.analyze" && result == "failure" {
+            let details = details.as_deref().unwrap();
+            let parsed: Value = serde_json::from_str(details).unwrap();
+            let mut keys: Vec<&str> = parsed
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec!["duration_ms", "model", "verdict"], "{details}");
+            assert!(!details.contains(AI_SECRET), "{details}");
+        }
+    }
 }

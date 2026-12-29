@@ -469,7 +469,7 @@ test('analyst runs AI analysis, expands context, streams a follow-up and clears 
 	expect(deleteCalls).toBe(1);
 });
 
-test('analyst sees unparsed verdict raw text as inert text and no empty context fold', async ({
+test('analyst sees unparsed verdict formatted, thinking foldable and inert text', async ({
 	page
 }) => {
 	const state = readState();
@@ -477,7 +477,9 @@ test('analyst sees unparsed verdict raw text as inert text and no empty context 
 	await loginAs(page, base, state.analyst.username, state.analyst.password);
 	await waitForAlertRow(page, SCAN_ALERT.signatureZh);
 
-	const raw = '<b>not html</b> 模型原始输出';
+	const raw =
+		'<think>先检查规则命中与资产重要性</think>\n' +
+		'{"verdict":"maybe","confidence":50,"summary":"<b>不是 HTML</b>","reasons":["需要更多线索"]}';
 	await setThreadRoute(page, ANALYST_ALERT_ID, () => ({
 		alert_id: ANALYST_ALERT_ID,
 		available: true,
@@ -500,11 +502,85 @@ test('analyst sees unparsed verdict raw text as inert text and no empty context 
 	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const panel = drawer.getByTestId('alert-ai-section');
 	await expect(panel.getByTestId('alert-ai-unparsed')).toHaveText('模型未按结构化格式返回');
-	const rawSection = panel.getByTestId('alert-ai-verdict').locator('pre');
-	await expect(rawSection).toContainText('<b>not html</b> 模型原始输出');
-	await expect(rawSection.locator('b')).toHaveCount(0);
+	const hint = panel.getByTestId('alert-ai-unparsed-hint');
+	await expect(hint).toContainText('未按约定 JSON 结构或字段返回');
+	await expect(hint).toContainText('finish_reason');
+	await expect(hint).toContainText('可点击「重新研判」重试');
+	await expect(hint).toContainText('max_output_tokens');
+
+	const thinking = panel.getByTestId('alert-ai-thinking');
+	await expect(thinking).toBeVisible();
+	await expect(thinking).not.toHaveAttribute('open', '');
+	await expect(thinking.locator('summary')).toContainText('模型思考过程');
+	await thinking.locator('summary').click();
+	await expect(thinking).toHaveAttribute('open', '');
+	await expect(panel.getByTestId('alert-ai-thinking-text')).toContainText(
+		'先检查规则命中与资产重要性'
+	);
+
+	const rawBody = panel.getByTestId('alert-ai-raw-body');
+	await expect(rawBody).toBeVisible();
+	const rawText = await rawBody.textContent();
+	expect(rawText).toContain('\n  "verdict": "maybe",');
+	expect(rawText).toContain('\n  "confidence": 50,');
+	expect(rawText).toContain('\n  "summary": "<b>不是 HTML</b>",');
+	expect(rawText).not.toContain('<think>');
+	await expect(panel.getByTestId('alert-ai-verdict').locator('b')).toHaveCount(0);
+	await expect(rawBody).toHaveCSS('white-space', 'pre-wrap');
+	await expect(rawBody).toHaveCSS('overflow-y', 'auto');
+	await expect(panel).toContainText('模型返回内容（已格式化 JSON）');
 	await expect(panel.getByTestId('alert-ai-context')).toHaveCount(0);
 	await expect(panel.getByTestId('alert-ai-conversation')).toHaveCount(0);
+	await expect(panel.getByRole('button', { name: '重新研判', exact: true })).toBeVisible();
+});
+
+test('viewer sees unparsed fallback without write controls or context fold', async ({ page }) => {
+	const state = readState();
+	const base = state.auth.url;
+	await loginAs(page, base, state.viewer.username, state.viewer.password);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
+
+	const raw =
+		'<think>只读思考</think>\n{"summary":"<b>不是 HTML</b>","confidence":70}';
+	await setThreadRoute(page, VIEWER_ALERT_ID, () => ({
+		alert_id: VIEWER_ALERT_ID,
+		available: true,
+		verdict: savedVerdictEntry(VIEWER_ALERT_ID, {
+			parsed: null,
+			raw,
+			model: 'gpt-test',
+			created_at: '2026-12-16T03:04:05Z'
+		}),
+		messages: [
+			verdictMessageRow(VIEWER_ALERT_ID, {
+				content: raw,
+				parsed: null,
+				context_json: null
+			})
+		]
+	}));
+
+	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
+	const panel = drawer.getByTestId('alert-ai-section');
+	await expect(panel.getByTestId('alert-ai-unparsed')).toHaveText('模型未按结构化格式返回');
+	const viewerHint = panel.getByTestId('alert-ai-unparsed-hint');
+	await expect(viewerHint).toContainText('未按约定 JSON 结构或字段返回');
+	await expect(viewerHint).toContainText('finish_reason');
+	await expect(viewerHint).toContainText('请由分析员或管理员重新研判');
+	await expect(viewerHint).not.toContainText('可点击「重新研判」');
+	await expect(viewerHint).toContainText('max_output_tokens');
+	await expect(panel.getByTestId('alert-ai-thinking')).toContainText('模型思考过程');
+	const rawText = await panel.getByTestId('alert-ai-raw-body').textContent();
+	expect(rawText).toContain('\n  "summary": "<b>不是 HTML</b>",');
+	expect(rawText).toContain('\n  "confidence": 70');
+	await expect(panel.getByTestId('alert-ai-verdict').locator('b')).toHaveCount(0);
+	await expect(panel).toContainText('模型返回内容（已格式化 JSON）');
+	await expect(panel.getByTestId('alert-ai-context')).toHaveCount(0);
+	for (const name of ['AI 研判', '重新研判', '发送', '清空']) {
+		await expect(panel.getByRole('button', { name, exact: true })).toHaveCount(0);
+	}
+	await expect(panel.locator('textarea')).toHaveCount(0);
 });
 
 test('first analyze error is readable and can be retried successfully', async ({ page }) => {

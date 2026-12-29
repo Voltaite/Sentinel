@@ -813,6 +813,488 @@ export function formatContextJson(context: unknown): string {
 	}
 }
 
+export const MAX_VERDICT_SCAN_BYTES = 256 * 1024;
+export const MAX_JSON_CANDIDATES = 16;
+export const MAX_THINK_BLOCKS = 4;
+export const MAX_JSON_NESTING_DEPTH = 64;
+export const MAX_PRETTY_CHARS = 512 * 1024;
+
+export interface VerdictRawPresentation {
+	/** Body text to show in the main pre block (pretty JSON when parseable). */
+	body: string;
+	/** Merged `<think>` content, or null when no reasoning block was found. */
+	thinking: string | null;
+	hasThinking: boolean;
+	isJson: boolean;
+	formatted: boolean;
+}
+
+interface JsonRange {
+	start: number;
+	end: number;
+}
+
+interface ParsedJsonSpan extends JsonRange {
+	pretty: string;
+}
+
+function rawExceedsScanLimit(text: string): boolean {
+	// UTF-8 byte length is always >= UTF-16 code-unit count, so the cheap
+	// length check rejects oversized ASCII/UTF-16 input before scanning.
+	if (text.length > MAX_VERDICT_SCAN_BYTES) return true;
+	let bytes = 0;
+	for (let index = 0; index < text.length; index += 1) {
+		const code = text.charCodeAt(index);
+		if (code < 0x80) {
+			bytes += 1;
+		} else if (code < 0x800) {
+			bytes += 2;
+		} else if (code >= 0xd800 && code <= 0xdbff) {
+			const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				index += 1;
+			} else {
+				bytes += 3;
+			}
+		} else {
+			bytes += 3;
+		}
+		if (bytes > MAX_VERDICT_SCAN_BYTES) return true;
+	}
+	return false;
+}
+
+function exceedsJsonNestingDepth(text: string, limit: number): boolean {
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let index = 0; index < text.length; index += 1) {
+		const char = text[index];
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (char === '\\') escaped = true;
+			else if (char === '"') inString = false;
+			continue;
+		}
+		if (char === '"') {
+			inString = true;
+		} else if (char === '{' || char === '[') {
+			depth += 1;
+			if (depth > limit) return true;
+		} else if (char === '}' || char === ']') {
+			if (depth > 0) depth -= 1;
+		}
+	}
+	return false;
+}
+
+function stringifyPrettyBounded(value: unknown, maxChars: number): string | null {
+	let output = '';
+	let overflow = false;
+	const append = (text: string): void => {
+		if (overflow) return;
+		if (output.length + text.length > maxChars) {
+			overflow = true;
+			return;
+		}
+		output += text;
+	};
+	const write = (current: unknown, prefix: string): void => {
+		if (overflow) return;
+		if (current === null) {
+			append('null');
+			return;
+		}
+		if (typeof current === 'string') {
+			append(JSON.stringify(current));
+			return;
+		}
+		if (typeof current === 'number') {
+			append(Number.isFinite(current) ? JSON.stringify(current) : 'null');
+			return;
+		}
+		if (typeof current === 'boolean') {
+			append(current ? 'true' : 'false');
+			return;
+		}
+		if (Array.isArray(current)) {
+			if (current.length === 0) {
+				append('[]');
+				return;
+			}
+			append('[\n');
+			const childIndent = `${prefix}  `;
+			for (let index = 0; index < current.length; index += 1) {
+				append(childIndent);
+				write(current[index], childIndent);
+				if (overflow) return;
+				if (index < current.length - 1) append(',');
+				append('\n');
+			}
+			append(`${prefix}]`);
+			return;
+		}
+		if (typeof current === 'object') {
+			const record = current as Record<string, unknown>;
+			const keys = Object.keys(record);
+			if (keys.length === 0) {
+				append('{}');
+				return;
+			}
+			append('{\n');
+			const childIndent = `${prefix}  `;
+			for (let index = 0; index < keys.length; index += 1) {
+				const key = keys[index]!;
+				append(childIndent);
+				append(JSON.stringify(key));
+				append(': ');
+				write(record[key], childIndent);
+				if (overflow) return;
+				if (index < keys.length - 1) append(',');
+				append('\n');
+			}
+			append(`${prefix}}`);
+			return;
+		}
+		append('null');
+	};
+	write(value, '');
+	return overflow ? null : output;
+}
+
+type StrictJsonParseResult =
+	| { value: unknown; pretty: string }
+	| { guarded: true }
+	| null;
+
+function parseStrictJsonValue(text: string): StrictJsonParseResult {
+	const trimmed = text.trim();
+	if (!trimmed) return null;
+	if (exceedsJsonNestingDepth(trimmed, MAX_JSON_NESTING_DEPTH)) {
+		return { guarded: true };
+	}
+	try {
+		const value: unknown = JSON.parse(trimmed);
+		if (value === null || typeof value !== 'object') return null;
+		const pretty = stringifyPrettyBounded(value, MAX_PRETTY_CHARS);
+		if (pretty === null) return { guarded: true };
+		return { value, pretty };
+	} catch {
+		return null;
+	}
+}
+
+function isPrettyParse(
+	parsed: StrictJsonParseResult
+): parsed is { value: unknown; pretty: string } {
+	return parsed !== null && 'pretty' in parsed;
+}
+
+/**
+ * Quote-aware matching for a JSON-looking `{...}` or `[...]` container.
+ * Returns the exclusive end offset, or -1 when unclosed/mismatched.
+ */
+function findMatchingJsonContainer(text: string, start: number): number {
+	const first = text[start];
+	if (first !== '{' && first !== '[') return -1;
+	const stack: string[] = [];
+	let inString = false;
+	let escaped = false;
+	for (let index = start; index < text.length; index += 1) {
+		const char = text[index];
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (char === '\\') escaped = true;
+			else if (char === '"') inString = false;
+			continue;
+		}
+		if (char === '"') {
+			inString = true;
+		} else if (char === '{') {
+			stack.push('}');
+		} else if (char === '[') {
+			stack.push(']');
+		} else if (char === '}' || char === ']') {
+			if (stack.length === 0 || stack[stack.length - 1] !== char) return -1;
+			stack.pop();
+			if (stack.length === 0) return index + 1;
+		}
+	}
+	return -1;
+}
+
+function nextJsonOpenIndex(text: string, from: number): number {
+	const objectIndex = text.indexOf('{', from);
+	const arrayIndex = text.indexOf('[', from);
+	if (objectIndex === -1) return arrayIndex;
+	if (arrayIndex === -1) return objectIndex;
+	return Math.min(objectIndex, arrayIndex);
+}
+
+/**
+ * JSON-looking ranges used to protect literal tags inside JSON strings even
+ * when the text is malformed/truncated or uses a trailing comma. Unclosed
+ * containers are protected through the end of the scan window.
+ */
+function findJsonLikeRanges(text: string): JsonRange[] {
+	const ranges: JsonRange[] = [];
+	let start = 0;
+	let candidates = 0;
+	while (candidates < MAX_JSON_CANDIDATES) {
+		const open = nextJsonOpenIndex(text, start);
+		if (open === -1) break;
+		candidates += 1;
+		const end = findMatchingJsonContainer(text, open);
+		if (end === -1) {
+			ranges.push({ start: open, end: text.length });
+			break;
+		}
+		ranges.push({ start: open, end });
+		start = end;
+	}
+	return ranges;
+}
+
+/**
+ * Find parseable JSON object/array spans with bounded candidate starts. At
+ * most `MAX_JSON_CANDIDATES` container starts are attempted.
+ */
+function findParseableJsonSpans(text: string): ParsedJsonSpan[] {
+	const spans: ParsedJsonSpan[] = [];
+	let start = 0;
+	let candidates = 0;
+	while (candidates < MAX_JSON_CANDIDATES) {
+		const open = nextJsonOpenIndex(text, start);
+		if (open === -1) break;
+		candidates += 1;
+		const end = findMatchingJsonContainer(text, open);
+		if (end !== -1) {
+			const parsed = parseStrictJsonValue(text.slice(open, end));
+			if (isPrettyParse(parsed)) {
+				spans.push({ start: open, end, pretty: parsed.pretty });
+				start = end;
+				continue;
+			}
+			if (parsed && 'guarded' in parsed) {
+				// Depth/pretty guard rejected the whole container; skip nested
+				// candidates so we neither format a partial inner slice nor
+				// repeatedly serialize an oversized value.
+				start = end;
+				continue;
+			}
+		}
+		start = open + 1;
+	}
+	return spans;
+}
+
+function isInsideRange(index: number, ranges: readonly JsonRange[]): boolean {
+	for (const range of ranges) {
+		if (index >= range.start && index < range.end) return true;
+	}
+	return false;
+}
+
+function asciiLowerCode(code: number): number {
+	return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+function findAsciiTag(text: string, from: number, tagLower: string): number {
+	const tagLength = tagLower.length;
+	const start = Math.max(0, from);
+	for (let index = start; index + tagLength <= text.length; index += 1) {
+		let matched = true;
+		for (let offset = 0; offset < tagLength; offset += 1) {
+			if (asciiLowerCode(text.charCodeAt(index + offset)) !== tagLower.charCodeAt(offset)) {
+				matched = false;
+				break;
+			}
+		}
+		if (matched) return index;
+	}
+	return -1;
+}
+
+function findThinkOpenOutsideSpans(
+	text: string,
+	spans: readonly JsonRange[],
+	from: number
+): number {
+	let open = findAsciiTag(text, from, '<think>');
+	while (open !== -1 && isInsideRange(open, spans)) {
+		open = findAsciiTag(text, open + 1, '<think>');
+	}
+	return open;
+}
+
+function findThinkCloseOutsideSpans(
+	text: string,
+	spans: readonly JsonRange[],
+	from: number
+): number {
+	let close = findAsciiTag(text, from, '</think>');
+	while (close !== -1 && isInsideRange(close, spans)) {
+		close = findAsciiTag(text, close + 1, '</think>');
+	}
+	return close;
+}
+
+/**
+ * Extract up to `MAX_THINK_BLOCKS` paired `<think>...</think>` blocks outside
+ * parseable JSON spans. Unclosed `<think>` tags are left in the body for the
+ * caller to handle so a following answer JSON remains discoverable.
+ */
+function extractPairedThinkBlocks(
+	text: string,
+	spans: readonly JsonRange[],
+	thinkingParts: string[]
+): { body: string; blocks: number } {
+	let result = '';
+	let cursor = 0;
+	let searchFrom = 0;
+	let blocks = 0;
+	while (blocks < MAX_THINK_BLOCKS) {
+		const open = findThinkOpenOutsideSpans(text, spans, searchFrom);
+		if (open === -1) break;
+		const close = findThinkCloseOutsideSpans(text, spans, open + 7);
+		if (close === -1) break;
+		const content = text.slice(open + 7, close).trim();
+		if (content) thinkingParts.push(content);
+		result += `${text.slice(cursor, open)}\n`;
+		cursor = close + 8;
+		searchFrom = cursor;
+		blocks += 1;
+	}
+	result += text.slice(cursor);
+	return { body: result, blocks };
+}
+
+function findFencedJson(
+	body: string
+): { pretty: string; before: string; after: string } | null {
+	let from = 0;
+	let candidates = 0;
+	while (candidates < MAX_JSON_CANDIDATES) {
+		const open = body.indexOf('```', from);
+		if (open === -1) return null;
+		candidates += 1;
+		const lineEnd = body.indexOf('\n', open + 3);
+		if (lineEnd === -1) return null;
+		const header = body.slice(open + 3, lineEnd).trim().toLowerCase();
+		const close = body.indexOf('```', lineEnd + 1);
+		if (close === -1) return null;
+		if (header === '' || header === 'json') {
+			const parsed = parseStrictJsonValue(body.slice(lineEnd + 1, close));
+			if (isPrettyParse(parsed)) {
+				return {
+					pretty: parsed.pretty,
+					before: body.slice(0, open),
+					after: body.slice(close + 3)
+				};
+			}
+		}
+		// Skip the complete non-json/invalid fenced block so its closing fence
+		// is never mistaken for the opening fence of the next block.
+		from = close + 3;
+	}
+	return null;
+}
+
+/**
+ * Prepare raw model output for the unparsed fallback card.
+ *
+ * All work is bounded: inputs over `MAX_VERDICT_SCAN_BYTES` (UTF-8 bytes) are
+ * returned untouched, parseable JSON spans and fenced JSON blocks attempt at
+ * most `MAX_JSON_CANDIDATES` starts, and paired `<think>` extraction handles
+ * at most `MAX_THINK_BLOCKS` blocks. JSON string boundaries are respected so
+ * literal `<think>` text inside JSON strings is never rewritten.
+ *
+ * - paired `<think>...</think>` sections are extracted and merged into
+ *   `thinking`; an unclosed `<think>` followed by a parseable JSON object is
+ *   split into thinking + JSON, otherwise the body is kept untouched;
+ * - the body is parsed as strict JSON (whole body, ```json fence, or the first
+ *   parseable JSON object) and pretty-printed with surrounding prose kept;
+ *   parsing failure preserves the original text.
+ *
+ * No eval, no HTML injection and no loose JSON repairs are performed.
+ */
+export function formatVerdictRaw(rawInput: string): VerdictRawPresentation {
+	const rawText = typeof rawInput === 'string' ? rawInput : '';
+	if (rawExceedsScanLimit(rawText)) {
+		return {
+			body: rawText,
+			thinking: null,
+			hasThinking: false,
+			isJson: false,
+			formatted: false
+		};
+	}
+
+	const normalized = rawText.replace(/\r\n?/g, '\n');
+	const thinkingParts: string[] = [];
+	const initialSpans = findParseableJsonSpans(normalized);
+	const initialRanges = findJsonLikeRanges(normalized);
+	const paired = extractPairedThinkBlocks(normalized, initialRanges, thinkingParts);
+	let body = paired.body.trim();
+	let spans = body === normalized ? initialSpans : findParseableJsonSpans(body);
+	const ranges = body === normalized ? initialRanges : findJsonLikeRanges(body);
+
+	const openThink = findThinkOpenOutsideSpans(body, ranges, 0);
+	if (openThink !== -1) {
+		const afterStart = openThink + 7;
+		const spanAfter = spans.find((span) => span.start >= afterStart);
+		if (spanAfter) {
+			const thought = body.slice(afterStart, spanAfter.start).trim();
+			if (thought) thinkingParts.push(thought);
+			body = `${body.slice(0, openThink)}${body.slice(spanAfter.start)}`.trim();
+			spans = findParseableJsonSpans(body);
+		}
+		// No parseable JSON after an unclosed tag: leave the body untouched so
+		// possible prose/content is never lost.
+	}
+
+	const thinking = thinkingParts.length > 0 ? thinkingParts.join('\n\n') : null;
+	let displayBody = body;
+	let isJson = false;
+	let formatted = false;
+
+	function applyPretty(pretty: string, before: string, after: string): void {
+		const pieces: string[] = [];
+		const left = before.trim();
+		const right = after.trim();
+		if (left) pieces.push(left);
+		pieces.push(pretty);
+		if (right) pieces.push(right);
+		displayBody = pieces.join('\n\n');
+		isJson = true;
+		formatted = true;
+	}
+
+	const whole = parseStrictJsonValue(body);
+	if (isPrettyParse(whole)) {
+		displayBody = whole.pretty;
+		isJson = true;
+		formatted = true;
+	} else {
+		const fenced = findFencedJson(body);
+		if (fenced) {
+			applyPretty(fenced.pretty, fenced.before, fenced.after);
+		} else if (spans.length > 0) {
+			const span = spans[0]!;
+			applyPretty(span.pretty, body.slice(0, span.start), body.slice(span.end));
+		}
+	}
+
+	return {
+		body: displayBody,
+		thinking,
+		hasThinking: thinking !== null,
+		isJson,
+		formatted
+	};
+}
+
 /** Split the stored/optimistic conversation into ascending `seq` order. */
 export function sortAiMessages(messages: readonly AlertAiMessage[]): AlertAiMessage[] {
 	return [...messages].sort((left, right) => left.seq - right.seq);

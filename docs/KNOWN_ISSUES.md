@@ -1508,16 +1508,62 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   不自动修改 `alert_state`/处置状态，无每日配额。线程按告警共享并持久化（verdict 行的
   `context_json` 随 `GET /ai` 的 `messages` 返回，刷新/重新打开抽屉仍可恢复上下文）；
   `available=false`（未启用或缺少 `base_url`/`model`）时前端按设计不渲染历史内容，
-  仅管理员显示未配置提示，历史行仍保留在 SQLite。
+  仅管理员显示未配置提示，历史行仍保留在 SQLite。最近一次定向验证：后端 ai 单测
+  **47 passed**、`ai_analysis` **12 passed**、`openapi check` 通过；Vitest
+  **1193 passed**（`ai.test.ts` **40 passed**）；Playwright `alert-ai` +
+  `settings-form-layout` **11 passed**。
 - **限制**：
   - `related.counts` 是 `/related` 返回的组内行数（每组查询上限 200），`truncated=true`
     时可能小于真实总数而非精确全局计数；`signature_history` 查询失败时返回 null。
   - OpenAI 兼容差异：仅 `POST {base_url}/chat/completions` + `max_tokens`/`stream`，
-    不传 `temperature`/`response_format`/tool calling；只解析
-    `choices[0].message.content` 与 SSE `delta.content`，不保证兼容所有供应商扩展；
-    `base_url` 需自行包含 `/v1`（服务端仅校验绝对 `http(s)` URL、禁止
-    userinfo/query/fragment，不强制路径）；不跟随 HTTP 重定向；`max_output_tokens * 8`
-    字符上限是近似保护，不是精确 token 计量。
+    不传 `temperature`/`response_format`/tool calling；非流式取
+    `choices[0].message.content` 与可选 `finish_reason`（`choices[0].message` 可
+    缺省、`content` 可为 `null`/缺省并视为空串，仍保留 `finish_reason`；其值 trim +
+    ASCII 小写归一，如 `" LENGTH "`→`length`），SSE 只取 `delta.content` / `[DONE]`；
+    仅响应体不是合法 OpenAI JSON 结构（缺/空 `choices`、`content` 非字符串、SSE
+    格式不符）才报协议错误。不保证兼容所有供应商扩展；`base_url` 需自行包含 `/v1`
+    （服务端仅校验绝对 `http(s)` URL、禁止 userinfo/query/fragment，不强制路径）；
+    不跟随 HTTP 重定向；`max_output_tokens * 8` 字符上限是近似保护，不是精确 token
+    计量。
+  - 首判解析容错仍是有界最小兼容：保留 256 KiB 扫描窗口、常规正向扫描最多 16 个
+    候选 `{`、要求完整闭合 JSON 对象；成对 `<think>…</think>` 在 256 KiB 窗口内用
+    嵌套深度状态机线性处理**全部**成对块并跳过（不设固定块数上限；标签 ASCII 大小写
+    不敏感、允许标签内空白如 `</think >`）；think 标签扫描维护 `{`/`[` 容器栈与
+    字符串/转义状态，只把容器内 `"` 当 JSON 字符串，字符串内 `<think>`/`</think>`
+    不参与 think 深度/范围，未转义换行退出字符串状态，think 边界重置；仅移除字符串外
+    紧邻 `}`/`]` 的尾逗号（含转义引号场景），不接受注释、单引号或其它宽松 JSON
+    （不做宽松修复）；不映射中文 `verdict`；`verdict` 允许空白/ASCII 大小写、
+    `confidence` 允许数字字符串（非法按 0，四舍五入 clamp 0..=100）；超出窗口/候选数
+    或非严格 JSON 仍为 `parsed=null`。服务端字段上限保留摘要 ≤1000、理由 ≤8×500、
+    建议动作 ≤1000、缺失证据 ≤8×500（提示词已要求更短的摘要/建议 ≤300 字、
+    理由/缺失证据 ≤5×200 字）。
+  - 未闭合 `<think>` 的启发式边界：后端改用单次线性栈匹配 `{`/`}`，只保留最后 16 个
+    闭合候选对象并从后往前解析；仅在对象栈非空时处理字符串状态，首个 `{` 前 prose
+    未配对引号不影响 JSON 扫描，仍跟踪转义引号/字符串内花括号/嵌套/多个对象；单遍
+    线性、256 KiB 窗口不变。通常可跳过 think 内草稿并优先采用后续有效 verdict（大量
+    `{` 不会耗尽正向候选）；但若未闭合 think 后只有一个草稿 verdict 且没有后续答案
+    JSON，文本上无法区分草稿与最终答案，仍可能采用该唯一对象。仅含成对 think 草稿
+    没有后续 JSON 时仍为未解析。
+  - 非流式首判仅在 `parsed=None` 且上游 `finish_reason=length`（含
+    `message.content:null` 或省略 `message`）时返回明确 503（“模型输出达到上限被截断，
+    请管理员调高 ai.max_output_tokens 后重试”）并**不写 verdict 行/不落原文**；
+    `finish_reason=content_filter` 同样返回明确 503（内容安全策略拦截）且不落库，
+    `content:null`/缺 message 仍可触发对应错误。解析成功时即使
+    `finish_reason=length` 仍保存已解析结果；其它普通解析失败（含 `finish_reason`
+    缺省）仍返回 200 并保存 raw + `parsed=null` 供前端未结构化展示。**SSE 追问流
+    暂不解析/检查 `finish_reason`**，流中途因 token 上限截断不会有专门 `length`
+    提示，可能只显示未完成/错误或普通结束。
+  - 未结构化卡片（`formatVerdictRaw`）仅在 `parsed=None` 时计算且有界：UTF-8 字节
+    超 256 KiB 直接返回原文；最多尝试 16 个候选 `{`、16 个代码围栏、4 组成对
+    `<think>`、嵌套深度上限 64、pretty 输出上限 512 KiB（超深/超大回退原文）；单遍/
+    限量搜索无回溯正则。先做引号感知的 `{...}`/`[...]` JSON 外观保护（覆盖截断、
+    尾逗号、数组；未闭合容器保护到扫描窗口末尾）再提取 think，JSON 字符串内的
+    `<think>` 字面量不被提取或改写；`findFencedJson` 跳过完整非 json 代码块，合法
+    JSON 对象/数组（整段/代码块/首个容器）可缩进美化并保留周边文字；不修复尾逗号/
+    截断等非严格 JSON 的解析（其内容仍受外观保护但按原文显示）。`<think>` 块
+    （含未闭合时尽量拆分，不丢正文）折叠为「模型思考过程」，HTML 文本按纯文本展示、
+    限高滚动；提示文案区分可写用户（可点击「重新研判」重试）与 viewer（请由分析员或
+    管理员重新研判），viewer 无「重新研判」按钮。该卡片不改变“结论仅供辅助”的口径。
   - 代理与数据出网：`reqwest` 读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，
     经代理出网时上下文对代理可见；请求包含固定提示词与受限告警上下文（告警摘要、
     五元组/IP、国家与 ASN、资产名称/分组/关键级别、关联告警样本、处置状态/备注/
@@ -1541,10 +1587,14 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   - 未做真实 ClickHouse 大数据量下的上下文构建耗时/容量验证；上下文构建包含 `/related`
     与 7 天签名历史等查询，依赖既有查询超时与 503 降级。
 - **规避**：`truncated=true` 时不要把 `related.counts` 当作精确总数；选择真正兼容
-  `chat/completions` 的服务并按需通过网关转换参数；使用独立 API Key、供应商额度/
-  预算告警与受控出网（或内网模型）；用抽屉「清空」或
-  `DELETE /api/v1/alerts/{alert_id}/ai` 清理线程；确认配置并 apply 后再启用，避免
-  `available=false` 隐藏已有结论；大流量场景先对关联/签名历史查询成本做评估。
+  `chat/completions` 的服务并按需通过网关转换参数；首判出现截断错误时管理员调高
+  `ai.max_output_tokens`（64..=8192，默认 1024；`message.content:null`/缺 message
+  时仍按 `finish_reason` 报对应 503）或换更简洁输出/更强模型，内容过滤时检查告警
+  内容与上游策略；未结构化时先「重新研判」，反复出现检查模型配置/输出长度与
+  `<think>` 使用情况；使用独立 API Key、供应商额度/预算告警与受控出网（或内网模型）；
+  用抽屉「清空」或 `DELETE /api/v1/alerts/{alert_id}/ai` 清理线程；确认配置并
+  apply 后再启用，避免 `available=false` 隐藏已有结论；大流量场景先对关联/签名
+  历史查询成本做评估。
 - **后续阶段**：可选的线程清理/保留策略、每日配额/成本控制、更多 OpenAI 参数/
   结构化输出兼容、上下文查询性能优化及真实 ClickHouse 大数据量验证；均非当前发布
   阻塞项。
