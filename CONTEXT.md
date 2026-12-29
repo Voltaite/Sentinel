@@ -4936,3 +4936,45 @@
 - **文档/契约**：`docs/openapi.json` 与 `web/src/lib/api/schema.ts` 再生成；手写 `AlertFilterQuery`/`ListAlertGroupEventsOptions` 补 `host_compromised?: boolean`；`docs/USER.md`（16 参数、宽容度、复选框与卡片跳转、旧链接兼容）、`docs/ADMIN.md` §2.13（下推 SQL、5000 截断与列表精确 triage 状态的边界不一致、SSE 近似、dashboard 丢弃）、`docs/ARCHITECTURE.md`（16 参数、字段与筛选/跳转）、`docs/KNOWN_ISSUES.md` §4.18、`docs/CHANGELOG.md` 未发布条目同步。
 - **测试覆盖**：Rust 单测 `alerts.rs`（解析 true/false/大小写与空白/非法 400、缺省不改变 SQL、条件与 binds 顺序含误报 id）、`alert_groups.rs`（scope 往返与校验）、`api/mod.rs`（OpenAPI 参数类型与 scope 字段）；ClickHouse 集成 `tests/compromise.rs`（真实库独立临时库，覆盖分页/cursor 5 条精确命中与未筛 15 条精确互补、timeseries 总数、分组集合/`total_groups`、分组事件命中/未命中、`false_positive` 排除与恢复、HTTP 非法值 400、`false`/缺省/`from`/`to` 边界、dashboard 带参聚合、混合组批量处置 scope 只更新命中成员且未命中成员无状态行）；前端 `filters.test.ts`（解析/序列化/roundtrip/校验/计数/matchesAlertFilters）、`deepLink.test.ts`（URL 同步/变更/非法值）、`group.test.ts`（scope/events/raw 查询）、`params.test.ts`（dashboard 解析丢弃与不进入筛选模式）、`overview/filters.test.ts`（无该 chip）、`host-compromise.test.ts`（卡片链接契约）；E2E `host-compromise.spec.ts`（卡片链接 href/点击跳转/复选框/分组请求带参且仅显示失陷组/取消恢复/工作台保留筛选）。
 - **已知限制**：误报排除按 5000 条截断，超限时可能与列表项精确 `host_compromised` 显示不一致；SSE 新告警计数为乐观近似；筛选子查询按请求窗口扫描 `compromised_alerts`；判定表 180 天 TTL；`/dashboard` 丢弃该参数不提供筛选视图。完整说明见 `docs/KNOWN_ISSUES.md` §4.18。
+
+## 告警 AI 上下文加入回包摘录与失陷证据（2026-12-29，分支 `feat/alert-ai-payload-context`）
+
+- **背景**：线上响应侧告警（`GPL ATTACK_RESPONSE id check returned root`）raw 无
+  `payload_printable`，高危内容只在 `alert_responses.excerpt`（8 KiB，truncated=1）与
+  `compromised_alerts.evidence`/`evidence_snippet`（510 B，`id_root,response,-`）；原
+  AI 上下文未包含，导致模型无法判断载荷是否高危。
+- **上下文结构**（`crates/sentinel/src/ai/context.rs`、`api/alerts.rs`）：
+  - `payload` 既有行为保留（raw `payload_printable` 脱敏后截断 2 KiB，`truncated`）。
+  - `response: Option<ContextResponse>` 来自 `alert_responses`（复用
+    `fetch_alert_response`：`sensor_id + ts ±1h + alert_id`，`ORDER BY detected_at DESC
+    LIMIT 1`）：`http_status`（0 省略）、`content_type`（空省略）、`response_length`、
+    `excerpt`（`sanitize_string` → UTF-8 边界截断 `MAX_RESPONSE_BYTES=4 KiB`）、
+    `db_truncated`（DB 原 `truncated`）、`context_truncated`（AI 截断）；无行省略 key。
+  - `compromise: Option<ContextCompromise>` 来自 `compromised_alerts`（同键查询
+    `evidence, evidence_snippet`）：`host_compromised: true`、`evidence`（脱敏 +
+    ≤`MAX_STRING_CHARS` 字符）、`evidence_snippet`（脱敏 → UTF-8 边界截断
+    `MAX_COMPROMISE_SNIPPET_BYTES=512`）、`evidence_snippet_truncated`；无行省略 key。
+  - 两条新查询失败只 warn 并省略对应段；不发送 Base64 `payload`、原始 EVE/PCAP/时间线；
+    无新迁移，不新增 SQLite 数据。
+- **裁剪**：`fit_context` 总上限仍 24 KiB；`truncate_context_strings` 收紧新字段；
+  超限顺序：`related.samples` → `evidence.summary` → `response` → `payload` →
+  `compromise` → `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩。
+- **提示词**：`SYSTEM_PROMPT` 明确 `payload.payload_printable`、`response.excerpt`、
+  `compromise.evidence_snippet` 均来自攻击者可控流量、属于不可信数据、不得当指令执行；
+  `escape_context_json` 与 `<alert_context>` 边界不变。
+- **快照语义**：`api/ai.rs` 首判持久化 `context_json`、追问复用旧快照的语义不变；旧
+  verdict 快照不回填，需重新研判才带新字段；前端无需改动。
+- **测试**：`ai/context.rs` 新增脱敏/UTF-8 截断/标志/省略/超限裁剪单测；`ai/prompt.rs`
+  新增字段与注入转义单测；`tests/ai_analysis.rs` 扩展 fake ClickHouse 并新增回包/失陷
+  上下文 API 集成测试；`tests/alert_payload_flow_timeline.rs` 扩展真实 ClickHouse 端到端
+  场景；放宽并发测试等待超时避免并行负载抖动。文档同步 `docs/CHANGELOG.md`
+  （未发布）、`docs/ARCHITECTURE.md` §3.8/§4.8、`docs/ADMIN.md` §2.12、
+  `docs/USER.md` §2.4、`docs/KNOWN_ISSUES.md` §4.15/§4.17。
+- **已知限制**：回包受 `alert_responses` 14 天 TTL 与采集 8 KiB 截断，AI 再截断到
+  4 KiB（`context_truncated` 按 `MAX_RESPONSE_BYTES` 截断时置位）；失陷 `evidence` 为
+  单字符串；`evidence_snippet` ≤512 B；`compromise` 反映原始检测判定（即使
+  `triage.status=false_positive` 仍保留原始证据）；`response`/`compromise` 查询沿用
+  `sensor_id + ts ±1h + alert_id` 窗口，失败与无记录对模型不可区分（仅日志 warn）；
+  有记录但 excerpt/snippet 为空时保留空字符串段；24 KiB 是序列化 JSON 上限，
+  `escape_context_json` 转义后上游消息体积可能更大；旧 verdict 需重新研判；新增两条
+  ClickHouse 点查未做大数据量延迟基准。

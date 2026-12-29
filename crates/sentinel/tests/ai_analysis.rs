@@ -5,6 +5,7 @@
 //! network access is used.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,10 @@ const PASSWORD: &str = "correct horse battery staple";
 const AI_SECRET: &str = "sk-ai-integration-secret";
 const RAW_EVE_MARKER: &str = "RAW_EVE_MARKER_SHOULD_NOT_LEAK";
 const ALERT_ID: u64 = 424_242;
+/// Parallel integration tests can delay an analyze request from reaching the
+/// fake upstream past 3s under full-suite load; use one shared deadline for
+/// these escalation waits.
+const TEST_WAIT_DEADLINE: Duration = Duration::from_secs(10);
 
 struct TestApp {
     app: Router,
@@ -270,6 +275,66 @@ fn compromised_hits_header() -> Vec<u8> {
     out
 }
 
+#[derive(Debug, Clone)]
+struct FakeResponseRow {
+    http_status: u16,
+    content_type: String,
+    response_length: u32,
+    excerpt: String,
+    truncated: u8,
+}
+
+#[derive(Debug, Clone)]
+struct FakeCompromiseRow {
+    evidence: String,
+    evidence_snippet: String,
+}
+
+fn alert_responses_header() -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_varint(5, &mut out);
+    for name in [
+        "http_status",
+        "content_type",
+        "response_length",
+        "excerpt",
+        "truncated",
+    ] {
+        write_string(name, &mut out);
+    }
+    for kind in ["UInt16", "String", "UInt32", "String", "UInt8"] {
+        write_string(kind, &mut out);
+    }
+    out
+}
+
+fn alert_responses_row_binary(row: &FakeResponseRow) -> Vec<u8> {
+    let mut out = alert_responses_header();
+    out.extend_from_slice(&row.http_status.to_le_bytes());
+    write_string(&row.content_type, &mut out);
+    out.extend_from_slice(&row.response_length.to_le_bytes());
+    write_string(&row.excerpt, &mut out);
+    out.push(row.truncated);
+    out
+}
+
+fn compromise_context_header() -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_varint(2, &mut out);
+    write_string("evidence", &mut out);
+    write_string("evidence_snippet", &mut out);
+    write_string("String", &mut out);
+    write_string("String", &mut out);
+    out
+}
+
+fn compromise_context_row_binary(row: &FakeCompromiseRow) -> Vec<u8> {
+    let mut out = compromise_context_header();
+    write_string(&row.evidence, &mut out);
+    write_string(&row.evidence_snippet, &mut out);
+    out
+}
+
 fn signature_history_row_binary() -> Vec<u8> {
     let mut out = Vec::new();
     encode_varint(2, &mut out);
@@ -357,6 +422,10 @@ struct FakeAlert {
 struct FakeClickHouse {
     url: String,
     alerts: Arc<Mutex<Vec<FakeAlert>>>,
+    response: Arc<Mutex<Option<FakeResponseRow>>>,
+    compromise: Arc<Mutex<Option<FakeCompromiseRow>>>,
+    fail_response: Arc<AtomicBool>,
+    fail_compromise: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -374,13 +443,25 @@ impl FakeClickHouse {
             alert_id: ALERT_ID,
             micros: alert_ts_micros(),
         }]));
+        let response_row: Arc<Mutex<Option<FakeResponseRow>>> = Arc::new(Mutex::new(None));
+        let compromise_row: Arc<Mutex<Option<FakeCompromiseRow>>> = Arc::new(Mutex::new(None));
+        let fail_response = Arc::new(AtomicBool::new(false));
+        let fail_compromise = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&alerts);
+        let shared_response = Arc::clone(&response_row);
+        let shared_compromise = Arc::clone(&compromise_row);
+        let shared_fail_response = Arc::clone(&fail_response);
+        let shared_fail_compromise = Arc::clone(&fail_compromise);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     continue;
                 };
                 let alerts = Arc::clone(&shared);
+                let response_row = Arc::clone(&shared_response);
+                let compromise_row = Arc::clone(&shared_compromise);
+                let fail_response = Arc::clone(&shared_fail_response);
+                let fail_compromise = Arc::clone(&shared_fail_compromise);
                 tokio::spawn(async move {
                     let request = read_http_request(&mut stream).await;
                     let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
@@ -392,8 +473,28 @@ impl FakeClickHouse {
                             "application/octet-stream",
                             &signature_history_row_binary(),
                         )
+                    } else if body.contains("SELECT evidence, evidence_snippet") {
+                        if fail_compromise.load(Ordering::SeqCst) {
+                            http_response(500, "text/plain", b"INJECTED_COMPROMISE_QUERY_FAILURE")
+                        } else {
+                            let payload = match compromise_row.lock().unwrap().clone() {
+                                Some(row) => compromise_context_row_binary(&row),
+                                None => compromise_context_header(),
+                            };
+                            http_response(200, "application/octet-stream", &payload)
+                        }
                     } else if body.contains("FROM compromised_alerts") {
                         http_response(200, "application/octet-stream", &compromised_hits_header())
+                    } else if body.contains("FROM alert_responses") {
+                        if fail_response.load(Ordering::SeqCst) {
+                            http_response(500, "text/plain", b"INJECTED_RESPONSE_QUERY_FAILURE")
+                        } else {
+                            let payload = match response_row.lock().unwrap().clone() {
+                                Some(row) => alert_responses_row_binary(&row),
+                                None => alert_responses_header(),
+                            };
+                            http_response(200, "application/octet-stream", &payload)
+                        }
                     } else if body.contains("SELECT ts, sensor_id, alert_id") {
                         if body.contains("ORDER BY ts DESC, alert_id DESC") {
                             http_response(200, "application/octet-stream", &alert_header())
@@ -430,8 +531,28 @@ impl FakeClickHouse {
         Self {
             url: format!("http://{addr}"),
             alerts,
+            response: response_row,
+            compromise: compromise_row,
+            fail_response,
+            fail_compromise,
             handle,
         }
+    }
+
+    fn set_response(&self, row: FakeResponseRow) {
+        *self.response.lock().unwrap() = Some(row);
+    }
+
+    fn set_compromise(&self, row: FakeCompromiseRow) {
+        *self.compromise.lock().unwrap() = Some(row);
+    }
+
+    fn set_fail_response(&self, fail: bool) {
+        self.fail_response.store(fail, Ordering::SeqCst);
+    }
+
+    fn set_fail_compromise(&self, fail: bool) {
+        self.fail_compromise.store(fail, Ordering::SeqCst);
     }
 
     fn add_alert(&self, alert_id: u64) {
@@ -982,6 +1103,198 @@ async fn analyst_analyze_success_persists_verdict_and_context() {
 }
 
 #[tokio::test]
+async fn analyze_context_includes_sanitized_response_and_compromise() {
+    let ch = FakeClickHouse::start().await;
+    ch.set_response(FakeResponseRow {
+        http_status: 200,
+        content_type: "text/plain".to_owned(),
+        response_length: 8192,
+        excerpt: "uid=0(root)\nAuthorization: Bearer RESP_SECRET\npassword=RESP_PASS".to_owned(),
+        truncated: 1,
+    });
+    ch.set_compromise(FakeCompromiseRow {
+        evidence: "id_root,response,-".to_owned(),
+        evidence_snippet: "uid=0(root)\nAuthorization: Bearer COMP_SECRET".to_owned(),
+    });
+    let ai = FakeAi::start().await;
+    let test = create_app(&ch.url, ai_config(&ai.base_url, 5)).await;
+    let analyst = login(&test.app, "analyst1").await;
+
+    let raw = verdict_content("true_positive", 95, "响应内容命中高危取证特征");
+    ai.push_json(&raw);
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let debug_body = body_text(response).await;
+    assert_eq!(status, StatusCode::OK, "{debug_body}");
+    let body: Value = serde_json::from_str(&debug_body).unwrap();
+    let response_ctx = &body["context"]["response"];
+    assert_eq!(response_ctx["http_status"], 200, "{response_ctx}");
+    assert_eq!(response_ctx["content_type"], "text/plain", "{response_ctx}");
+    assert_eq!(response_ctx["response_length"], 8192, "{response_ctx}");
+    assert_eq!(response_ctx["db_truncated"], true, "{response_ctx}");
+    assert_eq!(response_ctx["context_truncated"], false, "{response_ctx}");
+    let excerpt = response_ctx["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("Authorization: [REDACTED]"), "{excerpt}");
+    assert!(excerpt.contains("password=[REDACTED]"), "{excerpt}");
+    assert!(!excerpt.contains("RESP_SECRET"), "{excerpt}");
+    assert!(!excerpt.contains("RESP_PASS"), "{excerpt}");
+    assert!(!excerpt.contains("]]"), "{excerpt}");
+
+    let compromise = &body["context"]["compromise"];
+    assert_eq!(compromise["host_compromised"], true, "{compromise}");
+    assert_eq!(compromise["evidence"], "id_root,response,-", "{compromise}");
+    let snippet = compromise["evidence_snippet"].as_str().unwrap();
+    assert!(snippet.contains("Authorization: [REDACTED]"), "{snippet}");
+    assert!(!snippet.contains("COMP_SECRET"), "{snippet}");
+    assert_eq!(
+        compromise["evidence_snippet_truncated"], false,
+        "{compromise}"
+    );
+
+    let context_text = body["context"].to_string();
+    assert!(!context_text.contains("RESP_SECRET"), "{context_text}");
+    assert!(!context_text.contains("RESP_PASS"), "{context_text}");
+    assert!(!context_text.contains("COMP_SECRET"), "{context_text}");
+
+    let stored_context: String = sqlx::query_scalar(
+        "SELECT context_json FROM alert_ai_messages WHERE alert_id = '424242' AND kind = 'verdict'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    let stored_value: Value = serde_json::from_str(&stored_context).unwrap();
+    assert_eq!(stored_value, body["context"]);
+
+    let requests = ai.requests();
+    let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+    let data = requests[0].body["messages"][1]["content"].as_str().unwrap();
+    assert!(system.contains("response.excerpt"), "{system}");
+    assert!(system.contains("compromise.evidence_snippet"), "{system}");
+    assert!(data.contains("<alert_context>"), "{data}");
+    for needle in [
+        "\"response\"",
+        "\"compromise\"",
+        "\"http_status\":200",
+        "\"db_truncated\":true",
+        "id_root,response,-",
+        "[REDACTED]",
+        "response_length",
+        "evidence_snippet",
+    ] {
+        assert!(data.contains(needle), "missing {needle:?} in {data}");
+    }
+    assert!(!system.contains("RESP_SECRET"));
+    assert!(!system.contains("COMP_SECRET"));
+    assert!(!data.contains("RESP_SECRET"));
+    assert!(!data.contains("RESP_PASS"));
+    assert!(!data.contains("COMP_SECRET"));
+    assert!(!data.contains("]]"), "{data}");
+}
+
+#[tokio::test]
+async fn analyze_degrades_gracefully_when_response_or_compromise_query_fails() {
+    for (fail_response, fail_compromise) in [(true, false), (false, true), (true, true)] {
+        let ch = FakeClickHouse::start().await;
+        ch.set_response(FakeResponseRow {
+            http_status: 200,
+            content_type: "text/plain".to_owned(),
+            response_length: 1234,
+            excerpt: "Authorization: Bearer DEGRADE_RESP_SECRET".to_owned(),
+            truncated: 0,
+        });
+        ch.set_compromise(FakeCompromiseRow {
+            evidence: "id_root,response,-".to_owned(),
+            evidence_snippet: "Authorization: Bearer DEGRADE_COMP_SECRET".to_owned(),
+        });
+        ch.set_fail_response(fail_response);
+        ch.set_fail_compromise(fail_compromise);
+        let ai = FakeAi::start().await;
+        let test = create_app(&ch.url, ai_config(&ai.base_url, 5)).await;
+        let analyst = login(&test.app, "analyst1").await;
+
+        let raw = verdict_content("uncertain", 60, "证据查询部分失败仍可研判");
+        ai.push_json(&raw);
+        let response = call(
+            &test.app,
+            &analyst,
+            "POST",
+            "/api/v1/alerts/424242/ai/analyze",
+            None,
+        )
+        .await;
+        let status = response.status();
+        let debug_body = body_text(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "fail_response={fail_response} fail_compromise={fail_compromise}: {debug_body}"
+        );
+        let body: Value = serde_json::from_str(&debug_body).unwrap();
+        assert_eq!(body["verdict"]["verdict"], "uncertain");
+        assert_eq!(body["raw"], raw);
+        if fail_response {
+            assert!(
+                body["context"].get("response").is_none(),
+                "failed response lookup must omit response key: {body}"
+            );
+        } else {
+            assert!(
+                body["context"]["response"].is_object(),
+                "successful response lookup must be present: {body}"
+            );
+        }
+        if fail_compromise {
+            assert!(
+                body["context"].get("compromise").is_none(),
+                "failed compromise lookup must omit compromise key: {body}"
+            );
+        } else {
+            assert!(
+                body["context"]["compromise"].is_object(),
+                "successful compromise lookup must be present: {body}"
+            );
+        }
+        let context_text = body["context"].to_string();
+        assert!(!context_text.contains("INJECTED_"), "{context_text}");
+        assert!(!context_text.contains("DEGRADE_RESP_SECRET"));
+        assert!(!context_text.contains("DEGRADE_COMP_SECRET"));
+
+        let stored_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM alert_ai_messages \
+             WHERE alert_id = '424242' AND kind = 'verdict'",
+        )
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(stored_count, 1);
+
+        let requests = ai.requests();
+        assert_eq!(requests.len(), 1);
+        let messages = requests[0].body["messages"].to_string();
+        assert!(messages.contains("<alert_context>"), "{messages}");
+        for forbidden in [
+            "INJECTED_RESPONSE_QUERY_FAILURE",
+            "INJECTED_COMPROMISE_QUERY_FAILURE",
+            "failed to query",
+            "DEGRADE_RESP_SECRET",
+            "DEGRADE_COMP_SECRET",
+        ] {
+            assert!(
+                !messages.contains(forbidden),
+                "leaked {forbidden}: {messages}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn upstream_errors_are_readable_and_hide_secret_and_body() {
     let ch = FakeClickHouse::start().await;
     let ai = FakeAi::start().await;
@@ -1281,7 +1594,7 @@ async fn same_alert_conflict_and_global_concurrency_two() {
         )
         .await
     });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TEST_WAIT_DEADLINE;
     while ai.request_count() == 0 {
         assert!(
             Instant::now() < deadline,
@@ -1357,7 +1670,7 @@ async fn same_alert_conflict_and_global_concurrency_two() {
             .await
         }));
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TEST_WAIT_DEADLINE;
     while ai2.request_count() < 2 {
         assert!(
             Instant::now() < deadline,
@@ -1602,7 +1915,7 @@ async fn cancelled_analyze_records_failure_audit_and_releases_gate() {
         )
         .await
     });
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TEST_WAIT_DEADLINE;
     while ai.request_count() == 0 {
         assert!(Instant::now() < deadline, "analyze never reached upstream");
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1610,7 +1923,7 @@ async fn cancelled_analyze_records_failure_audit_and_releases_gate() {
     handle.abort();
     let _ = handle.await;
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + TEST_WAIT_DEADLINE;
     loop {
         let rows = audit_rows(test.store.pool()).await;
         if rows

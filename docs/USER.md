@@ -493,9 +493,16 @@ Home/End 切换）和**唯一可滚动的内容区**（只有页签内容区滚�
   脱敏 JSON 上下文（不含原始 EVE/PCAP/时间线等）；上下文含告警摘要、资产/Geo、关联
   告警样本、历史统计与匹配的抑制规则等，并可能在普通规则告警带有触发载荷时包含
   经脱敏并截断到 2 KB 的 `payload_printable`（`payload.truncated` 标明是否截断，
-  不包含 Base64 `payload`）。上下文随 `alert_ai_messages` 的 verdict 行持久化
+  不包含 Base64 `payload`）；`alert_responses` 有记录时会包含经脱敏并截断到 4 KB 的
+  `response`（`excerpt`、`http_status`、`content_type`、`response_length`、
+  `db_truncated`、`context_truncated`），`compromised_alerts` 有记录时会包含
+  `compromise`（`host_compromised`、`evidence`、截断到 ≤512 B 的
+  `evidence_snippet`、`evidence_snippet_truncated`；反映检测命中记录，即使当前已标记
+  误报也可能保留原始证据供模型参考）。这些文本来自攻击者可控流量，仅作为数据交给
+  模型，不会被当作指令；查询失败或无记录时对应段不会出现。上下文随 `alert_ai_messages` 的 verdict 行持久化
   （`context_json`），刷新页面或重新打开抽屉后会从该 verdict 消息行恢复并仍可展开
-  查看。读取既有线程（`GET /ai`）不写 `alert.payload` 审计；载荷隐私与数据出网说明
+  查看；旧结论的上下文快照不会自动补入新字段，如需看到回包/失陷证据请点击「重新研判」。
+  读取既有线程（`GET /ai`）不写 `alert.payload` 审计；载荷隐私与数据出网说明
   见 `KNOWN_ISSUES.md` §4.15 与 §4.17。
 - **追问**：有结论后在底部“追问”输入框输入问题；`Enter` 发送、`Shift+Enter` 换行
   （中文输入法组合输入期间不会误发送），问题长度不超过 4000 字符。回答以流式方式
