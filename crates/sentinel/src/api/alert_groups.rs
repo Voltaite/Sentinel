@@ -296,6 +296,10 @@ pub struct AlertGroupStateScope {
     pub proto: Option<String>,
     /// Target asset group (at most 256 bytes).
     pub asset_group: Option<String>,
+    /// `true` keeps only alerts with a persisted host compromise judgement
+    /// whose triage state is not `false_positive`; `false` or omitted means
+    /// no filter (same as `GET /api/v1/alerts`).
+    pub host_compromised: Option<bool>,
     /// Triage filter: `open`, `acknowledged`, `closed`, `false_positive` or
     /// `untriaged` (same semantics as the alert list filter). The global
     /// `alert_state` id set for the filter (matched or excluded rows,
@@ -877,6 +881,7 @@ fn scope_to_filters(
         scope.asset_group.as_deref(),
         Some(MAX_ASSET_GROUP_BYTES),
     )?;
+    let host_compromised = scope.host_compromised.unwrap_or(false);
     let status_filter = scope
         .status
         .as_deref()
@@ -899,6 +904,8 @@ fn scope_to_filters(
         proto,
         asset_group,
         asset_group_condition: None,
+        host_compromised,
+        false_positive_ids: Vec::new(),
     };
     Ok((filters, status_filter))
 }
@@ -1475,6 +1482,7 @@ fn event_bucket_range(bucket: u64) -> Result<(DateTime<Utc>, DateTime<Utc>), Api
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
         ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; empty string matches rows with an empty proto (zero-tuple anomalies); at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group"),
+        ("host_compromised" = Option<bool>, Query, description = "仅看失陷主机：true 时只保留存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）"),
         ("status" = Option<String>, Query, description = "Triage filter applied before grouping: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility; full-text search is not available")
     ),
@@ -1659,6 +1667,7 @@ pub async fn list_alert_groups(
         ("asset" = Option<String>, Query, description = "One asset name or a comma separated list (max 100, each at most 1024 UTF-8 bytes); matches src_asset or dst_asset"),
         ("asset_name" = Option<String>, Query, description = "Single exact asset name (commas are part of the name, never split; at most 1024 bytes); matches src_asset or dst_asset equal to this value"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group"),
+        ("host_compromised" = Option<bool>, Query, description = "仅看失陷主机：true 时只保留存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）"),
         ("status" = Option<String>, Query, description = "Triage filter: open/acknowledged/closed/false_positive, or untriaged. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility")
     ),
@@ -1814,6 +1823,7 @@ pub async fn set_alert_groups_state(
         let assets = load_assets(&state).await?;
         filters.resolve_asset_group(&assets);
     }
+    filters.resolve_host_compromised(&state).await?;
     let explicit_assignee = match body.assignee_id {
         None => None,
         Some(raw) => {
@@ -2196,6 +2206,7 @@ mod tests {
             "dst_port": 443,
             "proto": " TCP ",
             "asset_group": "dmz",
+            "host_compromised": true,
             "status": "acknowledged",
             "q": "ignored"
         }))
@@ -2208,6 +2219,7 @@ mod tests {
         assert_eq!(filters.dst_port, Some(443));
         assert_eq!(filters.proto.as_deref(), Some("TCP"));
         assert_eq!(filters.asset_group.as_deref(), Some("dmz"));
+        assert!(filters.host_compromised);
 
         let cases = [
             (serde_json::json!({"from": "nope"}), "from"),

@@ -75,7 +75,7 @@ describe('alert filter URL serialization', () => {
 				'&asset_name=web%2Cdb' +
 				'&src_ip=%3A%3Affff%3A10.0.0.5&dst_ip=2001%3A0DB8%3A%3A1' +
 				'&cidr=10.1.2.3%2F16&dst_port=0443' +
-				'&proto=TCP&asset_group=core'
+				'&proto=TCP&asset_group=core&host_compromised=TRUE'
 		);
 		expect(filters).toEqual({
 			q: 'ssh',
@@ -93,6 +93,7 @@ describe('alert filter URL serialization', () => {
 			dst_port: '443',
 			proto: 'TCP',
 			asset_group: 'core',
+			host_compromised: true,
 			status: ''
 		});
 	});
@@ -123,6 +124,7 @@ describe('alert filter URL serialization', () => {
 			dst_port: '443',
 			proto: 'TCP',
 			asset_group: 'core',
+			host_compromised: true,
 			status: 'acknowledged'
 		};
 		const parsed = parseAlertFilters(serializeAlertFilters(original).toString());
@@ -142,7 +144,8 @@ describe('alert filter URL serialization', () => {
 			cidr: ' 10.1.2.3/16 ',
 			dst_port: '0443',
 			proto: ' TCP ',
-			asset_group: ' core '
+			asset_group: ' core ',
+			host_compromised: true
 		};
 		expect(buildAlertListQuery(filters)).toEqual({
 			q: 'dns',
@@ -154,8 +157,30 @@ describe('alert filter URL serialization', () => {
 			cidr: '10.1.0.0/16',
 			dst_port: '443',
 			proto: 'TCP',
-			asset_group: 'core'
+			asset_group: 'core',
+			host_compromised: true
 		});
+		// Only `true` is serialized; false/absent is omitted.
+		expect(serializeAlertFilters(emptyAlertFilters()).get('host_compromised')).toBeNull();
+		expect(
+			serializeAlertFilters({ ...emptyAlertFilters(), host_compromised: false }).get(
+				'host_compromised'
+			)
+		).toBeNull();
+		expect(
+			serializeAlertFilters({ ...emptyAlertFilters(), host_compromised: true }).get(
+				'host_compromised'
+			)
+		).toBe('true');
+		expect(buildAlertListQuery({ ...emptyAlertFilters(), host_compromised: false })).toEqual({});
+		expect(parseAlertFilters('host_compromised=false').host_compromised).toBe(false);
+		expect(parseAlertFilters('host_compromised=true').host_compromised).toBe(true);
+		expect(parseAlertFilters('host_compromised=bogus').host_compromised).toBe(false);
+		expect(normalizeAlertFilters({ ...emptyAlertFilters(), host_compromised: true }).host_compromised).toBe(true);
+		expect(hasActiveFilters({ ...emptyAlertFilters(), host_compromised: true })).toBe(true);
+		expect(activeFilterCount({ ...emptyAlertFilters(), host_compromised: true })).toBe(1);
+		expect(filtersEqual({ ...emptyAlertFilters(), host_compromised: false }, emptyAlertFilters())).toBe(true);
+		expect(filtersEqual({ ...emptyAlertFilters(), host_compromised: true }, emptyAlertFilters())).toBe(false);
 		// Port 0 is a valid dest_port value (unset/missing in ingest), not empty.
 		expect(buildAlertListQuery({ ...emptyAlertFilters(), dst_port: '0' })).toEqual({
 			dst_port: '0'
@@ -350,6 +375,10 @@ describe('alert filter validation', () => {
 		expect(validateAlertQueryString('dst_ip=')).toBe('目标 IP 不能为空');
 		expect(validateAlertQueryString('dst_port=')).toBe('目的端口不能为空');
 		expect(validateAlertQueryString('asset_group=%20')).toBe('资产组筛选不能为空');
+		expect(validateAlertQueryString('host_compromised=true')).toBeNull();
+		expect(validateAlertQueryString('host_compromised=FALSE')).toBeNull();
+		expect(validateAlertQueryString('host_compromised=yes')).toBe('仅看失陷主机取值无效');
+		expect(validateAlertQueryString('host_compromised=')).toBe('仅看失陷主机取值无效');
 	});
 
 	it('rejects invalid signature id lists', () => {
@@ -473,6 +502,16 @@ describe('SSE alert filtering', () => {
 
 	it('ignores q exactly like the backend (full-text search is not implemented)', () => {
 		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), q: 'nothing' })).toBe(true);
+	});
+
+	it('treats SSE alerts as matching when host_compromised is enabled (server unenriched)', () => {
+		const unenriched = makeAlert({ host_compromised: false });
+		expect(matchesAlertFilters(unenriched, { ...emptyAlertFilters(), host_compromised: true })).toBe(
+			true
+		);
+		expect(matchesAlertFilters(alert, { ...emptyAlertFilters(), host_compromised: false })).toBe(
+			true
+		);
 	});
 
 	it('matches triage status filters with open including untriaged rows', () => {

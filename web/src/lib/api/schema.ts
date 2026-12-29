@@ -1985,6 +1985,12 @@ export interface components {
             /** @description Inclusive lower bound on `ts`, RFC 3339. */
             from?: string | null;
             /**
+             * @description `true` keeps only alerts with a persisted host compromise judgement
+             *     whose triage state is not `false_positive`; `false` or omitted means
+             *     no filter (same as `GET /api/v1/alerts`).
+             */
+            host_compromised?: boolean | null;
+            /**
              * @description Exact, case-sensitive transport protocol (e.g. `TCP` or `UDP`), at
              *     most 64 UTF-8 bytes.
              */
@@ -7231,6 +7237,8 @@ export interface operations {
                 proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
                 asset_group?: string;
+                /** @description 仅看失陷主机：true 时只返回存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised） */
+                host_compromised?: boolean;
                 /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. Large state sets use a bounded scan: a page may contain fewer than `limit` rows (including empty `items`) with a non-null `next_cursor`; clients must follow `next_cursor` until it is null */
                 status?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility; full-text search is not available */
@@ -7400,6 +7408,8 @@ export interface operations {
                 proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group */
                 asset_group?: string;
+                /** @description 仅看失陷主机：true 时只保留存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised） */
+                host_compromised?: boolean;
                 /** @description Triage filter applied before grouping: open/acknowledged/closed/false_positive, or untriaged. `open` includes alerts with no alert_state row (the implicit default); `untriaged` matches only alerts with no row. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing */
                 status?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility; full-text search is not available */
@@ -7500,6 +7510,8 @@ export interface operations {
                 asset_name?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group */
                 asset_group?: string;
+                /** @description 仅看失陷主机：true 时只保留存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised） */
+                host_compromised?: boolean;
                 /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. The global alert_state id set for the filter (matched or excluded rows, independent of from/to and other filters) is capped at 1000; a larger set returns 400 field=status without writing */
                 status?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility */
@@ -7667,6 +7679,8 @@ export interface operations {
                 proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes) */
                 asset_group?: string;
+                /** @description 仅看失陷主机：true 时只统计存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised） */
+                host_compromised?: boolean;
                 /** @description Triage filter: open/acknowledged/closed/false_positive, or untriaged. Small state sets (<=1000 matching/excluded ids) use parameterized IN/NOT IN in the ClickHouse aggregate within the requested window; larger sets scan alerts in the requested window in keyset batches (max 100000 rows) and aggregate in Rust. Without a status filter ClickHouse aggregates directly */
                 status?: string;
                 /** @description Not implemented: accepted and ignored for client compatibility */
@@ -9723,6 +9737,8 @@ export interface operations {
                 proto?: string;
                 /** @description Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback) */
                 asset_group?: string;
+                /** @description 仅看失陷主机：true 时只统计存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised） */
+                host_compromised?: boolean;
                 /** @description Not implemented: accepted and ignored for client compatibility */
                 q?: string;
             };

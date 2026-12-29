@@ -67,6 +67,12 @@ describe('describeAlertFilterChips', () => {
 		expect(chips).toEqual([{ key: 'status', label: '处置状态', value: '未处置' }]);
 	});
 
+	it('does not render a host_compromised chip (dashboard drops the parameter)', () => {
+		expect(
+			describeAlertFilterChips({ ...emptyAlertFilters(), host_compromised: true })
+		).toEqual([]);
+	});
+
 	it('omits empty filters and uses open-ended range labels', () => {
 		expect(describeAlertFilterChips(emptyAlertFilters())).toEqual([]);
 		const fromOnly = describeAlertFilterChips({

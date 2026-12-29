@@ -72,16 +72,24 @@ JSON/EVE 换行与缩进），原始接口与导出数据不变。
 
 ### 2.1 筛选与列表
 
-- 筛选栏共 15 个参数：时间预设（1h/24h/7d/30d）与自定义开始/结束时间（时间
+- 筛选栏共 16 个参数：时间预设（1h/24h/7d/30d）与自定义开始/结束时间（时间
   输入框按北京时间（UTC+8）解释；写入 URL/发给后端的 `from`/`to` 为带时区的
   RFC 3339，非法日期会被拒绝）、`severity` 1–4 切换、`event_type`（可逗号分隔
   多选）、`sensor_id`、`asset`（源或目标资产名，可逗号分隔）、`asset_name`
   （单值精确资产名，不拆逗号，匹配 `src_asset`/`dst_asset` 完全相等）、
   `signature_id`（可逗号分隔）、`src_ip`、`dst_ip`、`dst_port`（0–65535）、
   `proto`（传输协议，区分大小写，去掉首尾空白后非空且 ≤64 字节，如 `TCP`/
-  `UDP`）、`asset_group`、`status` 与 `q`（共 15 个：`q`、`from`、`to`、
+  `UDP`）、`asset_group`、`host_compromised`（「仅看失陷主机」复选框；只接受
+  `true`/`false`，忽略首尾空白与大小写，`true` 时只保留存在主机失陷判定且当前
+  处置状态不为 `false_positive` 的告警，`false` 或缺省不加过滤；非法值返回 400
+  `field=host_compromised`；复选框悬停说明「仅显示关联流内容（请求或响应）命中
+  高危内容的告警，误报不计」）、`status` 与 `q`（共 16 个：`q`、`from`、`to`、
   `sensor_id`、`signature_id`、`severity`、`event_type`、`asset`、`asset_name`、
-  `src_ip`、`dst_ip`、`dst_port`、`proto`、`asset_group`、`status`）。
+  `src_ip`、`dst_ip`、`dst_port`、`proto`、`asset_group`、`host_compromised`、
+  `status`）。`host_compromised` 同样适用于 `/alerts/groups`、
+  `/alerts/groups/events`（含批量处置 scope）与 `/alerts/timeseries`，过滤在
+  分组/聚合/分页之前执行；`/dashboard` 保留参数解析但不提供独立筛选视图，
+  前端构造 `/dashboard` 请求时会剔除该参数。
   `proto` 同时适用于 `/alerts`、`/alerts/timeseries` 与 `/dashboard`（含总览
   筛选视图）。事件类型枚举新增「远程访问」（`remote_access`）：`ET REMOTE_ACCESS `
   签名与带 `RemoteAccessTool` tag 的告警归入该类型（界面显示「远程访问」）。
@@ -576,8 +584,11 @@ Home/End 切换）和**唯一可滚动的内容区**（只有页签内容区滚�
   主机」卡（高危告警右侧、红色 accent）数字为当前窗口内成立失陷判定涉及的资产
   去重数（失陷判定要求告警关联流实际内容命中高危内容，如系统凭据、私钥、数据库
   连接串等；误报不计；0 显示 0；窗口内无告警时副文案为「窗口内无告警」，否则为
-  「响应命中高危内容 · 资产去重」）；卡片不可点击，不进入筛选，也不提供手动标记/
-  解除。宽屏（≥1440）五卡一排，
+  「响应命中高危内容 · 资产去重」）；卡片可点击（悬停高亮），点击跳到 `/alerts`
+  并自动勾选「仅看失陷主机」、带上与卡片一致的 `from`/`to` 窗口（总览模式从空
+  筛选开始；筛选工作台模式保留当前筛选并叠加 `host_compromised=true`），按
+  `host_compromised=true` 过滤后以服务端结果为准；不提供手动标记/解除。宽屏
+  （≥1440）五卡一排，
   `md`（768px）至 1439px 两列换行，`md`（768px）以下单列。
 - **告警趋势**：按级别（高危/中危/低危/信息）堆叠柱，1 小时窗口用 5 分钟桶、
   24 小时用 1 小时桶、7 天用 1 天桶；桶按 epoch 对齐，首桶可能是部分桶并取窗口
@@ -657,6 +668,7 @@ Home/End 切换）和**唯一可滚动的内容区**（只有页签内容区滚�
 - 筛选视图沿用 `GET /api/v1/dashboard` 与旧 `/dashboard` 契约，只展示可筛选的告警
   模块（KPI 五卡、Sankey、趋势、事件类型、Top 来源/目标、最近事件）以及规则/传感器；
   其中「已失陷主机」卡跟随当前筛选条件与有效窗口计数（响应命中高危内容、资产去重、
+  可点击跳到 `/alerts` 并叠加 `host_compromised=true` 与当前筛选/有效窗口、
   误报不计）。流量、
   应用层、Top 目的端口与最近告警只在无筛选的总览中显示（条内有一行说明，清除筛选
   即回到总览）。切换窗口/筛选失败会清空旧数据进入错误/骨架，仅同窗口刷新失败保留
@@ -665,7 +677,10 @@ Home/End 切换）和**唯一可滚动的内容区**（只有页签内容区滚�
   `signature_id`、`severity`、`event_type`、`asset`、`asset_name`、`src_ip`、
   `dst_ip`、`dst_port`、`proto`、`asset_group`、`status`，共 15 个）的
   `/dashboard?...` 分享链接仍直接打开筛选视图；非法参数显示「筛选条件无效」错误
-  与「清除筛选并重试」。
+  与「清除筛选并重试」。`host_compromised` 不属于这 15 个 dashboard 筛选参数：
+  `/dashboard` 解析阶段会丢弃它（不打开筛选视图、不进入筛选条/chip），仅原始
+  非法值仍会触发参数校验提示；告警页的「仅看失陷主机」从卡片跳转或 `/alerts`
+  URL 生效。
 - 筛选视图的最近事件行点击同样携带当前筛选、有效窗口与 `alert_id` 跳转
   `/alerts` 并打开对应详情抽屉。
 

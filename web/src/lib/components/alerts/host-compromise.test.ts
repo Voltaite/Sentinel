@@ -27,7 +27,7 @@ describe('host compromise UI contracts', () => {
 		['OverviewKpi', overviewKpi, 'alerts.compromised_hosts'],
 		['DashboardWorkbench', dashboardWorkbench, 'workbench.compromised_hosts']
 	] as const) {
-		it(`${label} renders the fifth compromised-hosts card after high alerts`, () => {
+		it(`${label} renders the fifth compromised-hosts card as a link after high alerts`, () => {
 			expect(source).toContain('wide:grid-cols-5');
 			expect(source).toContain('已失陷主机');
 			expect(source).toContain(value);
@@ -43,7 +43,11 @@ describe('host compromise UI contracts', () => {
 			expect(progressIndex).toBeGreaterThan(compromisedIndex);
 			const cardStart = source.lastIndexOf('<div', compromisedIndex);
 			const cardEnd = source.indexOf('处置进度', compromisedIndex);
-			expect(source.slice(cardStart, cardEnd)).not.toContain('<a');
+			const card = source.slice(cardStart, cardEnd);
+			expect(card).toContain('<a');
+			expect(card).toContain('href={compromisedHref}');
+			expect(card).toContain('hover:bg-sunken');
+			expect(source).toContain('compromisedHref');
 		});
 	}
 

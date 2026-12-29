@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
 import { alertGroupRow, loginAs, waitForAlertRow } from '../flows';
-import { HIGH_ALERT, RELATED_ALERT } from '../seed-data';
+import { DNS_ALERT, HIGH_ALERT, RELATED_ALERT } from '../seed-data';
 import { readState } from '../state';
 
 async function expectCompromisedCard(card: Locator): Promise<void> {
@@ -9,7 +9,10 @@ async function expectCompromisedCard(card: Locator): Promise<void> {
 	await expect(card.getByText('已失陷主机', { exact: true })).toBeVisible();
 	await expect(card.locator('p.font-mono')).toHaveText('1');
 	await expect(card).toContainText('响应命中高危内容 · 资产去重');
-	await expect(card.locator('a')).toHaveCount(0);
+	const link = card.locator('a');
+	await expect(link).toHaveCount(1);
+	await expect(link).toHaveAttribute('href', /host_compromised=true/);
+	await expect(link).toHaveAttribute('title', '查看失陷主机相关告警');
 }
 
 async function expandAllGroupEvents(page: Page, groupRow: Locator): Promise<Locator> {
@@ -118,4 +121,84 @@ test('host compromise KPI card, alert badges and drawer banner', async ({ page }
 	await expect(narrowRow.getByTestId('alert-group-mobile-host-compromised')).toHaveText(
 		'主机已失陷'
 	);
+});
+
+test('compromised KPI card links to the host_compromised alert filter', async ({ page }) => {
+	test.setTimeout(180_000);
+	const state = readState();
+	const base = state.auth.url;
+	await loginAs(page, base, state.admin.username, state.admin.password);
+
+	// Overview card: carries the API window and host_compromised=true.
+	await page.goto(`${base}/dashboard`);
+	await expect(page.getByRole('heading', { name: '总览', exact: true })).toBeVisible();
+	const overviewLink = page.getByTestId('overview-compromised-link');
+	await expect(overviewLink).toHaveAttribute(
+		'href',
+		/^\/alerts\?.*host_compromised=true.*from=.*to=/
+	);
+
+	// Clicking navigates to /alerts with the filter checked and only groups
+	// containing compromised alerts returned by the server.
+	const groupsResponse = page.waitForResponse((res) => {
+		const url = new URL(res.url());
+		return (
+			url.pathname === '/api/v1/alerts/groups' &&
+			url.searchParams.get('host_compromised') === 'true'
+		);
+	});
+	await overviewLink.click();
+	await expect(page).toHaveURL(/\/alerts\?.*host_compromised=true/);
+	await expect(page.getByRole('heading', { name: '告警处置' })).toBeVisible();
+	const checkbox = page.getByTestId('filter-host-compromised');
+	await expect(checkbox).toBeChecked();
+	const groups = await groupsResponse;
+	expect(groups.status()).toBe(200);
+	const body = (await groups.json()) as { items?: Array<{ host_compromised?: boolean }> };
+	expect(body.items?.length ?? 0).toBeGreaterThan(0);
+	expect(body.items?.every((item) => item.host_compromised === true)).toBe(true);
+	await waitForAlertRow(page, HIGH_ALERT.signatureZh);
+	await expect(alertGroupRow(page, DNS_ALERT.signatureZh)).toHaveCount(0);
+
+	// Unchecking the filter restores the unfiltered groups list.
+	const unfilteredGroups = page.waitForResponse((res) => {
+		const url = new URL(res.url());
+		return url.pathname === '/api/v1/alerts/groups' && !url.searchParams.has('host_compromised');
+	});
+	await checkbox.uncheck();
+	expect((await unfilteredGroups).status()).toBe(200);
+	await waitForAlertRow(page, DNS_ALERT.signatureZh);
+	await expect(page).not.toHaveURL(/host_compromised=true/);
+
+	// Filtered workbench card: keeps the active filters and effective window.
+	const filteredResponse = page.waitForResponse((res) => {
+		const url = new URL(res.url());
+		return (
+			url.pathname === '/api/v1/dashboard' &&
+			url.searchParams.get('event_type') === HIGH_ALERT.eventType
+		);
+	});
+	await page.goto(
+		`${base}/dashboard?event_type=${encodeURIComponent(HIGH_ALERT.eventType)}`
+	);
+	expect((await filteredResponse).status()).toBe(200);
+	const workbenchLink = page.getByTestId('workbench-compromised-link');
+	const workbenchHref = await workbenchLink.getAttribute('href');
+	expect(workbenchHref).toContain('host_compromised=true');
+	expect(workbenchHref).toContain(`event_type=${HIGH_ALERT.eventType}`);
+	expect(workbenchHref).toContain('from=');
+	expect(workbenchHref).toContain('to=');
+	const scopedGroups = page.waitForResponse((res) => {
+		const url = new URL(res.url());
+		return (
+			url.pathname === '/api/v1/alerts/groups' &&
+			url.searchParams.get('host_compromised') === 'true' &&
+			url.searchParams.get('event_type') === HIGH_ALERT.eventType
+		);
+	});
+	await workbenchLink.click();
+	await expect(page).toHaveURL(/\/alerts\?.*host_compromised=true/);
+	await expect(page).toHaveURL(/event_type=network_attack/);
+	await expect(page.getByTestId('filter-host-compromised')).toBeChecked();
+	expect((await scopedGroups).status()).toBe(200);
 });

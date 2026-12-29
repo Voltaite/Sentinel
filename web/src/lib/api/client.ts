@@ -532,6 +532,8 @@ export interface AlertFilterQuery {
 	proto?: string;
 	/** Target asset group, non-empty, at most 256 UTF-8 bytes. */
 	asset_group?: string;
+	/** 仅看失陷主机：true 时只返回存在主机失陷判定且不为 false_positive 的告警。 */
+	host_compromised?: boolean;
 	/** Triage status filter: open, acknowledged, closed, false_positive or untriaged. */
 	status?: string;
 	/** Accepted and ignored by the backend; full-text search is not implemented. */
@@ -573,6 +575,7 @@ export interface ListAlertGroupEventsOptions {
 	asset?: string;
 	asset_name?: string;
 	asset_group?: string;
+	host_compromised?: boolean;
 	status?: string;
 	/** Accepted and ignored by the backend; full-text search is not implemented. */
 	q?: string;

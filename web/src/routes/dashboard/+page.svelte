@@ -161,6 +161,22 @@
 		}
 		return alertsBase;
 	});
+	let compromisedOverviewHref = $derived.by(() => {
+		if (!overview) return alertsBase;
+		const search = dashboardAlertsSearch(
+			{ ...emptyAlertFilters(), host_compromised: true },
+			overview.window
+		);
+		return `${alertsBase}${search ? `?${search}` : ''}`;
+	});
+	let compromisedWorkbenchHref = $derived.by(() => {
+		if (!dashboard) return alertsBase;
+		const search = dashboardAlertsSearch(
+			{ ...cloneAlertFilters(filters), host_compromised: true },
+			dashboard.window
+		);
+		return `${alertsBase}${search ? `?${search}` : ''}`;
+	});
 
 	function loadRules(): void {
 		const current = nextRequestTicket(rulesRequestId);
@@ -577,7 +593,7 @@
 				<span class="border-l border-line px-2.5 last:pr-0">时间均为北京时间（UTC+8）</span>
 			</div>
 
-			<DashboardWorkbench workbench={dashboard.workbench} />
+			<DashboardWorkbench workbench={dashboard.workbench} compromisedHref={compromisedWorkbenchHref} />
 
 			<DashboardSankey
 				data={dashboard.sankey}
@@ -668,7 +684,7 @@
 			</div>
 		{/if}
 
-		<OverviewKpi alerts={overview.alerts} />
+		<OverviewKpi alerts={overview.alerts} compromisedHref={compromisedOverviewHref} />
 
 		<div class="grid grid-cols-1 gap-3 lg:grid-cols-12">
 			<div class="min-w-0 lg:col-span-8">

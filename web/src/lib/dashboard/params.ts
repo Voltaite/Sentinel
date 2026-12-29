@@ -47,12 +47,14 @@ export const DASHBOARD_TIME_PRESETS: DashboardTimePreset[] = [
 ];
 
 /**
- * The dashboard accepts exactly the same filter parameters as `/alerts`.
- * These wrappers keep that contract in one place so the two screens cannot
- * drift apart.
+ * The dashboard shares the `/alerts` filter parsing and validation, but drops
+ * `host_compromised`: it is an alerts-only filter (card links into `/alerts`),
+ * and the dashboard UI has no filter view/chip for it. Dropping it here keeps
+ * chart clicks and "view alerts" links from leaking the parameter (raw invalid
+ * values are still rejected by `validateDashboardQueryString`).
  */
 export function parseDashboardFilters(input: URLSearchParams | string): AlertFilters {
-	return parseAlertFilters(input);
+	return { ...parseAlertFilters(input), host_compromised: false };
 }
 
 export function serializeDashboardFilters(filters: AlertFilters): URLSearchParams {
@@ -67,6 +69,7 @@ export function serializeDashboardFilters(filters: AlertFilters): URLSearchParam
 export function buildDashboardQuery(filters: AlertFilters): AlertFilterQuery {
 	const query = buildAlertListQuery(filters);
 	delete query.status;
+	delete query.host_compromised;
 	return query;
 }
 

@@ -65,6 +65,7 @@ describe('dashboard filter parameter reuse', () => {
 			dst_port: '443',
 			proto: 'TCP',
 			asset_group: 'dmz',
+			host_compromised: false,
 			status: ''
 		});
 	});
@@ -87,11 +88,13 @@ describe('dashboard filter parameter reuse', () => {
 			sensor_id: 'sensor-a',
 			dst_port: '443',
 			proto: 'TCP',
+			host_compromised: true,
 			status: 'acknowledged'
 		};
 		const query = buildDashboardQuery(filters);
 		expect(query).toMatchObject({ sensor_id: 'sensor-a', dst_port: '443', proto: 'TCP' });
 		expect(query).not.toHaveProperty('status');
+		expect(query).not.toHaveProperty('host_compromised');
 	});
 
 	it('builds the GET /api/v1/dashboard query with the same fields as alerts', () => {
@@ -142,6 +145,42 @@ describe('dashboard filter parameter reuse', () => {
 		expect(DASHBOARD_TIME_PRESETS.map((preset) => preset.hours)).toEqual([1, 24, 168, 720]);
 		const now = Date.parse('2026-12-16T12:00:00Z');
 		expect(presetFrom(24, now)).toBe('2026-12-15T12:00:00.000Z');
+	});
+
+	it('drops host_compromised from dashboard state while still validating raw values', () => {
+		expect(validateDashboardQueryString('host_compromised=true')).toBeNull();
+		expect(validateDashboardQueryString('host_compromised=yes')).toBe('仅看失陷主机取值无效');
+		const state = parseDashboardSearch('host_compromised=true');
+		expect(state.mode).toBe('overview');
+		expect(state.filters.host_compromised).toBe(false);
+		expect(serializeDashboardSearch(state.filters, '24h').toString()).toBe('');
+		expect(parseDashboardFilters('host_compromised=true').host_compromised).toBe(false);
+		expect(parseDashboardFilters('host_compromised=true&event_type=scan_probe')).toMatchObject({
+			event_type: 'scan_probe',
+			host_compromised: false
+		});
+		expect(
+			serializeDashboardSearch(
+				parseDashboardFilters('host_compromised=true&event_type=scan_probe'),
+				'24h'
+			).toString()
+		).toBe('event_type=scan_probe');
+		const sync = decideDashboardUrlSync({
+			search: 'host_compromised=true',
+			currentFilters: emptyAlertFilters(),
+			urlInitialized: true
+		});
+		expect(sync.validationError).toBeNull();
+		expect(sync.filtersChanged).toBe(false);
+		expect(sync.filters.host_compromised).toBe(false);
+		expect(sync.action).toBe('noop');
+		const invalid = decideDashboardUrlSync({
+			search: 'host_compromised=yes',
+			currentFilters: emptyAlertFilters(),
+			urlInitialized: true
+		});
+		expect(invalid.action).toBe('invalid');
+		expect(invalid.validationError).toBe('仅看失陷主机取值无效');
 	});
 
 	it('reports invalid raw URL tokens even when normalized filters are unchanged', () => {
@@ -223,7 +262,12 @@ describe('dashboard click filters and alert links', () => {
 	});
 
 	it('builds alerts query strings with the effective window and optional alert_id', () => {
-		const filters = { ...emptyAlertFilters(), event_type: 'scan_probe', sensor_id: 's-1' };
+		const filters = {
+			...emptyAlertFilters(),
+			event_type: 'scan_probe',
+			sensor_id: 's-1',
+			host_compromised: true
+		};
 		const window = {
 			from: '2026-12-15T00:00:00Z',
 			to: '2026-12-16T00:00:00Z'
@@ -235,9 +279,11 @@ describe('dashboard click filters and alert links', () => {
 		expect(params.get('from')).toBe('2026-12-15T00:00:00Z');
 		expect(params.get('to')).toBe('2026-12-16T00:00:00Z');
 		expect(params.get('alert_id')).toBe('1234567890123456789');
+		expect(params.get('host_compromised')).toBe('true');
 
 		const noFocus = new URLSearchParams(dashboardAlertsSearch(filters, window));
 		expect(noFocus.get('alert_id')).toBeNull();
+		expect(noFocus.get('host_compromised')).toBe('true');
 		expect(noFocus.get('from')).toBe('2026-12-15T00:00:00Z');
 	});
 

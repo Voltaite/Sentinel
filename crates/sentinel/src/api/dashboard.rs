@@ -389,6 +389,7 @@ struct StateTypeRow {
         ("dst_port" = Option<u16>, Query, description = "Exact destination port, 0-65535 (0 is the unset/missing port value)", minimum = 0, maximum = 65535),
         ("proto" = Option<String>, Query, description = "Exact, case-sensitive transport protocol, e.g. TCP or UDP; at most 64 UTF-8 bytes"),
         ("asset_group" = Option<String>, Query, description = "Target asset group (non-empty, at most 256 bytes); matches alerts whose destination asset belongs to the group (current assets networks/names, with stored dst_asset group fallback)"),
+        ("host_compromised" = Option<bool>, Query, description = "仅看失陷主机：true 时只统计存在主机失陷判定且当前处置状态不为 false_positive 的告警；false 或缺省不加过滤；取值忽略首尾空白与大小写，非法值返回 400（field=host_compromised）"),
         ("q" = Option<String>, Query, description = "Not implemented: accepted and ignored for client compatibility")
     ),
     responses(
@@ -435,6 +436,7 @@ async fn run_dashboard(
     if effective_filters.asset_group.is_some() {
         effective_filters.resolve_asset_group(&assets.assets);
     }
+    effective_filters.resolve_host_compromised(state).await?;
     let mut conditions: Vec<String> = Vec::new();
     let mut binds: Vec<Bind> = Vec::new();
     effective_filters.push(&mut conditions, &mut binds);

@@ -1784,7 +1784,14 @@ mod tests {
             let params = doc["paths"][path]["get"]["parameters"]
                 .as_array()
                 .expect("parameters");
-            for name in ["src_ip", "dst_ip", "dst_port", "proto", "asset_group"] {
+            for name in [
+                "src_ip",
+                "dst_ip",
+                "dst_port",
+                "proto",
+                "asset_group",
+                "host_compromised",
+            ] {
                 assert!(
                     params.iter().any(|parameter| parameter["name"] == name),
                     "{path} missing {name}"
@@ -1797,6 +1804,11 @@ mod tests {
             assert_eq!(dst_port["schema"]["type"], "integer");
             assert_eq!(dst_port["schema"]["minimum"], 0);
             assert_eq!(dst_port["schema"]["maximum"], 65535);
+            let host_compromised = params
+                .iter()
+                .find(|parameter| parameter["name"] == "host_compromised")
+                .expect("host_compromised parameter");
+            assert_eq!(host_compromised["schema"]["type"], "boolean");
         }
         for path in [
             "/api/v1/alerts",
@@ -2002,6 +2014,10 @@ mod tests {
             );
         }
         assert_eq!(group_props["triage_counts"]["type"], "object");
+        let scope_props = doc["components"]["schemas"]["AlertGroupStateScope"]["properties"]
+            .as_object()
+            .expect("AlertGroupStateScope properties");
+        assert!(scope_props.contains_key("host_compromised"));
         let rule_props = doc["components"]["schemas"]["AlertGroupRule"]["properties"]
             .as_object()
             .expect("AlertGroupRule properties");

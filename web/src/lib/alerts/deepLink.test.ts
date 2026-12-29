@@ -95,6 +95,55 @@ describe('decideAlertUrlSync', () => {
 		}
 	});
 
+	it('syncs host_compromised true/false changes and rejects invalid raw values', () => {
+		const base = emptyAlertFilters();
+		const enabled = decideAlertUrlSync({
+			search: 'host_compromised=true',
+			currentFilters: base,
+			urlInitialized: true,
+			lastFocusKey: null
+		});
+		expect(enabled.action).toBe('reload');
+		expect(enabled.validationError).toBeNull();
+		expect(enabled.filters.host_compromised).toBe(true);
+
+		const noop = decideAlertUrlSync({
+			search: 'host_compromised=TRUE',
+			currentFilters: enabled.filters,
+			urlInitialized: true,
+			lastFocusKey: null
+		});
+		expect(noop.action).toBe('noop');
+		expect(noop.filters.host_compromised).toBe(true);
+
+		const cleared = decideAlertUrlSync({
+			search: '',
+			currentFilters: enabled.filters,
+			urlInitialized: true,
+			lastFocusKey: null
+		});
+		expect(cleared.action).toBe('reload');
+		expect(cleared.filters.host_compromised).toBe(false);
+
+		const disabled = decideAlertUrlSync({
+			search: 'host_compromised=false',
+			currentFilters: enabled.filters,
+			urlInitialized: true,
+			lastFocusKey: null
+		});
+		expect(disabled.action).toBe('reload');
+		expect(disabled.filters.host_compromised).toBe(false);
+
+		const invalid = decideAlertUrlSync({
+			search: 'host_compromised=maybe',
+			currentFilters: base,
+			urlInitialized: true,
+			lastFocusKey: null
+		});
+		expect(invalid.action).toBe('invalid');
+		expect(invalid.validationError).toBe('仅看失陷主机取值无效');
+	});
+
 	it('handles alert_id add, change and clear even when normalized filters are equal', () => {
 		const added = decideAlertUrlSync({
 			search: 'severity=1&alert_id=123',

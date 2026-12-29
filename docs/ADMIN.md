@@ -1581,6 +1581,21 @@ max_output_tokens = 1024 # 64..=8192
   （`triage_truncated=true` 同提示），极少数更早的误报可能仍被计入/标记；告警列表/
   详情/关联的 `host_compromised` 以页面合并后的 `triage_status` 精确排除
   `false_positive`；SSE 新告警默认 `false`。
+- **`host_compromised` 筛选与 5000 条截断**：告警列表/时序/分组/分组事件与批量
+  处置 scope 的 `host_compromised=true` 在 ClickHouse 侧用
+  `(sensor_id, alert_id) IN (SELECT DISTINCT ... FROM compromised_alerts WHERE ...
+  AND toString(alert_id) NOT IN (误报 ids))` 下推，筛选先于分页/分组/聚合；误报 id
+  取自与总览/分组统计相同的 `load_non_open_states` 最近 5000 条非 `open` 截断口径，
+  不精确加载全部误报。列表项展示的 `host_compromised` 按当页精确 `triage_status`
+  排除 `false_positive`，因此当非 `open` 状态超过 5000 条时，更早的误报可能未被
+  筛选排除而出现在 `host_compromised=true` 结果中（该项显示 `host_compromised=false`），
+  两者在边界上可能不一致。仅总览/筛选工作台（及资产画像抽屉）在
+  `triage_truncated=true` 时有 5000 条截断提示；`/api/v1/alerts` 与
+  `/api/v1/alerts/groups` 响应不返回该标志，告警页开启 `host_compromised=true`
+  筛选且非 `open` 状态超限时，可能静默包含更早的误报。
+  前端 `/dashboard` 不提供该筛选视图/窄条，解析时丢弃该参数（仅告警页/卡片跳转
+  使用）；SSE 新告警未富化，筛选开启时「N 条新告警」横幅按乐观匹配近似计入，
+  刷新后以服务端结果为准。
 - **升级清空旧判定**：迁移 0005 不回填也不删除旧行；旧口径写入的行 `evidence` 为空，
   且滚动窗口与启动补扫中的旧行都会让新任务把对应告警当作已有命中而跳过该告警的
   命中写入（不会补写新证据、旧标记继续展示）。
