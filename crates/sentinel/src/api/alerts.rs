@@ -210,8 +210,9 @@ pub struct AlertItem {
     /// table has a record for this alert.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow_summary: Option<FlowSummary>,
-    /// True when this alert's linked flow (`same sensor_id` and `flow_id`) was
-    /// `established` or `closed` and at least one end matches an asset, and the
+    /// True when the actual content of this alert's linked flow (`same
+    /// sensor_id` and `flow_id`) matched a high-risk rule (response payload,
+    /// or request payload when the flow initiator is an asset), and the
     /// alert's current triage state is not `false_positive`. Persisted in
     /// `compromised_alerts`; `false` on SSE items until refreshed.
     pub host_compromised: bool,
@@ -492,14 +493,21 @@ pub struct AlertRawResponse {
     pub raw: String,
 }
 
-/// Payload of the packet that triggered one alert.
+/// Payload of the packet that triggered one alert, plus the persisted flow
+/// response excerpt when the compromise task parsed one.
+///
+/// Serialization notes: `payload_printable`, `payload` and `payload_length`
+/// are omitted when absent (`skip_serializing_if`), while the `response_*`
+/// `Option` fields are always present and serialize as `null` when absent.
+/// The OpenAPI schema marks every `Option` field optional (not `required`) and
+/// nullable, matching the existing payload fields.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AlertPayloadResponse {
     /// Alert id as a decimal string.
     pub alert_id: String,
     /// Whether the raw EVE row carried any payload field.
     pub has_payload: bool,
-    /// Sanitized lossy printable payload view; absent when there is no payload.
+    /// Sanitized lossy printable payload view; omitted when there is no payload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_printable: Option<String>,
     /// Base64 payload as Suricata emitted it; never decoded or redacted.
@@ -508,6 +516,24 @@ pub struct AlertPayloadResponse {
     /// Emitted payload length in bytes (capped by Suricata's payload buffer).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload_length: Option<u64>,
+    /// Whether `alert_responses` has a persisted response excerpt for this
+    /// alert.
+    pub has_response: bool,
+    /// HTTP response status code when the response was HTTP; `null` when there
+    /// is no response, the protocol is not HTTP, or the status line was
+    /// unparseable.
+    pub response_status: Option<u16>,
+    /// HTTP `Content-Type` header value (at most 128 bytes); `null` when absent.
+    pub response_content_type: Option<String>,
+    /// Sanitized printable excerpt of the reassembled response payload (at
+    /// most 8 KiB, UTF-8 boundary); `null` when there is no response row.
+    pub response_printable: Option<String>,
+    /// Total reassembled response payload length in bytes (capped at 1 MiB);
+    /// `null` when there is no response row.
+    pub response_length: Option<u64>,
+    /// Whether the response excerpt was truncated (8 KiB excerpt cap or the
+    /// 1 MiB per-direction pcap reassembly cap).
+    pub response_truncated: bool,
 }
 
 /// One 5-minute bucket of alert counts.
@@ -3361,7 +3387,7 @@ pub async fn get_alert_raw(
         ("to" = Option<String>, Query, description = "Upper bound on the base alert `ts`, RFC 3339")
     ),
     responses(
-        (status = 200, description = "Triggering packet payload, or has_payload=false for legacy/behavior alerts", body = AlertPayloadResponse),
+        (status = 200, description = "Triggering packet payload and persisted flow response excerpt; has_payload/has_response are false when absent", body = AlertPayloadResponse),
         (status = 400, description = "Invalid parameter", body = super::ErrorResponse),
         (status = 401, description = "Authentication required", body = super::ErrorResponse),
         (status = 403, description = "Role may not read this resource", body = super::ErrorResponse),
@@ -3386,14 +3412,15 @@ pub async fn get_alert_payload(
     let budget = super::query_timeout(&state);
     let alert_id_text = alert_id.to_string();
 
-    let payload = tokio::time::timeout(budget, async {
+    let (payload, response) = tokio::time::timeout(budget, async {
         let base = fetch_alert(&state, alert_id, sensor_id.as_deref(), from_param, to_param)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("alert {alert_id} was not found")))?;
         let raw = fetch_alert_raw(&state, &base).await?;
+        let response = fetch_alert_response(&state, &base).await?;
         let mut payload = extract_alert_payload(&raw);
         payload.sanitize_printable();
-        Ok::<_, ApiError>(payload)
+        Ok::<_, ApiError>((payload, response))
     })
     .await
     .map_err(|_| {
@@ -3414,12 +3441,36 @@ pub async fn get_alert_payload(
     .await;
 
     let has_payload = payload.has_payload();
+    let (
+        has_response,
+        response_status,
+        response_content_type,
+        response_printable,
+        response_length,
+        response_truncated,
+    ) = match response {
+        Some(row) => (
+            true,
+            (row.http_status != 0).then_some(row.http_status),
+            (!row.content_type.is_empty()).then_some(row.content_type),
+            Some(sanitize_string(&row.excerpt)),
+            Some(u64::from(row.response_length)),
+            row.truncated != 0,
+        ),
+        None => (false, None, None, None, None, false),
+    };
     Ok(Json(AlertPayloadResponse {
         alert_id: alert_id_text,
         has_payload,
         payload_printable: has_payload.then_some(payload.payload_printable).flatten(),
         payload: has_payload.then_some(payload.payload).flatten(),
         payload_length: has_payload.then_some(payload.payload_length).flatten(),
+        has_response,
+        response_status,
+        response_content_type,
+        response_printable,
+        response_length,
+        response_truncated,
     }))
 }
 
@@ -3634,6 +3685,44 @@ async fn fetch_flow_record_summary(
         dest_ip: Some(display_ip(&row.dest_ip)),
         source: "flow_record".to_owned(),
     }))
+}
+
+#[derive(Debug, clickhouse::Row, Deserialize)]
+struct AlertResponseRow {
+    http_status: u16,
+    content_type: String,
+    response_length: u32,
+    excerpt: String,
+    truncated: u8,
+}
+
+/// Latest persisted response excerpt for `base` (ReplacingMergeTree keeps the
+/// newest `detected_at` row; the explicit ORDER BY also works before merges).
+async fn fetch_alert_response(
+    state: &AppState,
+    base: &AlertRow,
+) -> Result<Option<AlertResponseRow>, ApiError> {
+    let from = base.ts - ChronoDuration::hours(1);
+    let to = base.ts + ChronoDuration::hours(1);
+    let sql = "SELECT http_status, content_type, response_length, excerpt, truncated \
+               FROM alert_responses \
+               WHERE sensor_id = ? \
+                 AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
+                 AND ts <= fromUnixTimestamp64Micro(?, 'UTC') \
+                 AND alert_id = ? \
+               ORDER BY detected_at DESC LIMIT 1";
+    let binds = vec![
+        Bind::Text(base.sensor_id.clone()),
+        Bind::Micros(from.timestamp_micros()),
+        Bind::Micros(to.timestamp_micros()),
+        Bind::U64(base.alert_id),
+    ];
+    let query = bind_all(state.store.client().query(sql), binds);
+    let rows = timed(state, "failed to query the alert response", async move {
+        query.fetch_all::<AlertResponseRow>().await
+    })
+    .await?;
+    Ok(rows.into_iter().next())
 }
 
 pub(crate) async fn fetch_alert_raw(state: &AppState, base: &AlertRow) -> Result<String, ApiError> {

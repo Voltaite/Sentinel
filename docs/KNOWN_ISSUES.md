@@ -1602,41 +1602,88 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
 ### 4.16 主机失陷判定与提醒限制（限制）
 
 - **现状**：`sentinel serve` 常驻 `compromise::supervise`（无配置开关）每 60 秒滚动
-  扫描最近 15 分钟，按同 `(sensor_id, flow_id)` 对 `alerts` × `flows` 判定（流 `established`/
-  `closed`、流窗口右扩 10 分钟、`flow_id != 0`、至少一端资产非空），结果按
-  `(sensor_id, ts, alert_id)` 写入 ClickHouse `compromised_alerts`（迁移 0004，
-  `ReplacingMergeTree`，TTL 180 天）；首次启动/空表回填最近 14 天（1 天分块），
-  重启/旧游标均夹取到 `now - 14 天`，候选 50,000 触顶按 `(ts, alert_id)` keyset
-  续页；查询侧 `AlertOverview.compromised_hosts`、`Workbench.compromised_hosts`、
-  `AlertGroupItem.host_compromised`、`AlertItem.host_compromised` 完成展示，误报按
+  扫描最近 15 分钟，按 `capture_file` 指向的 ring pcap 解析告警关联流（TCP 双向
+  重组，每方向最多 1 MiB），在响应负载（HTTP 需 2xx，非 HTTP 直接匹配）或资产发起
+  的请求负载中匹配高危内容规则；命中写入 `compromised_alerts`（迁移 0004 建立、
+  0005 增加 `evidence`/`evidence_snippet`，`ReplacingMergeTree`，TTL 180 天），
+  所有成功解析出回包的告警写入 `alert_responses`（迁移 0005，TTL 自写入时间
+  `detected_at` 起 14 天）；启动时对仍存在的 ring 文件做一次补扫（分文件/分页，
+  单文件失败只 warn 继续其余文件）。每轮分别加载窗口内两张表的已有 `alert_id`：
+  只有 `alert_responses` 有行的告警整条跳过，`compromised_alerts` 已有 hit 不重插
+  （只补缺失的 `alert_responses`）；请求命中但无回包时仍写 hit 但不写
+  `alert_responses`；无命中且无回包/缺元数据的候选下轮重试直到窗口滑出；候选页大小
+  2,000 触顶按 `(ts, alert_id)` keyset 续页，仅对剩余待处理候选按
+  `(sensor_id, alert_id)` 小批取 `raw`。已有 `alert_responses` 行的告警不重评，
+  ring 写入时序可能定格首轮解析结果（部分响应或后续追加内容不会更新）。查询侧
+  `AlertOverview.compromised_hosts`、`Workbench.compromised_hosts`、
+  `AlertGroupItem.host_compromised`、`AlertItem.host_compromised` 展示，误报按
   `load_non_open_states`（最近 5000 条非 `open`）排除。
-- **判定启发式与误报**：判定只看同 `sensor_id` + `flow_id` 是否有
-  `established`/`closed` 流且至少一端命中资产，属于启发式；多数 TCP 告警在会话
-  建立后才匹配，命中面可能较大，界面不提供手动标记/解除，判错时把告警标为
-  `false_positive` 即可从计数/徽章/横幅中剔除，改回其他状态恢复。
+- **TLS 加密内容不可见**：ring pcap 只包含密文，TLS/HTTPS 应用内容无法做高危内容
+  匹配（HTTP 状态码/头也看不到）；只有明文 HTTP 与非加密协议的负载可判定。启用
+  TLS 的业务流量即使真实失陷也不会被本判定标记。
+- **压缩响应不解压**：不对 gzip/br/deflate 等压缩 body 解压；响应是否命中规则与
+  `alert_responses.excerpt` 都基于压缩后的原始字节。压缩的敏感内容通常无法命中，
+  摘录也只是压缩字节的可打印形式（含乱码替换为 `.`）。分块传输（chunked）按原始
+  字节保留分块边界，内容规则仍可能命中明文片段但可能被分块头干扰。
+- **只看每方向前 1 MiB 与前 4096 段**：TCP 重组每方向上限 1 MiB
+  （`MAX_DIRECTION_BYTES`）且最多保留 4096 个段（`MAX_SEGMENTS_PER_DIRECTION`），
+  超出部分截断并标记 `truncated`；命中内容只在 1 MiB 之后时漏判，
+  `alert_responses.truncated=1` 也可能由 1 MiB 上限、段数上限或 8 KiB 摘录截断导致
+  （共用该标记）。
+- **ring 轮转/文件缺失**：只读取告警 raw `capture_file` 指向且仍位于
+  `pcap.ring_dir` 下、真实可读的 ring 文件；Suricata ring 按 worker 轮转
+  （`max-files: 32`），旧文件被删除后该告警每轮跳过且不写任何行，窗口滑出后不再
+  判定；启动补扫也只覆盖启动时仍存在的 ring 文件。文件不存在、路径越界（含符号
+  链接指向 ring 外）或不可读时只跳过不报错。非 TCP（UDP/ICMP 等）告警直接跳过。
+  长时间停机期间 ring 已轮转的旧告警无法补判。
+- **无回包与缺流方向元数据**：没有响应方向负载且没有请求方向命中时不写
+  `alert_responses` 也不标失陷，每轮重试直到 15 分钟窗口滑出；资产发起请求命中但
+  无回包时仍写 `compromised_alerts`（不写 `alert_responses`），已有 hit 不会每轮
+  重复写。告警 raw 无 `flow` 对象且 `flows` 表无同 `sensor_id + flow_id` 行
+  （`flows` 保留 14 天）时跳过；行为检测/协议异常等没有 `capture_file` 的合成告警
+  永不参与。HTTP 响应状态行畸形或非 2xx 不参与响应方向内容匹配（请求方向仍只对
+  资产发起的流匹配）。
+- **规则启发式与误报/漏报**：高危内容规则是固定强特征正则清单（系统账户、私钥、
+  Windows 哈希、数据库连接串/环境变量、云凭据、Web 泄露、常见 token 等），不是
+  DLP；自定义格式凭据、编码/混淆内容、跨 TCP 段缺失（丢包/IP 分片）可能漏报；
+  完整行/强特征规则在网页示例或文档中恰好出现时可能误报。误报可在界面标记
+  `false_positive` 从计数/徽章/横幅排除，改回其他状态恢复；任务本身不读取处置
+  状态，也不提供手动标记/解除。
+- **alert_responses 14 天与旧告警**：`alert_responses` TTL 自写入时间
+  `detected_at` 起 14 天，超过后 payload 接口返回 `has_response=false`；升级前或
+  更早的旧告警只有启动补扫时 ring 文件仍在才能补到回包（旧告警的 `ts` 不影响写入
+  行的 TTL）。`compromised_alerts` 保留 180 天；旧口径（flows established/closed）
+  写入的行 `evidence` 为空，升级时需手工清理（迁移 0005 不自动清空），否则旧标记
+  继续展示且滚动窗口与启动补扫中的旧行都会让新任务把对应告警当作已有命中而跳过
+  写入。清表时序：必须在停服务、`sentinel migrate` 成功之后且首次启动新版本
+  `sentinel serve` 之前 `TRUNCATE TABLE sentinel.compromised_alerts`（此时
+  `alert_responses` 尚为空，启动补扫才能重判并写 hit）；如果已经启动过新版本让
+  启动补扫跑过，则需停服务并**同时**清空 `compromised_alerts` 与
+  `alert_responses` 后重启重跑补扫，不能只清 `compromised_alerts`（否则旧告警已有
+  response 行会被整条跳过，新命中永久丢失直到 response TTL 过期）。
 - **误报排除 5000 截断与规模风险**：误报 id 来自 `load_non_open_states` 最近 5000
   条非 `open` 状态（与 `triage_truncated` 同口径），超过后极少数更早误报可能仍被
   计入/标记；这些误报 id 以 `toString(alert_id) NOT IN (?, ...)` 一次带入 ClickHouse
   查询，上限 5000 个参数，规模继续增长时需调整查询分块/结构。
-- **流保留与追溯**：`flows` 仅保留 14 天，首次部署/表被清空只回填最近 14 天，更早
-  的告警追溯不到；服务停机期间流已过期的告警在重启后也判不到；表内 `max(ts)` 与
-  长期故障后的旧游标都会夹取到 `now - 14 天` 避免无效长回扫。
-- **长连接与迟到**：只按「流结束时间落在流窗口内」判定；长连接被 Suricata 流超时
-  切成多条记录或流在 15 分钟回看 + 10 分钟余量之后才结束的告警会漏判，下一轮不补。
-- **行为/协议异常与 SSE**：`flow_id = 0` 的行为检测/协议异常告警永远不成立；
-  SSE 新到 pending 告警的 `host_compromised` 固定为 `false`（未查询），保存/刷新后
-  按实际显示。
-- **资产快照**：判定表与查询使用告警上的 `src_asset`/`dst_asset` 名称快照（与告警
-  本身一致），资产改名后旧名仍算一个主机，删掉的资产旧名也照算；两端资产名相同
-  时按去重计一次。
-- **后台任务实现取舍**：每块去重前的 `load_existing_ids` 会无界读取该块所有已有
-  `alert_id`（`max_result_rows=0`），单日命中量极大时内存/延迟需观察；`keyset`
-  续页分支（单块候选超过 50,000 时按 `(ts, alert_id)` 继续翻页）有查询 SQL 但当前
-  集成测试未覆盖超大单块路径；任务失败只记 warn 且不推进游标，恢复后继续，查询侧
-  超时按既有 503 映射。
-- **规避**：误报及时标记 `false_positive`；对超大规模部署观察 `compromised_alerts`
-  行数与任务耗时，必要时调整分块/候选上限或下推去重查询；任务日志 target 为
-  `sentinel::compromise`，仅写入/失败时输出。
+- **证据与回包落库隐私**：`alert_responses.excerpt` 保存脱敏后的响应可打印文本
+  （最多 8 KiB）14 天，`evidence_snippet` 保存命中行/片段（最多 512 字节）180 天；
+  脱敏是 best-effort（基于 `sanitize_string` 的键值/头/URL userinfo 规则），不保证
+  识别所有自定义秘密格式或不透明编码内容，需按合规要求控制 API 访问与保留。
+- **后台任务实现取舍**：每轮/补扫逐候选流式读取对应 ring 文件并解析（内存受双向
+  2 MiB 暂存/1 MiB 重组上限与每方向 4096 段上限约束，未匹配五元组的包不复制负载），
+  同一 ring 文件内多条告警会重复打开读取文件，文件大或告警多时耗时增加；启动补扫
+  按文件/页加载已有 id 与处理，单个文件查询/处理失败只 warn 并继续其余文件，ring
+  文件多时启动耗时增加；`load_existing_ids` 读取窗口/页内全部已有 `alert_id`
+  （`max_result_rows=0`）；候选页 2,000 keyset 续页，整列 `raw` 只对过滤后剩余
+  待处理候选按 `(sensor_id, alert_id)` 小批加载，已处理告警每轮不再拉 `raw`；每 64 条
+  批量写入两张表，`compromised_alerts` 与 `alert_responses` 分别加载/判断，任一写入
+  失败后下轮会补写缺失的那张表且不重插已有 hit；任务日志 target 为
+  `sentinel::compromise`，仅写入/失败时输出；查询侧超时按既有 503 映射。
+- **规避**：对 TLS/压缩流量依赖其他检测手段；关注 ring 保留与轮转；对疑似失陷但无
+  回包的告警检查 raw `capture_file` 与 ring 文件是否仍在；误报及时标记
+  `false_positive`；升级时按 §4.16 的时序清空旧 `compromised_alerts`（若已启动过新
+  版本，停服务后同时清空 `compromised_alerts` 与 `alert_responses`）；观察
+  `alert_responses` 行数与任务耗时，必要时调整 ring 规模/候选上限。
 
 ### 4.17 告警载荷、流摘要与结构化时间线限制（限制）
 
@@ -1652,7 +1699,16 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   Suricata 侧关闭 `payload` 选项或限制访问与保留。
 - **旧告警与行为/异常告警**：升级前入库的旧告警没有顶层 `payload*` 字段（接口返回
   `has_payload=false`）；行为/协议异常告警的 raw 不是 EVE 告警，同样无 payload；
-  升级后新采集只对新告警生效，不会回填旧告警。
+  升级后新采集只对新告警生效，不会回填旧触发报文 payload。回包摘录是独立字段：
+  失陷判定任务启动补扫仍存在的 ring 文件时可为旧告警补 `alert_responses`，但受
+  `alert_responses` 14 天 TTL 与 ring 轮转限制（见 §4.16）。
+- **回包摘录（`alert_responses`）**：`GET /api/v1/alerts/{alert_id}/payload` 的
+  `response_*` 字段来自 `alert_responses`（迁移 0005，TTL 14 天），由失陷判定任务
+  仅对 TCP 写库，每方向最多重组 1 MiB、摘录最多 8 KiB；非 HTTP 或状态行解析失败
+  `http_status=0`（接口 `response_status=null`），无回包/超保留期时
+  `has_response=false` 其余字段 `null`/`false`。摘录是脱敏后的可打印响应内容，
+  仍可能包含业务敏感信息，访问与保留需纳入合规评估。无回包时不影响触发报文
+  payload 字段。
 - **流摘要回退与字段缺失**：`alert_flow` 来自 `alerts.raw` 顶层 `flow`，实测 Suricata
   8.0.9 该对象没有 `state`/`end`（`flow_state`/`flow_end` 省略），`start` 归一化为
   RFC 3339；`flow_record` 回退查询 `flows` 表且该表 TTL 14 天，超过 14 天的旧告警

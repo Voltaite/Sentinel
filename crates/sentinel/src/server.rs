@@ -475,6 +475,7 @@ pub async fn serve(config: Config) -> Result<()> {
     let mut compromise_task = Some(tokio::spawn(crate::compromise::supervise(
         Arc::clone(&store),
         config.sensor.id.clone(),
+        config.pcap_ring_dir().to_path_buf(),
         stop_rx.clone(),
     )));
     let mut rules_task = if config.rules.enabled {

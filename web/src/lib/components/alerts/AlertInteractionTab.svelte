@@ -12,6 +12,14 @@
 		payloadHexMessage,
 		payloadLengthLabel,
 		payloadText,
+		RESPONSE_EMPTY_MESSAGE,
+		RESPONSE_SCOPE_NOTE,
+		RESPONSE_TRUNCATED_NOTICE,
+		responseContentTypeLabel,
+		responseHasPrintable,
+		responseLengthLabel,
+		responseStatusLabel,
+		responseText,
 		type PayloadViewMode
 	} from '$lib/alerts/payload';
 	import { formatBytes, formatFlowId } from '$lib/alerts/format';
@@ -310,6 +318,80 @@
 		</p>
 	{:else}
 		<p class="text-[12px] text-ink-3">正在加载报文载荷…</p>
+	{/if}
+</section>
+
+<!-- Response excerpt -->
+<section
+	class="space-y-2 px-3 py-3.5 sm:px-4 sm:py-4"
+	data-testid="alert-response-section"
+	aria-labelledby="alert-response-heading"
+>
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<h3 id="alert-response-heading" class="text-[13px] leading-5 font-semibold text-ink">
+			响应内容
+		</h3>
+		<span class="text-[11px] text-ink-3">{RESPONSE_SCOPE_NOTE}</span>
+	</div>
+	{#if payloadLoading && !payload}
+		<p class="text-[12px] text-ink-3">正在加载响应内容…</p>
+	{:else if payloadError}
+		<p class="text-[12px] text-ink-3">报文载荷加载失败，无法读取响应内容。</p>
+	{:else if payload && payload.has_response}
+		<dl class="grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
+			<div class="min-w-0">
+				<dt class="text-[12px] text-ink-3">响应状态码</dt>
+				<dd
+					class="num break-words text-[13px] text-ink-2"
+					data-testid="alert-response-status"
+				>
+					{responseStatusLabel(payload.response_status)}
+				</dd>
+			</div>
+			<div class="min-w-0">
+				<dt class="text-[12px] text-ink-3">Content-Type</dt>
+				<dd
+					class="break-words text-[13px] text-ink-2"
+					data-testid="alert-response-content-type"
+				>
+					{responseContentTypeLabel(payload.response_content_type)}
+				</dd>
+			</div>
+			<div class="min-w-0">
+				<dt class="text-[12px] text-ink-3">响应长度</dt>
+				<dd
+					class="num break-words text-[13px] text-ink-2"
+					data-testid="alert-response-length"
+				>
+					{responseLengthLabel(payload.response_length)}
+				</dd>
+			</div>
+		</dl>
+		{#if payload.response_truncated}
+			<p
+				class="border border-warn-line border-l-[3px] border-l-warn bg-warn-bg px-2.5 py-1.5 text-[12px] text-warn"
+				role="status"
+				data-testid="alert-response-truncated"
+			>
+				{RESPONSE_TRUNCATED_NOTICE}
+			</p>
+		{/if}
+		{#if responseHasPrintable(payload)}
+			<div class="term-block">
+				<div class="term-bar">响应摘录（可读文本）</div>
+				<pre
+					class="p-2.5 break-all whitespace-pre-wrap"
+					data-testid="alert-response-text">{responseText(payload)}</pre>
+			</div>
+		{:else}
+			<p class="text-[12px] text-ink-3" data-testid="alert-response-no-text">
+				本次响应不含可读文本。
+			</p>
+		{/if}
+	{:else}
+		<p class="text-[12px] text-ink-3" data-testid="alert-response-empty">
+			{RESPONSE_EMPTY_MESSAGE}
+		</p>
 	{/if}
 </section>
 

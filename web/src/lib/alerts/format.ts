@@ -40,7 +40,7 @@ export function severityBadge(code: number): SeverityBadge {
 
 /** Tooltip explaining the host-compromise judgement shown on badges. */
 export const HOST_COMPROMISED_HINT =
-	'该告警关联的流已建立（流状态：已建立/已关闭），且至少一端命中资产；标记误报后不再提醒';
+	'关联流内容命中高危内容（系统凭据、私钥、数据库连接串等）；标记误报后不再提醒';
 
 export function hostCompromisedBadge(): SeverityBadge {
 	return {
@@ -63,7 +63,7 @@ export function hostCompromisedAssets(
 export function hostCompromisedBannerText(
 	alert: Pick<AlertItem, 'src_asset' | 'dst_asset'>
 ): string {
-	return `主机已失陷 —— 该告警关联的流已建立（流状态：已建立/已关闭），涉及资产：${hostCompromisedAssets(alert)}`;
+	return `主机已失陷 —— 该告警关联流内容命中高危内容（系统凭据、私钥、数据库连接串等），涉及资产：${hostCompromisedAssets(alert)}`;
 }
 
 /** Customer-facing status for a detail `pcap_ref`; never expose the raw storage path. */

@@ -37,7 +37,8 @@ const DROP_LOCK_DATABASE: &str = "sentinel_p2_drop_lock";
 /// Dedicated database for the cancelled-migration test.
 const CANCEL_DATABASE: &str = "sentinel_p2_cancel";
 
-const EXPECTED_TABLES: [&str; 11] = [
+const EXPECTED_TABLES: [&str; 12] = [
+    "alert_responses",
     "alerts",
     "compromised_alerts",
     "dns",
@@ -114,7 +115,8 @@ async fn migrate_creates_schema_and_is_idempotent() {
             "0001_schema.sql".to_owned(),
             "0002_alert_criticality.sql".to_owned(),
             "0003_rule_sources_snapshot.sql".to_owned(),
-            "0004_compromised_alerts.sql".to_owned()
+            "0004_compromised_alerts.sql".to_owned(),
+            "0005_alert_responses.sql".to_owned()
         ]
     );
 
@@ -153,6 +155,32 @@ async fn migrate_creates_schema_and_is_idempotent() {
         "alerts.raw codec is {codec:?}, expected ZSTD(3)"
     );
 
+    let compromised = describe(&store, "compromised_alerts").await;
+    for column in ["evidence", "evidence_snippet"] {
+        assert!(
+            compromised.iter().any(|item| item["name"] == column),
+            "compromised_alerts.{column} is missing"
+        );
+    }
+    let alert_responses = describe(&store, "alert_responses").await;
+    for column in [
+        "ts",
+        "sensor_id",
+        "alert_id",
+        "flow_id",
+        "http_status",
+        "content_type",
+        "response_length",
+        "excerpt",
+        "truncated",
+        "detected_at",
+    ] {
+        assert!(
+            alert_responses.iter().any(|item| item["name"] == column),
+            "alert_responses.{column} is missing"
+        );
+    }
+
     println!("applied: {first_run:?}");
     println!("tables: {tables:?}");
 }
@@ -182,7 +210,7 @@ async fn concurrent_migrations_apply_once() {
     // Each migration file may have been applied by only one caller.
     assert_eq!(
         left.len() + right.len(),
-        4,
+        5,
         "every migration must be applied exactly once, got {left:?} and {right:?}"
     );
     let mut union: Vec<&str> = left
@@ -197,7 +225,8 @@ async fn concurrent_migrations_apply_once() {
             "0001_schema.sql",
             "0002_alert_criticality.sql",
             "0003_rule_sources_snapshot.sql",
-            "0004_compromised_alerts.sql"
+            "0004_compromised_alerts.sql",
+            "0005_alert_responses.sql"
         ]
     );
     assert!(
@@ -213,7 +242,7 @@ async fn concurrent_migrations_apply_once() {
         .fetch_one()
         .await
         .unwrap();
-    assert_eq!(rows, 4, "schema_migrations must record each file once");
+    assert_eq!(rows, 5, "schema_migrations must record each file once");
     assert_eq!(
         probe.migration_lock_owner().await.unwrap(),
         None,
@@ -341,6 +370,185 @@ struct AlertProbe {
 
 /// End-to-end write: the alert fixture goes through the public replay entry
 /// point into the test database, and the stored columns are read back.
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
+struct OldCompromisedRow {
+    evidence: String,
+    evidence_snippet: String,
+}
+
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
+struct EngineFullRow {
+    engine_full: String,
+}
+
+/// Upgrade a database that already has 0001–0004 data (including an old
+/// `compromised_alerts` row) to 0005: new columns default to empty, the new
+/// table exists, old rows are preserved, and `alert_responses` TTL is anchored
+/// to write time (`detected_at`) so old-alert rows are not born expired.
+#[tokio::test]
+#[ignore = "requires a live ClickHouse server"]
+async fn upgrade_from_0004_to_0005_keeps_old_rows_and_sets_defaults() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let database = format!(
+        "sentinel_p5_upgrade_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000
+    );
+    let ch = test_config_for(&database);
+    let _guard = support::TestDatabaseGuard::new(ch.clone(), &database);
+    let store = ClickHouseStore::connect(&ch).await.unwrap();
+    let bootstrap = store.bootstrap_client();
+    bootstrap
+        .query("DROP DATABASE IF EXISTS ?")
+        .bind(clickhouse::sql::Identifier(&database))
+        .execute()
+        .await
+        .unwrap();
+    bootstrap
+        .query("CREATE DATABASE IF NOT EXISTS ?")
+        .bind(clickhouse::sql::Identifier(&database))
+        .execute()
+        .await
+        .unwrap();
+    bootstrap
+        .query(
+            "CREATE TABLE IF NOT EXISTS ?.schema_migrations \
+             (version String, applied_at DateTime DEFAULT now(), checksum String) \
+             ENGINE = ReplacingMergeTree(applied_at) ORDER BY version",
+        )
+        .bind(clickhouse::sql::Identifier(&database))
+        .execute()
+        .await
+        .unwrap();
+
+    let migrations_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/clickhouse");
+    for file in [
+        "0001_schema.sql",
+        "0002_alert_criticality.sql",
+        "0003_rule_sources_snapshot.sql",
+        "0004_compromised_alerts.sql",
+    ] {
+        let sql = std::fs::read_to_string(migrations_dir.join(file)).unwrap();
+        for statement in sql.split(';').map(str::trim).filter(|statement| {
+            statement.lines().any(|line| {
+                let line = line.trim_start();
+                !line.is_empty() && !line.starts_with("--")
+            })
+        }) {
+            let statement = statement.replace("{{database}}", &database);
+            bootstrap
+                .query(&statement)
+                .execute()
+                .await
+                .unwrap_or_else(|err| panic!("{file} statement failed: {err}\n{statement}"));
+        }
+        bootstrap
+            .query("INSERT INTO ?.schema_migrations (version, checksum) VALUES (?, ?)")
+            .bind(clickhouse::sql::Identifier(&database))
+            .bind(file)
+            .bind("legacy")
+            .execute()
+            .await
+            .unwrap();
+    }
+
+    let old_ts = Utc::now() - Duration::days(20);
+    bootstrap
+        .query(
+            "INSERT INTO ?.compromised_alerts \
+             (ts, sensor_id, alert_id, flow_id, flow_state, src_asset, dst_asset) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-old', 42, 7, 'closed', \
+                     'src-old', 'dst-old')",
+        )
+        .bind(clickhouse::sql::Identifier(&database))
+        .bind(old_ts.timestamp_micros())
+        .execute()
+        .await
+        .unwrap();
+
+    let applied = store.migrate().await.unwrap();
+    assert_eq!(applied, vec!["0005_alert_responses.sql".to_owned()]);
+
+    let tables = store.list_tables().await.unwrap();
+    assert!(
+        tables.iter().any(|table| table == "alert_responses"),
+        "alert_responses must exist after 0005: {tables:?}"
+    );
+
+    let columns = describe(&store, "compromised_alerts").await;
+    for column in ["evidence", "evidence_snippet"] {
+        let item = columns
+            .iter()
+            .find(|item| item["name"] == column)
+            .unwrap_or_else(|| panic!("compromised_alerts.{column} is missing"));
+        assert_eq!(item["default_expression"], "''", "{column}: {item:?}");
+    }
+
+    let old_row: OldCompromisedRow = store
+        .client()
+        .query(
+            "SELECT evidence, evidence_snippet FROM compromised_alerts \
+             WHERE sensor_id = ? AND alert_id = ?",
+        )
+        .bind("sensor-old")
+        .bind(42_u64)
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(old_row.evidence, "");
+    assert_eq!(old_row.evidence_snippet, "");
+
+    let table: EngineFullRow = store
+        .client()
+        .query("SELECT engine_full FROM system.tables WHERE database = ? AND name = ?")
+        .bind(&database)
+        .bind("alert_responses")
+        .fetch_one()
+        .await
+        .unwrap();
+    assert!(
+        table.engine_full.contains("toDateTime(detected_at)"),
+        "TTL must use detected_at: {}",
+        table.engine_full
+    );
+    assert!(
+        table.engine_full.contains("toIntervalDay(14)"),
+        "TTL must be 14 days: {}",
+        table.engine_full
+    );
+
+    store
+        .client()
+        .query(
+            "INSERT INTO alert_responses (ts, sensor_id, alert_id, flow_id) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-old', 42, 7)",
+        )
+        .bind(old_ts.timestamp_micros())
+        .execute()
+        .await
+        .unwrap();
+    store
+        .client()
+        .query("OPTIMIZE TABLE alert_responses FINAL")
+        .execute()
+        .await
+        .unwrap();
+    let count: u64 = store
+        .client()
+        .query("SELECT count() FROM alert_responses")
+        .fetch_one()
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "a 20-day-old alert ts with a fresh detected_at must survive the TTL"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires a live ClickHouse server"]
 async fn replay_writes_the_alert_fixture() {
@@ -440,7 +648,7 @@ async fn drop_and_immediate_recreate_acquires_the_lock_without_a_sleep() {
         let applied = store.migrate().await.unwrap();
         assert_eq!(
             applied.len(),
-            4,
+            5,
             "first migrate after drop must apply all files"
         );
     }
