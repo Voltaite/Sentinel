@@ -1962,6 +1962,134 @@
         ]
       }
     },
+    "/api/v1/alerts/{alert_id}/payload": {
+      "get": {
+        "tags": [
+          "alerts"
+        ],
+        "summary": "Payload of the packet that triggered one alert.",
+        "description": "Read-only endpoint (same auth/read permission as `/raw`): viewer, analyst,\nadmin and read-scoped tokens may read it. Successful reads write an\n`alert.payload` audit row.",
+        "operationId": "get_alert_payload",
+        "parameters": [
+          {
+            "name": "alert_id",
+            "in": "path",
+            "description": "Suricata alert id as a decimal string (full u64)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sensor_id",
+            "in": "query",
+            "description": "Narrow the base lookup to one sensor; without it the base lookup defaults to the last 7 days and older alerts need an explicit `from`/`to`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Lower bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "Upper bound on the base alert `ts`, RFC 3339",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Triggering packet payload, or has_payload=false for legacy/behavior alerts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertPayloadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Role may not read this resource",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No alert matches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "ClickHouse query failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ClickHouse is unavailable or too slow",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "session_cookie": []
+          },
+          {
+            "bearer_token": []
+          }
+        ]
+      }
+    },
     "/api/v1/alerts/{alert_id}/raw": {
       "get": {
         "tags": [
@@ -10578,6 +10706,17 @@
             "description": "Suricata flow id, rendered as a decimal string because a flow id is a\nfull `u64` and JavaScript numbers lose precision above 2^53.",
             "example": "1234567890123456789"
           },
+          "flow_summary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FlowSummary",
+                "description": "Flow byte/packet summary. Only present on alert detail responses, and\nomitted when neither `alerts.raw`'s `flow` object nor the `flows`\ntable has a record for this alert."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "host_compromised": {
             "type": "boolean",
             "description": "True when this alert's linked flow (`same sensor_id` and `flow_id`) was\n`established` or `closed` and at least one end matches an asset, and the\nalert's current triage state is not `false_positive`. Persisted in\n`compromised_alerts`; `false` on SSE items until refreshed."
@@ -10835,6 +10974,47 @@
           }
         }
       },
+      "AlertPayloadResponse": {
+        "type": "object",
+        "description": "Payload of the packet that triggered one alert.",
+        "required": [
+          "alert_id",
+          "has_payload"
+        ],
+        "properties": {
+          "alert_id": {
+            "type": "string",
+            "description": "Alert id as a decimal string."
+          },
+          "has_payload": {
+            "type": "boolean",
+            "description": "Whether the raw EVE row carried any payload field."
+          },
+          "payload": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base64 payload as Suricata emitted it; never decoded or redacted."
+          },
+          "payload_length": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Emitted payload length in bytes (capped by Suricata's payload buffer).",
+            "minimum": 0
+          },
+          "payload_printable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Sanitized lossy printable payload view; absent when there is no payload."
+          }
+        }
+      },
       "AlertRawResponse": {
         "type": "object",
         "description": "Sanitized original EVE row for one alert.",
@@ -11031,7 +11211,7 @@
           },
           "truncated": {
             "type": "boolean",
-            "description": "Whether any event table reached the row limit and was cut short."
+            "description": "Whether any event table reached the row limit and dropped older\nrecords (the newest 200 rows per table are kept)."
           },
           "window_seconds": {
             "type": "integer",
@@ -12456,6 +12636,82 @@
               "null"
             ],
             "description": "Cursor for the next page. Omitted on the last page."
+          }
+        }
+      },
+      "FlowSummary": {
+        "type": "object",
+        "description": "Bidirectional traffic counters and endpoints for one alert's flow.\n\n`toserver`/`toclient` are relative to the flow's first packet: `toserver`\nis the flow initiator (the `flow` object's source) and `toclient` is the\nresponder. The alert's own top-level `src_ip`/`dest_ip` can be reversed\nfor alerts triggered by a response packet.",
+        "required": [
+          "bytes_toserver",
+          "bytes_toclient",
+          "packets_toserver",
+          "packets_toclient",
+          "source"
+        ],
+        "properties": {
+          "bytes_toclient": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes sent by the flow responder.",
+            "minimum": 0
+          },
+          "bytes_toserver": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes sent by the flow initiator.",
+            "minimum": 0
+          },
+          "dest_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow responder address (flow's first packet destination)."
+          },
+          "flow_end": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow end time, UTC RFC 3339, when known."
+          },
+          "flow_start": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow start time, UTC RFC 3339, when known."
+          },
+          "flow_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow state when the source carries one (`new`, `established`, ...)."
+          },
+          "packets_toclient": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets sent by the flow responder.",
+            "minimum": 0
+          },
+          "packets_toserver": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets sent by the flow initiator.",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string",
+            "description": "`alert_flow` when read from `alerts.raw`'s top-level `flow` object,\n`flow_record` when read from the `flows` table fallback."
+          },
+          "src_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow initiator address (flow's first packet source)."
           }
         }
       },
@@ -18708,6 +18964,13 @@
           "summary"
         ],
         "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Suricata action, only for `kind = alert`."
+          },
           "alert_id": {
             "type": [
               "string",
@@ -18715,14 +18978,123 @@
             ],
             "description": "Alert id, only for `kind = alert`."
           },
+          "answers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "DNS answers, only for `kind = dns`."
+          },
+          "app_proto": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Application protocol, only for `kind = alert`."
+          },
+          "bytes_toclient": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes sent by the flow responder, only for `kind = flow`.",
+            "minimum": 0
+          },
+          "bytes_toserver": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes sent by the flow initiator, only for `kind = flow`.",
+            "minimum": 0
+          },
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Suricata category, only for `kind = alert`."
+          },
+          "flow_end": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow end time, only for `kind = flow`."
+          },
           "flow_id": {
             "type": "string",
             "description": "Suricata flow id the event belongs to, as a decimal string.",
             "example": "1234567890123456789"
           },
+          "flow_start": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow start time, only for `kind = flow`."
+          },
+          "flow_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow state, only for `kind = flow`."
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP hostname, only for `kind = http`."
+          },
+          "ja3": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "JA3 client fingerprint, only for `kind = tls`."
+          },
+          "ja4": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "JA4 fingerprint, only for `kind = tls`."
+          },
           "kind": {
             "type": "string",
             "description": "`alert`, `flow`, `dns`, `tls` or `http`."
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP method, only for `kind = http`."
+          },
+          "packets_toclient": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Packets sent by the flow responder, only for `kind = flow`.",
+            "minimum": 0
+          },
+          "packets_toserver": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Packets sent by the flow initiator, only for `kind = flow`.",
+            "minimum": 0
           },
           "pcap_ref": {
             "type": [
@@ -18730,6 +19102,52 @@
               "null"
             ],
             "description": "Capture reference when the row carries one."
+          },
+          "proto": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Transport protocol, only for `kind = alert`."
+          },
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DNS query name, only for `kind = dns`."
+          },
+          "query_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DNS record type, only for `kind = dns`."
+          },
+          "rcode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "DNS response code, only for `kind = dns`."
+          },
+          "request_body_len": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "HTTP request body length, only for `kind = http`.",
+            "minimum": 0
+          },
+          "response_body_len": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "HTTP response body length, only for `kind = http`.",
+            "minimum": 0
           },
           "severity": {
             "type": [
@@ -18740,13 +19158,57 @@
             "description": "Rule severity, only for `kind = alert`.",
             "minimum": 0
           },
+          "signature": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Suricata signature text, only for `kind = alert`."
+          },
+          "signature_zh": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Chinese signature label, only for `kind = alert` when mapped."
+          },
+          "sni": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "TLS SNI, only for `kind = tls`."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "HTTP status code, only for `kind = http`.",
+            "minimum": 0
+          },
           "summary": {
             "type": "string",
             "description": "One-line human readable description."
           },
+          "tls_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "TLS version, only for `kind = tls`."
+          },
           "ts": {
             "type": "string",
             "description": "Event time, UTC, microsecond precision."
+          },
+          "uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "HTTP URI with credentials redacted, only for `kind = http`."
           }
         }
       },

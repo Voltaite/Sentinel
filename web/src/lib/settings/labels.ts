@@ -245,6 +245,7 @@ export const AUDIT_ACTIONS: ReadonlyArray<{ value: string; label: string }> = [
 	{ value: 'alert.state', label: '告警处置' },
 	{ value: 'alert.export', label: '导出告警' },
 	{ value: 'alert.raw', label: '查看原始告警记录' },
+	{ value: 'alert.payload', label: '查看告警载荷' },
 	{ value: 'alert.ai.analyze', label: 'AI 研判' },
 	{ value: 'alert.ai.ask', label: 'AI 追问' },
 	{ value: 'alert.ai.clear', label: '清空 AI 研判' },

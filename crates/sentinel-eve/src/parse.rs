@@ -136,6 +136,10 @@ pub(crate) fn parse_line_at(line_no: u64, raw: &str) -> Result<Event, ParseError
         "alert" => Event::Alert(Box::new(AlertEvent {
             alert: required_nested::<Alert>(object, "alert", line_no)?,
             flow: nested::<Flow>(object, "flow", line_no)?,
+            payload: string_field(object, "payload"),
+            payload_printable: string_field(object, "payload_printable"),
+            payload_length: u64_field(object, "payload_length"),
+            direction: string_field(object, "direction"),
             common,
         })),
         "flow" => Event::Flow(Box::new(FlowEvent {

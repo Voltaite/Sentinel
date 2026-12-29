@@ -229,6 +229,21 @@ clickhouse-client --ask-password --database sentinel --user default --multiquery
   （或在回填后再执行一次）。spool v1 只有原始 EVE 行，重放时走新分类与
   severity 归一逻辑。
 
+### 7.2 采集模板升级：payload 与 flow 元数据（无 schema 迁移）
+
+- 本版本两个 Suricata 模板与内嵌 `replay.yaml` 新增告警载荷选项（`payload: yes`、
+  `payload-printable: yes`、`payload-length: yes`、`payload-buffer-size: 4kb`）与
+  `metadata.flow: true`。升级不新增 SQLite/ClickHouse 迁移，但升级后需在每台采集机
+  执行 `sudo sentinel --config /etc/sentinel/sentinel.toml capture render` 并重启
+  Suricata 才生效（`scripts/upgrade.sh` 只重启 `sentinel.service`，不改 Suricata）；
+  重启前新告警不会带 `payload*` 顶层字段，旧告警不会补采。
+- 兼容性：旧告警无 payload/flow 字段时详情抽屉显示空态/「无流量统计」；`flows` 表
+  仅保留 14 天，超过 14 天的告警无流摘要回退；结构化时间线保留最新 200 条语义
+  （旧版本是保留最早 200 条），升级后同一流 >200 条时较早记录被截断。启用载荷后
+  `alerts.raw` 随告警保留 180 天，需观察 ClickHouse 存储增长；Base64 `payload`
+  不脱敏。回滚二进制不需要数据回滚（仅源码/模板与新字段只增不减）；旧模板渲染的
+  配置在回滚后仍兼容。
+
 ## 8. 升级/回滚演练
 
 演练脚本 `scripts/upgrade-drill.sh` 使用随机临时目录/端口、随机密码的临时 ClickHouse 容器和临时数据库；不触碰系统 `sentinel` 服务、Suricata 或主库 `sentinel`，退出（成功或失败）时清理自己创建的进程、容器、数据库和临时目录。

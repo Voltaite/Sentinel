@@ -12,6 +12,7 @@ import {
 	downloadPcap,
 	getAlert,
 	getAlertExport,
+	getAlertPayload,
 	getAlertRaw,
 	getAlertState,
 	getAlertTimeseries,
@@ -650,6 +651,24 @@ describe('alert timeseries, batch and export endpoints', () => {
 		).resolves.toEqual(body);
 		const url = new URL(requestFrom(fetchMock).url);
 		expect(url.pathname).toBe(`/api/v1/alerts/${bigAlertId}/raw`);
+		expect(url.searchParams.get('sensor_id')).toBe('sensor-a');
+		expect(requestFrom(fetchMock).method).toBe('GET');
+	});
+
+	it('GET /alerts/{id}/payload returns the triggering payload shape', async () => {
+		const body = {
+			alert_id: bigAlertId,
+			has_payload: true,
+			payload_printable: 'GET / HTTP/1.1\r\n',
+			payload: 'R0VUIC8gSFRUUC8xLjE=',
+			payload_length: 16
+		};
+		const fetchMock = vi.fn(async () => jsonResponse(body));
+		await expect(
+			getAlertPayload(bigAlertId, { sensor_id: 'sensor-a' }, makeClient(fetchMock))
+		).resolves.toEqual(body);
+		const url = new URL(requestFrom(fetchMock).url);
+		expect(url.pathname).toBe(`/api/v1/alerts/${bigAlertId}/payload`);
 		expect(url.searchParams.get('sensor_id')).toBe('sensor-a');
 		expect(requestFrom(fetchMock).method).toBe('GET');
 	});

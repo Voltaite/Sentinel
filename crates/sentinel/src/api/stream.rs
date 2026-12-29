@@ -465,6 +465,7 @@ mod tests {
                 asset_group: String::new(),
                 criticality: String::new(),
                 pcap_ref: String::new(),
+                flow_summary: None,
                 host_compromised: false,
                 triage_status: None,
                 alert_count: None,

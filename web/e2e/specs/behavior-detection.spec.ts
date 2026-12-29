@@ -9,6 +9,7 @@ import {
 	loginAs,
 	openAlertFromGroup,
 	revealRawAlertRow,
+	selectAlertDrawerTab,
 	selectSettingsGroup,
 	waitForAlertRow
 } from '../flows';
@@ -537,6 +538,7 @@ test('behavior alert drawer loads the evidence section and keeps the raw record 
 
 	const section = drawer.getByTestId('alert-behavior-section');
 	await expect(section).toBeVisible();
+	await expect(drawer.getByTestId('alert-payload-empty')).toContainText('行为/异常告警');
 	await expect(section.getByRole('heading', { name: '行为检测证据' })).toBeVisible();
 	await expect(section).toContainText('周期信标');
 	await expect(section).not.toContainText('正在加载行为检测证据');
@@ -571,17 +573,16 @@ test('behavior alert drawer loads the evidence section and keeps the raw record 
 	await expectNoUpstreamNames(page, '/alerts behavior drawer', '行为检测证据');
 	await expectNoRawAttributes(page, '/alerts behavior drawer');
 
+	// Basic info and geo live in the detail tab, still ordered before extended fields.
+	await selectAlertDrawerTab(drawer, '详情');
 	const basicBox = await drawer.getByRole('heading', { name: '基本信息' }).boundingBox();
-	const behaviorBox = await section
-		.getByRole('heading', { name: '行为检测证据' })
-		.boundingBox();
 	const geoBox = await drawer.getByRole('heading', { name: '地理信息' }).boundingBox();
-	expect(basicBox && behaviorBox && geoBox).toBeTruthy();
-	expect(basicBox!.y).toBeLessThan(behaviorBox!.y);
-	expect(behaviorBox!.y).toBeLessThan(geoBox!.y);
+	const extendedBox = await drawer.getByRole('heading', { name: '扩展信息' }).boundingBox();
+	expect(basicBox && geoBox && extendedBox).toBeTruthy();
+	expect(basicBox!.y).toBeLessThan(geoBox!.y);
+	expect(geoBox!.y).toBeLessThan(extendedBox!.y);
 
 	// The raw record stays available and contains the behavior payload.
-	await drawer.locator('summary').filter({ hasText: '扩展信息与原始告警记录' }).click();
 	const rawRecord = drawer
 		.locator('pre')
 		.filter({ hasText: '"event_type":"behavior"' })

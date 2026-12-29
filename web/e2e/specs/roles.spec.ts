@@ -4,6 +4,7 @@ import {
 	expandGroupForSignature,
 	loginAs,
 	openAlertDrawer,
+	selectAlertDrawerTab,
 	waitForAlertRow
 } from '../flows';
 import { HIGH_ALERT, SCAN_ALERT } from '../seed-data';
@@ -37,6 +38,7 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 	await expect(page.getByLabel(/^选择告警组 /).first()).toBeEnabled();
 
 	const drawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toBeDisabled();
 	await expect(drawer.getByRole('button', { name: '已关闭', exact: true })).toBeDisabled();
 	await expect(drawer.locator('#alert-note')).toBeDisabled();
@@ -67,6 +69,7 @@ test('analyst can triage alerts but cannot open settings', async ({ page }) => {
 	await waitForAlertRow(page, SCAN_ALERT.signatureZh);
 
 	const drawer = await openAlertDrawer(page, SCAN_ALERT.signatureZh);
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 	const ackButton = drawer.getByRole('button', { name: '已确认', exact: true });
 	await expect(ackButton).toBeEnabled();
 	const [response] = await Promise.all([

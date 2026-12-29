@@ -3442,6 +3442,24 @@ mod tests {
     }
 
     #[test]
+    fn both_templates_enable_alert_payload_and_flow_metadata() {
+        let mut config = Config::default();
+        let expected = "        - alert:\n            # Rule metadata (attack_target/tag/cve/mitre_*/confidence) is only\n            # emitted when this is nested under the alert type.\n            metadata:\n              rule:\n                metadata: yes\n              flow: true\n            # Payload of the packet that triggered the rule. `payload` is\n            # Base64, `payload-printable` is the lossy text view, and\n            # `payload-length` reports the emitted length (capped by the\n            # buffer size below). Suricata 8 writes all three at the top\n            # level of the alert record.\n            payload: yes\n            payload-printable: yes\n            payload-length: yes\n            payload-buffer-size: 4kb\n";
+        for mode in [
+            crate::config::CaptureMode::AfPacket,
+            crate::config::CaptureMode::AfXdp,
+        ] {
+            config.capture.mode = mode;
+            let rendered = render_suricata_yaml(&config).unwrap();
+            assert!(
+                rendered.contains(expected),
+                "{mode:?} template is missing the alert payload/metadata block:\n{rendered}"
+            );
+            assert!(first_unrendered_placeholder(&rendered).is_none());
+        }
+    }
+
+    #[test]
     fn rendering_pcap_modes_changes_the_pcap_log_block() {
         let mut config = Config::default();
         config.pcap.ring_dir = Some(PathBuf::from("/var/lib/sentinel/pcap/custom-ring"));

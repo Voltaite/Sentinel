@@ -4,7 +4,7 @@ import path from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
 import { deleteAlerts, insertAlert, type SeedAlert } from '../ch';
-import { loginAs } from '../flows';
+import { loginAs, selectAlertDrawerTab } from '../flows';
 import { readState } from '../state';
 
 const ET1_SIGNATURE = 'ET REMOTE_ACCESS NetSupport Remote Admin Checkin';
@@ -341,8 +341,11 @@ test('grouped alert rows show rule breakdown, events, raw alerts and mixed triag
 	const drawer = page.getByRole('dialog', { name: '告警详情' });
 	await expect(drawer).toBeVisible();
 	await expect(drawer.getByRole('heading', { name: ET1_ZH })).toBeVisible();
+	await selectAlertDrawerTab(drawer, '关联');
 	await expect(drawer.getByRole('heading', { name: '关联告警' })).toBeVisible();
+	await selectAlertDrawerTab(drawer, '详情');
 	await expect(drawer.getByTestId('alert-geo-section')).toBeVisible();
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 
 	// Single-alert triage leaves the rest open: the group row shows mixed state
 	// and keeps the group expanded with freshly reloaded events.
@@ -747,6 +750,7 @@ if (SHOTS_DIR) {
 		const drawer = page.getByRole('dialog', { name: '告警详情' });
 		await expect(drawer).toBeVisible();
 		await shot('alert-groups-drawer-1440x900.png');
+		await selectAlertDrawerTab(drawer, '处置与 AI');
 		await Promise.all([
 			page.waitForResponse(
 				(res) =>

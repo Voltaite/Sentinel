@@ -73,6 +73,16 @@ outputs:
             metadata:
               rule:
                 metadata: yes
+              flow: true
+            # Payload of the packet that triggered the rule. `payload` is
+            # Base64, `payload-printable` is the lossy text view, and
+            # `payload-length` reports the emitted length (capped by the
+            # buffer size below). Suricata 8 writes all three at the top
+            # level of the alert record.
+            payload: yes
+            payload-printable: yes
+            payload-length: yes
+            payload-buffer-size: 4kb
         - flow
         - http
         - dns

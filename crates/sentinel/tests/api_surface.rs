@@ -511,6 +511,7 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/alerts/{alert_id}/timeline", &["get"]),
     ("/api/v1/alerts/{alert_id}/export", &["get"]),
     ("/api/v1/alerts/{alert_id}/raw", &["get"]),
+    ("/api/v1/alerts/{alert_id}/payload", &["get"]),
     ("/api/v1/alerts/{alert_id}/ai", &["get", "delete"]),
     ("/api/v1/alerts/{alert_id}/ai/analyze", &["post"]),
     ("/api/v1/alerts/{alert_id}/ai/messages", &["post"]),
@@ -1211,7 +1212,8 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
     sensors.sort();
     assert_eq!(sensors, vec!["sensor-a".to_owned(), "sensor-b".to_owned()]);
 
-    // 3. Timeline per-table limit sets `truncated`.
+    // 3. Timeline per-table limit keeps the newest 200 rows and sets
+    //    `truncated`; the base alert is the oldest row and is dropped.
     let response = app
         .clone()
         .oneshot(with_cookie(
@@ -1223,15 +1225,23 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
     assert_eq!(response.status(), StatusCode::OK);
     let timeline = body_json(response).await;
     assert_eq!(timeline["truncated"], true);
-    assert_eq!(timeline["items"].as_array().unwrap().len(), 200);
-    let first = &timeline["items"][0];
+    let items = timeline["items"].as_array().unwrap();
+    assert_eq!(items.len(), 200);
+    let first = &items[0];
     assert_eq!(first["kind"], "alert");
+    assert_eq!(first["alert_id"], "500001", "{first}");
+    assert_eq!(first["signature"], "test sig", "{first}");
+    assert_eq!(first["category"], "test", "{first}");
+    assert_eq!(first["action"], "allowed", "{first}");
+    assert_eq!(first["proto"], "TCP", "{first}");
+    assert_eq!(first["app_proto"], "http", "{first}");
     assert!(
         first["summary"]
             .as_str()
             .is_some_and(|summary| summary.starts_with("告警：")),
         "{first}"
     );
+    assert_eq!(items.last().unwrap()["alert_id"], "500200", "{timeline}");
 
     store
         .bootstrap_client()

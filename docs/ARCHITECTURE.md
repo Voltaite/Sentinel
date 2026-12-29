@@ -154,7 +154,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 #### 解析模型 crate（`crates/sentinel-eve`）
 
 - 纯解析模型库：不接触 socket、spool 或 ClickHouse，便于独立测试与复用。
-- 输出 `Alert` / `Flow` / `Dns` / `Http` / `Tls` / `Stats` / `Anomaly` / `Unknown` 类型，并保留原始 JSON 行 `raw`。
+- 输出 `Alert` / `Flow` / `Dns` / `Http` / `Tls` / `Stats` / `Anomaly` / `Unknown` 类型，并保留原始 JSON 行 `raw`。Suricata 8 告警顶层 `payload`（Base64）/`payload_printable`/`payload_length`/`direction` 与 `alert.flow` 内嵌流端点（`src_ip`/`dest_ip`/`src_port`/`dest_port`）在模型中为可选字段；`payload` 为触发规则的单报文载荷，不做整条会话提取。
 - `Anomaly` 字段含 Suricata 8 的 `type`（`decode`/`stream`/`applayer`/`unknown`）、`event`、`layer`（`proto_detect`/`parser`/`proto_parser` 或旧协议名）、`app_proto`、`code`、`description`；缺失字段为 `None`，未知字段忽略。
 - 对未知 `event_type`、未知字段宽容处理；坏 JSON 或缺时间戳报错；时间兼容多种 ISO-8601 形式。
 - 告警分类到 12 个 EventType（含 `protocol_anomaly` 与 `other`）：按 category > tag > `ET REMOTE_ACCESS ` 签名前缀 > MITRE tactic 顺序匹配，内置映射表加 SQLite `event_type_map` 可叠加。行为检测引擎告警不走该映射，直接写入 6 种行为 `event_type` 字符串（`behavior` 与 5 个 `behavior_*`）；`protocol_anomaly` 已可解析/映射，但协议异常告警由下方映射路径直接写入，不经过分类器。
@@ -242,7 +242,10 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - `GET /api/v1/alerts/{alert_id}/related`：返回四组结果 `same_flow`（同流，按 `flow_id` 分组；`community_id` 仅展示，不参与分组）、`same_five_tuple`、`same_src`、`same_dst`。`flow_id=0` 跳过同流组；未指定地址跳过对应侧源/目的组，空 `proto` 或两侧均未指定跳过五元组组，避免零元组协议异常互相串联；真实 IP 的 `flow_id=0` 行为告警仍可按源/目的地址关联。
 - 窗口默认 3600 秒、最大 86400 秒；每组上限 200（`RELATED_GROUP_LIMIT`）。
 - 只做分组展示，不做攻击链推断。
-- 另有 `/api/v1/alerts/{alert_id}/timeline` 与告警列表的 occurrence 聚合。
+- `GET /api/v1/alerts/{alert_id}/payload`：复用告警点查与 `alerts.raw` JSON 解析，返回顶层 `payload_printable`（经 `sanitize_string` 同套脱敏）、`payload`（Base64 原样）与 `payload_length`；无 payload/旧告警/行为与协议异常 raw/解析失败返回 `has_payload=false`；`Read` 权限，成功（含 `has_payload=false`）写 `alert.payload` 审计。
+- 告警详情 `AlertItem.flow_summary`（仅详情填充，列表/关联/导出不填）：优先取 `alerts.raw` 顶层 `flow` 对象（`pkts_toserver`/`pkts_toclient`/`bytes_*`/`start`/流端点，`source="alert_flow"`，缺失 `state`/`end` 省略）；否则按 `sensor_id + flow_id` 在告警时间 ±1 小时查 `flows` 表最近一条（`source="flow_record"`，`flow_state`/`flow_start`/`flow_end`/`src_ip`/`dest_ip`）；均无则省略。`flow_id=0` 无摘要。方向以流首包发起方为基准。
+- `/api/v1/alerts/{alert_id}/timeline`：五张表（alerts/flows/dns/tls/http）各取 `ORDER BY ts DESC LIMIT 200` 后合并按 ts 升序，`truncated=true` 表示较早记录被丢弃；`TimelineEntry` 保留兼容 `summary`，新增按 kind 的结构化可选字段（alert/flow/dns/http/tls；HTTP `uri` 经 `sanitize_string` 脱敏；空串省略仅作用于 alert 的 `category`/`action`/`proto`/`app_proto`、flow 的 `flow_state` 与各 kind 的 `pcap_ref`，其它字符串列按原值返回），`flow_id=0` 返回空时间线。
+- 另有告警列表的 occurrence 聚合。
 
 #### Triage 状态 —— 已实现
 
@@ -260,7 +263,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 #### 审计 —— 已实现
 
 - SQLite 追加写表 `audit_log`（append-only）。
-- 记录：登录成功/失败/限流、登出、token 操作、用户管理、各写操作（告警状态、告警 AI 研判/追问/清空 `alert.ai.*`、pcap 下载、规则更新/回滚、设置修改、NTP 应用/重同步、抑制增删等）。
+- 记录：登录成功/失败/限流、登出、token 操作、用户管理、各写操作（告警状态、告警载荷读取 `alert.payload`、告警原始记录/导出 `alert.raw`/`alert.export`、告警 AI 研判/追问/清空 `alert.ai.*`、pcap 下载、规则更新/回滚、设置修改、NTP 应用/重同步、抑制增删等）。
 - `details` 为 JSON，统一脱敏并限制 2048 字节（超限存 `{"truncated":true}`）。
 - 查询接口 `GET /api/v1/audit` 仅 admin 可用。
 
@@ -494,7 +497,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - REST API 前缀 `/api/v1`。
 - SSE：`GET /api/v1/stream/alerts`（`text/event-stream`，事件 `alert` / `lag`，支持 `Last-Event-ID`）；当前实现每 2 秒轮询 ClickHouse 并扇出，代码注释预留后续改为 writer 钩子。
 - OpenAPI 由 utoipa 生成，仓库契约 `docs/openapi.json`（`sentinel openapi --output docs/openapi.json`）；前端类型 `web/src/lib/api/schema.ts` 由 `pnpm -C web gen:api` 从 openapi.json 生成；`scripts/openapi-check.sh` 校验两者一致。
-- 主要资源：alerts（列表支持可选 `cidr` 筛选；详情下含 AI 研判 `GET/DELETE /alerts/{alert_id}/ai`、`POST /alerts/{alert_id}/ai/analyze`、`POST /alerts/{alert_id}/ai/messages`）、flows（列表支持可选 `cidr` 筛选）、events/{event_type}、dashboard、overview、rules、assets、passive（hosts/profile/domains/urls/certificates/services）、watchlist（targets/targets/{id}/hits/groups/export/import）、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。`cidr` 参数仅 `/api/v1/alerts` 与 `/api/v1/flows` 列表端点支持（`/alerts/timeseries`、`/alerts/groups`、`/dashboard` 不接受）。
+- 主要资源：alerts（列表支持可选 `cidr` 筛选；详情下含载荷 `GET /alerts/{alert_id}/payload`、原始记录 `/raw`、结构化时间线 `/timeline`、AI 研判 `GET/DELETE /alerts/{alert_id}/ai`、`POST /alerts/{alert_id}/ai/analyze`、`POST /alerts/{alert_id}/ai/messages`）、flows（列表支持可选 `cidr` 筛选）、events/{event_type}、dashboard、overview、rules、assets、passive（hosts/profile/domains/urls/certificates/services）、watchlist（targets/targets/{id}/hits/groups/export/import）、suppressions、audit、settings、health、sensor、pcap、stream/alerts、users、auth。`cidr` 参数仅 `/api/v1/alerts` 与 `/api/v1/flows` 列表端点支持（`/alerts/timeseries`、`/alerts/groups`、`/dashboard` 不接受）。
 - 告警详情抽屉对 `rule_source=behavior` 与 `rule_source=protocol_anomaly` 自动按需读取 `/raw`（共享 `needsRawEvidence`）：行为检测展示「行为检测证据」区块，协议异常展示「协议异常证据」区块（`web/src/lib/alerts/anomaly.ts`，未知类型/层级映射为中文或原值，不显示内部 snake_case 字段名/上游品牌；异常类型缺失显示「未知」、事件标识缺失显示「—」、其余缺失省略，层级/事件标识/应用协议/描述超 256 字符截断加「…」，清洗控制/双向控制字符与品牌变体）；事件类型标签含「协议异常」，来源徽标含「协议异常检测」，`event_type` 筛选 datalist 自动含该类型。前端 `isUnspecifiedAddress`/`formatAlertEndpoints`/`formatGroupEndpoints` 统一把 `::`、`0.0.0.0`、`::ffff:0.0.0.0`、全零 IPv6 与空串显示为「—」（两侧均未指定时端点整体单个「—」）；组列表、原始告警行、抽屉头部/基本信息与 Geo 区块共用该规则，Geo 对未指定地址显示「—」/无可用地理信息且不渲染 IP 画像链接。
 
 #### 认证、授权与安全
@@ -516,7 +519,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 |---|---|
 | `mod.rs` | 进程级并发闸门 `Runtime`（全局信号量 `MAX_CONCURRENT_AI_REQUESTS = 2` + 活动告警 ID 集合）、`AiPermit`（RAII 释放全局槽与告警占位）、`AiError` 错误分类与中文文案 |
 | `client.rs` | OpenAI 兼容 `POST {base_url}/chat/completions` 客户端：非流式首次结论（`stream: false`，取 `choices[0].message.content`）与流式追问（`stream: true`，解析 SSE `data:` 与 `choices[0].delta.content`）；`Authorization: Bearer <ai.api_key>`（key 为空时不发）；关闭重定向；总超时 `ai.timeout_secs` 覆盖请求、响应体与流读取；输出字符上限 `max_output_tokens * 8`，响应体字节上限按字符上限 ×4 + 64 KiB 元数据 |
-| `context.rs` | 受限上下文 JSON 组装（`build_context`/`fit_context`/`serialize_context`）：告警字段投影、处置状态、关联告警计数与每组最多 5 条样本、同传感器同签名近 7 天统计、匹配的抑制规则（最多 10 条）、行为/协议异常证据摘要；不包含原始 EVE、PCAP、时间线、主告警 `alert_id`/`flow_id`/`community_id`/`sensor_id`/`pcap_ref` |
+| `context.rs` | 受限上下文 JSON 组装（`build_context`/`fit_context`/`serialize_context`）：告警字段投影、处置状态、关联告警计数与每组最多 5 条样本、同传感器同签名近 7 天统计、匹配的抑制规则（最多 10 条）、行为/协议异常证据摘要，以及普通规则告警带有 `payload_printable` 时经脱敏并截断到 2 KB 的 `payload`（含 `truncated`，不发送 Base64 `payload`、原始 EVE/PCAP/时间线）；不包含主告警 `alert_id`/`flow_id`/`community_id`/`sensor_id`/`pcap_ref` |
 | `prompt.rs` | 固定中文系统/结论/追问提示词；上下文作为数据包在 `<alert_context>` 中，把 `<`/`>`/`&` 转义为 `\u003c`/`\u003e`/`\u0026` 防止伪造闭合标签；追问历史按最近最多 10 条消息、总字符 ≤20,000 裁剪 |
 | `verdict.rs` | 从模型文本中提取第一个合法 JSON 对象（扫描窗口 ≤256 KiB、最多 16 个候选 `{`），校验并收敛首次结论：`verdict` 必填且只能是 `true_positive`/`false_positive`/`uncertain`，`confidence` 截到 0..=100，`summary` ≤1000 字符，`reasons` ≤8 条/每条 ≤500 字符，`suggested_action` ≤1000 字符，`missing_context` ≤8 条/每条 ≤500 字符；非核心字段类型错误只丢弃该字段，核心 `verdict` 无效则 `parsed=null` 并保留原文 |
 | `store.rs` | SQLite `alert_ai_messages` 线程读写：按 `seq` 追加、事务内分配 `seq`、加载最新 `verdict` 与问答条目、更新流式回答 `content`/`complete`、按行删除或按告警清空 |
@@ -590,7 +593,7 @@ ClickHouse writer（批写：1s / 10000 行；失败落 spool，退避重放）
    ▼
 ClickHouse（alerts / flows / dns / tls / http / pcap / sensor_stats / …）
    ▼
-API 查询 / SSE（2s 轮询）/ WebUI（告警详情按需读取 /raw 展示行为检测/协议异常证据）
+API 查询 / SSE（2s 轮询）/ WebUI（告警详情：交互内容页签自动读取 /payload 并按需 /raw 展示行为/协议异常证据与 PCAP；详情读取 /{alert_id} 计算 flow_summary；时间线读取结构化 /timeline）
 ```
 
 旁路：`[behavior].enabled = true`（默认关闭，修改需重启）时，`behavior::supervise` 按周期从 ClickHouse `flows`/`dns`/`tls`/`http` 读取回看窗口，跑原有四类模型与新增五个未知威胁基线模型，经 SQLite `behavior_cooldowns`/`behavior_seen` 冷却与基线后构造 `alerts` 行（`flow_id=0`）送入同一个 writer channel；告警写入后再经 API/SSE 与详情证据区展示。

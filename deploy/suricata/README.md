@@ -203,7 +203,7 @@ outputs:
             extended: yes
 ```
 
-规则 metadata 必须嵌在 alert 类型里面：
+规则 metadata 必须嵌在 alert 类型里面（模板同时开启告警载荷与流元数据）：
 
 ```yaml
       types:
@@ -211,12 +211,34 @@ outputs:
             metadata:
               rule:
                 metadata: yes
+              flow: true
+            payload: yes
+            payload-printable: yes
+            payload-length: yes
+            payload-buffer-size: 4kb
 ```
 
 eve-log 顶层的 `metadata` 是“是否输出顶层 metadata”的布尔开关，把
 `metadata: {rule: ...}` 放在顶层会被静默忽略；嵌套正确后 `attack_target`、
 `tag`、`cve`、`mitre_*`、`confidence` 才会出现在 `alert.metadata` 里，否则
 富化列会一直是空的。
+
+### 告警载荷与流元数据
+
+- `payload: yes` / `payload-printable: yes` / `payload-length: yes` 输出触发规则的
+  **单报文**载荷：Suricata 8 实测 `payload`（Base64）、`payload_printable`（有损可读
+  文本，非可打印字节为 `.`）与 `payload_length` 位于 alert 记录**顶层**（不在
+  `alert` 子对象内）。`payload-buffer-size: 4kb` 限制单报文输出，实测最多 4095 字节，
+  `payload_length` 为截断后实际长度。不是整条会话，也不开启 HTTP body。
+- `metadata.flow: true` 与 `rule.metadata` 并存。Suricata 8.0.9 实测 alert 顶层
+  `flow` 对象无论该选项与否都会输出，含 `pkts_toserver`/`pkts_toclient`/
+  `bytes_toserver`/`bytes_toclient`/`start` 与流端点 `src_ip`/`dest_ip`/`src_port`/
+  `dest_port`（无 `state`/`end`）；保留该开关对齐配置意图。
+- 修改/升级模板后需重新 `sudo sentinel --config /etc/sentinel/sentinel.toml capture render`
+  并重启 Suricata 才对新告警生效；旧渲染结果不会自动更新。可在临时目录用
+  `suricata -T -c /tmp/.../rendered.yaml -l /tmp/.../log` 校验渲染后的 YAML（两个
+  引擎模板均需可加载；不要覆盖运行中的 `/run/sentinel/suricata.yaml`）。
+  `crates/sentinel/assets/replay.yaml` 同步开启相同 alert 选项用于回放。
 
 `scripts/suricata-dev.sh` 用 `sudo` 以 root 起 Suricata。`sentinel-capture`
 组权限模型只在 systemd 路径验证过（见 `deploy/systemd/README.md`）；dev 脚本

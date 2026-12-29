@@ -477,6 +477,20 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
   `TimeoutStartSec=1800`。合并后 ~53.7 万条规则冷启动实测 877 秒，systemd 默认
   超时或 300 秒的 drop-in 会在启动中途杀掉 Suricata，导致启动失败与采集中断；
   修改 drop-in 后执行 `systemctl daemon-reload`。
+- **告警载荷与流元数据采集**：两个模板与 `replay.yaml` 的 `alert` 输出新增
+  `payload: yes`、`payload-printable: yes`、`payload-length: yes`、
+  `payload-buffer-size: 4kb`，并在 `metadata` 下同时保留 `rule.metadata: yes` 与
+  `flow: true`。Suricata 8 实际把 `payload`（Base64）、`payload_printable`（有损
+  可读文本）与 `payload_length` 写在 alert 记录顶层；4KB buffer 实测单报文最多输出
+  4095 字节，`payload_length` 是截断后的输出长度。`payload` 只是触发规则的单报文
+  载荷（不是整条会话），随 `alerts.raw` 入库并随 `alerts` 保留 180 天，Base64 内容
+  不做解码/脱敏，启用后需关注 `alerts.raw` 存储增长。部署/升级后需重新执行
+  `sudo sentinel --config /etc/sentinel/sentinel.toml capture render` 并重启
+  Suricata 才对新告警生效；旧告警不会补采 payload/flow 对象。售后可用
+  `suricata -T -c <渲染后的 yaml>` 校验配置（在临时目录验证，不影响运行中服务）。
+  `metadata.flow: true` 在 Suricata 8.0.9 上被接受，但实测 alert 的顶层 `flow` 对象
+  无论该开关与否都会输出（含 `pkts_toserver`/`pkts_toclient`/`bytes_toserver`/
+  `bytes_toclient`/`start` 与流端点，无 `state`/`end`）；保留该开关以对齐配置意图。
 
 ### 2.5 告警抑制（syslog 外发过滤）
 
@@ -1450,7 +1464,7 @@ max_output_tokens = 1024 # 64..=8192
 
 - **设置页与生效**：WebUI「设置 → 配置编辑 → AI 研判」分组含 5 个普通字段（`ai_enabled`/`ai_base_url`/`ai_model`/`ai_timeout_secs`/`ai_max_output_tokens`）与独立的「AI API 密钥」只写控件（`ai_api_key`/`ai_api_key_configured`；已配置只显示“已配置 API 密钥”，不回显）。本地校验 `base_url` 绝对 URL/禁止凭据/query/fragment 与区间。保存并 apply 后 `ai.*` 属于热生效字段，**无需重启** `sentinel serve`，新请求直接使用新配置。`GET /api/v1/settings` 与导出对已配置密钥只返回 `***`（导入时 `***` 保持、空串清除）；密钥不写入 SQLite 快照、日志、审计或错误响应。历史线程与上下文快照保留在 SQLite `alert_ai_messages`，刷新/重新打开抽屉仍可恢复；若 `ai.enabled=false` 或缺少 `base_url`/`model`（`available=false`），前端按设计不渲染历史内容，仅管理员看到未配置提示，修正配置并 apply 后恢复可见。
 - **请求方式与限制**：只用 `POST {base_url}/chat/completions`，请求体仅 `model`/`messages`/`max_tokens`/`stream`（不传 `temperature`/`response_format`/tool calling）；API Key 非空时作为 `Authorization: Bearer`；按 OpenAI 兼容 `choices[0].message.content`（非流式首次研判）与 SSE `choices[0].delta.content`（追问）解析。进程级全局并发上限 2，同一告警同时只允许一个在途请求（重复请求 409），等待全局槽超时也会 503；清空与在途互斥（在途时 409）；`ai.timeout_secs` 覆盖整个上游请求/响应体/流读取。
-- **上下文与数据出网（合规必读）**：首次研判会向 `base_url` 对应模型服务发送固定提示词与受限告警上下文 JSON，包括告警签名/分类/严重级别/五元组/国家与 ASN、资产名称/分组/关键级别、MITRE/tags/CVE、处置状态/备注/负责人用户名、近 1 小时关联告警的计数与紧凑样本、同传感器同签名近 7 天统计、匹配的抑制规则、行为或协议异常证据摘要；追问还会发送问题、历史问答与结论。**不发送原始 EVE、PCAP、时间线或 `pcap_ref`**。启用前管理员需评估外部云 API 的数据处理/合规要求；如不允许出网，可使用受控内网模型（`http://`/`https://`）并限制出向访问。`reqwest` 默认读取服务环境变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，经代理出网时代理同样可见上下文；systemd 部署如需代理应在 unit 环境配置。
+- **上下文与数据出网（合规必读）**：首次研判会向 `base_url` 对应模型服务发送固定提示词与受限告警上下文 JSON，包括告警签名/分类/严重级别/五元组/国家与 ASN、资产名称/分组/关键级别、MITRE/tags/CVE、处置状态/备注/负责人用户名、近 1 小时关联告警的计数与紧凑样本、同传感器同签名近 7 天统计、匹配的抑制规则、行为或协议异常证据摘要；普通规则告警带有触发载荷时，还会发送**脱敏并截断到 2 KB 的 `payload_printable`**（`payload.truncated` 标明是否截断，不发送 Base64 `payload`）；追问还会发送问题、历史问答与结论。**不发送原始 EVE、PCAP、时间线或 `pcap_ref`**。启用前管理员需评估外部云 API 的数据处理/合规要求；如不允许出网，可使用受控内网模型（`http://`/`https://`）并限制出向访问。`reqwest` 默认读取服务环境变量 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`，经代理出网时代理同样可见上下文；systemd 部署如需代理应在 unit 环境配置。
 - **计费与配额**：Sentinel 不提供每日配额、月度预算或自动限流计费；每次点击「AI 研判」/「重新研判」或发送追问都会发起一次上游请求，可能按模型服务的 token 用量计费。并发 2、超时与 `max_output_tokens` 只是资源保护，不是费用上限。建议使用受控密钥/额度并向供应商设置预算告警。
 - **排障**：
 
@@ -1508,6 +1522,47 @@ max_output_tokens = 1024 # 64..=8192
   每轮 warn 并保持游标，`sentinel migrate`/`serve` 的 schema 迁移会创建该表。
   不提供手动标记/解除或主机级状态接口。
 
+### 2.14 告警载荷、流摘要与结构化时间线
+
+- **接口**：`GET /api/v1/alerts/{alert_id}/payload` 与 `/raw` 参数语义一致
+  （`sensor_id`/`from`/`to`，窗口校验与 404/503 映射相同），返回
+  `{alert_id, has_payload, payload_printable?, payload?, payload_length?}`；需要认证
+  与 `Read` 权限（viewer/analyst/admin 及 read-scope token 均可读），成功请求（含
+  `has_payload=false` 的 200）写 `alert.payload` 审计（对象类型 `alert`、对象 ID 为
+  告警 ID），404 不写审计。旧告警、无 raw、行为/协议异常告警（raw 非 EVE）与 raw
+  解析失败返回 `has_payload=false`；`payload_printable` 走与 `/raw` 相同的字符串
+  脱敏，Base64 `payload` 原样返回（不解码不脱敏）。进入告警抽屉的「交互内容」页签
+  自动请求该接口，视图写审计；`GET /api/v1/alerts/{alert_id}/ai` 读取历史上下文不会
+  写 `alert.payload` 审计。
+- **流摘要（`AlertItem.flow_summary`）**：仅告警详情填充，列表/关联/导出不填；
+  优先级为 1）`alerts.raw` 顶层 `flow` 对象（`pkts_*`/`bytes_*`/`start` 与流端点，
+  `source="alert_flow"`，缺 `state`/`end` 时省略对应字段，`start` 归一化为 RFC 3339）；
+  2）`flows` 表按 `sensor_id + flow_id` 在告警时间 ±1 小时内查最近一条
+  （`source="flow_record"`，含 `flow_state`/`flow_start`/`flow_end`/`src_ip`/`dest_ip`）；
+  3）无数据省略。`flow_id=0` 直接无摘要。`toserver/toclient` 与流端点的发起方以
+  流首包方向为准；回包方向告警的顶层 `src_ip/dest_ip` 可能与流发起方相反，不要用
+  它当流方向。`flows` 表仅保留 14 天，超过 14 天的旧告警若无 raw flow 对象则没有
+  流摘要（界面显示「无流量统计」）。
+- **结构化时间线**：`GET /api/v1/alerts/{alert_id}/timeline` 五张表（alerts/flows/
+  dns/tls/http）各自改为 `ORDER BY ts DESC LIMIT 200` 后再合并升序，`truncated=true`
+  表示**较早记录被丢弃**（每类保留最新 200 条，当前告警条目本身也可能因同一流告警
+  超过 200 条而被截掉），与旧版“保留最早 200 条”语义相反。`TimelineEntry` 保留
+  `summary` 兼容，新增按 kind 的结构化可选字段（alert: `alert_id/severity/signature/
+  signature_zh/category/action/proto/app_proto/pcap_ref`；flow: `flow_state/bytes_*/
+  packets_*/flow_start/flow_end/pcap_ref`；dns: `query/query_type/rcode/answers/
+  pcap_ref`；http: `method/hostname/uri/status/request_body_len/response_body_len/
+  pcap_ref`；tls: `sni/tls_version/ja3/ja4/pcap_ref`）；空字符串省略仅作用于 alert 的
+  `category`/`action`/`proto`/`app_proto`、flow 的 `flow_state` 与各 kind 的 `pcap_ref`，
+  其它字符串列按原值返回；HTTP `uri` 走 `sanitize_string` 脱敏；`flow_id=0` 仍返回空时间线且前端不请求/隐藏窗口
+  按钮。窗口 300/3600/86400 秒；`http.hostname`/`dns.query`/`tls.sni` 沿用既有未脱敏
+  口径（见 `KNOWN_ISSUES.md`）。
+- **排障**：确认 `sentinel capture render` 与 Suricata 重启后新告警的 raw 是否含顶层
+  `payload*` 字段（`SELECT raw FROM sentinel.alerts WHERE alert_id=...`）；确认
+  `flows` 行是否在告警时间 ±1 小时内（14 天保留）；详情流摘要 `source` 可区分
+  `alert_flow` 与 `flow_record`；载荷接口 404 检查窗口参数与
+  `sensor_id`，503 看 ClickHouse 可达性/超时；时间线截断或缺失时先核对 `flow_id`
+  与 `flow_id=0`、以及各表最新 200 条限制。
+
 ## 3. 认证、RBAC 与审计
 
 - 角色：`admin`（全部配置、用户、令牌、审计、规则/资产写）、`analyst`（只读 +
@@ -1527,7 +1582,8 @@ max_output_tokens = 1024 # 64..=8192
   `trusted_proxies`，否则审计里是代理 IP。
 - 审计记录在 SQLite `audit_log`（登录成功/失败/限速、登出、用户/口令/禁用/角色
   更新/管理员重置口令、令牌创建/删除、设置操作、NTP 主机控制
-  `system.ntp_apply`/`system.ntp_resync`、资产/规则写、告警 AI 研判
+  `system.ntp_apply`/`system.ntp_resync`、资产/规则写、告警载荷读取
+  `alert.payload`（及 `alert.raw`/`alert.export`）、告警 AI 研判
   `alert.ai.analyze`/`alert.ai.ask`/`alert.ai.clear`、追踪清单写
   `watchlist.target.create`/`watchlist.target.update`/`watchlist.target.delete`/
   `watchlist.target.import`/`watchlist.group.create`/`watchlist.group.update`/

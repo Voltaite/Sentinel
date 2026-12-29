@@ -2,6 +2,72 @@
 
 ## 未发布
 
+### 告警详情抽屉重构：顶部摘要 + 页签，补齐 payload、流向与时间线（2026-12-28）
+
+**背景**
+
+原告警详情抽屉在单列里堆叠 12 个区块，五元组/IP 在头部、基本信息与地理信息重复，
+滚动区嵌套时间线/抑制/原始记录/上下文多个滚动条，缺少触发报文载荷、双向流向与
+结构化时间线。本次将抽屉改为固定顶部摘要 + 5 页签，并补齐后端采集/接口/契约与
+前端交互。
+
+**主要变化**
+
+- 采集模板与回放（`deploy/suricata/suricata-af-packet.yaml.tmpl`、
+  `suricata-af-xdp.yaml.tmpl`、`crates/sentinel/assets/replay.yaml`）：alert 下新增
+  `payload: yes`、`payload-printable: yes`、`payload-length: yes`、
+  `payload-buffer-size: 4kb`，metadata 下新增 `flow: true`；Suricata 8 实测 payload
+  三字段位于 alert 顶层，4KB buffer 最多输出 4095 字节。`crates/sentinel-eve` 解析
+  `payload`/`payload_printable`/`payload_length`/`direction` 与 alert flow 端点。
+- 后端接口（`crates/sentinel/src/api/alerts.rs`、`mod.rs`、`crates/sentinel/src/ai/context.rs`）：
+  - 新增 `GET /api/v1/alerts/{alert_id}/payload`（Read 权限，成功写 `alert.payload`
+    审计，参数与 `/raw` 一致；返回 `has_payload`/`payload_printable`（脱敏）/
+    `payload`（Base64 原样）/`payload_length`，无 payload/旧告警/行为异常 raw 返回
+    `has_payload=false`）；修复字符串脱敏对已脱敏 `[REDACTED]` 的幂等性。
+  - `AlertItem.flow_summary`（仅详情填充，`source: alert_flow | flow_record`）：
+    `alerts.raw.flow` 优先，回退 `flows` 表告警时间 ±1 小时最近一条；`flow_id=0`
+    省略；方向以流首包发起方为准；`alert_flow` 缺失 `state`/`end` 时省略。
+  - `/alerts/{alert_id}/timeline` 五表各取 `ORDER BY ts DESC LIMIT 200` 合并升序
+    （较早记录被截断）；`TimelineEntry` 保留 `summary` 并新增按 kind 的结构化可选
+    字段（alert/flow/dns/http/tls；HTTP `uri` 脱敏）；`flow_id=0` 保持空时间线。
+  - AI 上下文：有 `payload_printable` 时经脱敏后截断到 2 KB（附 `truncated` 标记）
+    加入上下文，超限按既定顺序裁剪（evidence 之后丢弃 payload）；不发送原始 EVE/
+    Base64 payload。
+- 前端（`web/src/lib/components/alerts/AlertDrawer.svelte` 拆分为 Header/Interaction/
+  Timeline/Related/TriageAi/Detail 子组件，`web/src/lib/alerts/{payload,flow,timeline}.ts`，
+  `web/src/lib/api/client.ts`）：固定顶部摘要（级别带、状态徽标、签名/原文、时间、
+  五元组+协议、规则方向、流字节摘要 + 比例条、导出/关闭）；5 页签（交互内容/时间线/
+  关联/处置与 AI/详情，默认交互内容，方向键/Home/End 键盘切换，切告警重置）；抽屉仅
+  内容区单滚动条；payload 文本/Hex+ASCII（16 字节一行）、无 payload 原因文案；流向
+  比例条标注「按流首包方向」；时间线窗口 5m/1h/24h、结构化条目与 summary 回退、
+  当前告警高亮、点击切换告警、截断/无流提示；详情页签保留基本信息/地理/扩展（含
+  规则方向）/原始记录/原始数据。
+- 契约与文档：`docs/openapi.json` 与 `web/src/lib/api/schema.ts` 增加新路由/DTO；
+  `web/DESIGN_SCIFI.md` §5.2、`docs/USER.md`、`ADMIN.md`、`INSTALL.md`、`UPGRADE.md`、
+  `ARCHITECTURE.md`、`KNOWN_ISSUES.md` §4.17、`deploy/suricata/README.md`、`CONTEXT.md`
+  同步；审计动作标签新增 `alert.payload`。
+
+**测试与验证**
+
+- Rust：新增/更新 `sentinel-eve` fixture/模型测试，`api/alerts.rs`、`ai/context.rs`
+  单测（脱敏幂等/精确 payload 断言、flow_summary 两来源与回退、时间线结构化/截断/
+  URI 脱敏、AI payload 2KB 截断）；新增 `tests/alert_payload_flow_timeline.rs`
+  （含 ClickHouse ignored 用例）。
+- 前端：Vitest 覆盖 payload/flow/timeline 纯函数、请求客户端与组件契约；E2E 适配
+  抽屉页签/新文案并新增 `alert-payload-flow-timeline.spec.ts` 覆盖交互内容载荷/
+  hex/审计、flow_summary 三态、结构化时间线/窗口/高亮/切换、截断与 summary 回退、
+  键盘导航与重置。
+- 全量门禁结果以本切片最终验证为准。
+
+**已知限制**
+
+- payload 为触发规则单报文且受 4KB buffer 限制（实测 4095 字节）；Base64 不解码
+  不脱敏；旧告警不补采；随 `alerts.raw` 保留 180 天，需关注存储增长。
+- `flows` 14 天保留导致旧告警可能无流摘要；时间线每表最新 200 条较早记录被截断
+  （当前告警条目也可能被截）；AI 上下文携带 2KB 截断 `payload_printable` 有出网
+  隐私影响；`http.hostname`/`dns.query`/`tls.sni` 沿用既有未脱敏口径。详见
+  `docs/KNOWN_ISSUES.md` §4.17。
+
 ### 主机失陷判定与提醒（2026-12-28）
 
 **背景**

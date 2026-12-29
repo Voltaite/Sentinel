@@ -105,6 +105,7 @@ pub fn router(auth: AuthState) -> Router<AppState> {
         .route("/alerts/{alert_id}/timeline", get(alerts::alert_timeline))
         .route("/alerts/{alert_id}/export", get(alerts::export_alert))
         .route("/alerts/{alert_id}/raw", get(alerts::get_alert_raw))
+        .route("/alerts/{alert_id}/payload", get(alerts::get_alert_payload))
         .route(
             "/alerts/{alert_id}/ai",
             get(ai::get_ai_thread).delete(ai::delete_ai_thread),
@@ -1106,6 +1107,7 @@ impl Modify for SecurityAddon {
         alerts::alert_timeline,
         alerts::export_alert,
         alerts::get_alert_raw,
+        alerts::get_alert_payload,
         ai::get_ai_thread,
         ai::delete_ai_thread,
         ai::analyze_alert_ai,
@@ -1219,6 +1221,8 @@ impl Modify for SecurityAddon {
         alerts::AlertExportRelated,
         alerts::AlertExportPcap,
         alerts::AlertRawResponse,
+        alerts::AlertPayloadResponse,
+        alerts::FlowSummary,
         ai::AlertAiMessage,
         ai::AlertAiVerdictEntry,
         ai::AlertAiThreadResponse,
@@ -1495,6 +1499,7 @@ mod tests {
             "/api/v1/alerts/{alert_id}/timeline",
             "/api/v1/alerts/{alert_id}/export",
             "/api/v1/alerts/{alert_id}/raw",
+            "/api/v1/alerts/{alert_id}/payload",
             "/api/v1/alerts/{alert_id}/ai",
             "/api/v1/alerts/{alert_id}/ai/analyze",
             "/api/v1/alerts/{alert_id}/ai/messages",
@@ -1864,6 +1869,91 @@ mod tests {
                 .is_some(),
             "missing AlertRawResponse"
         );
+        assert!(
+            doc["components"]["schemas"]
+                .get("AlertPayloadResponse")
+                .is_some(),
+            "missing AlertPayloadResponse"
+        );
+        assert!(
+            doc["components"]["schemas"].get("FlowSummary").is_some(),
+            "missing FlowSummary"
+        );
+        assert!(
+            doc["components"]["schemas"]["AlertItem"]["properties"]
+                .get("flow_summary")
+                .is_some(),
+            "AlertItem missing flow_summary"
+        );
+        for field in [
+            "bytes_toserver",
+            "bytes_toclient",
+            "packets_toserver",
+            "packets_toclient",
+            "flow_state",
+            "flow_start",
+            "flow_end",
+            "src_ip",
+            "dest_ip",
+            "source",
+        ] {
+            assert!(
+                doc["components"]["schemas"]["FlowSummary"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "FlowSummary missing {field}"
+            );
+        }
+        for field in [
+            "alert_id",
+            "has_payload",
+            "payload_printable",
+            "payload",
+            "payload_length",
+        ] {
+            assert!(
+                doc["components"]["schemas"]["AlertPayloadResponse"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "AlertPayloadResponse missing {field}"
+            );
+        }
+        for field in [
+            "signature",
+            "signature_zh",
+            "category",
+            "action",
+            "proto",
+            "app_proto",
+            "flow_state",
+            "bytes_toserver",
+            "bytes_toclient",
+            "packets_toserver",
+            "packets_toclient",
+            "flow_start",
+            "flow_end",
+            "query",
+            "query_type",
+            "rcode",
+            "answers",
+            "method",
+            "hostname",
+            "uri",
+            "status",
+            "request_body_len",
+            "response_body_len",
+            "sni",
+            "tls_version",
+            "ja3",
+            "ja4",
+        ] {
+            assert!(
+                doc["components"]["schemas"]["TimelineEntry"]["properties"]
+                    .get(field)
+                    .is_some(),
+                "TimelineEntry missing {field}"
+            );
+        }
         for schema in [
             "AlertGroupItem",
             "AlertGroupListResponse",
@@ -2030,6 +2120,12 @@ mod tests {
         );
         assert_string_param(
             "/api/v1/alerts/{alert_id}/timeline",
+            "get",
+            "alert_id",
+            "path",
+        );
+        assert_string_param(
+            "/api/v1/alerts/{alert_id}/payload",
             "get",
             "alert_id",
             "path",

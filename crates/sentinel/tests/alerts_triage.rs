@@ -429,6 +429,7 @@ async fn triage_timeseries_and_export_validate_before_clickhouse() {
         ),
         ("/api/v1/alerts/not-a-number/export", "alert_id"),
         ("/api/v1/alerts/not-a-number/raw", "alert_id"),
+        ("/api/v1/alerts/not-a-number/payload", "alert_id"),
     ];
     for (uri, field) in invalid {
         let response = app
@@ -450,6 +451,7 @@ async fn triage_timeseries_and_export_validate_before_clickhouse() {
         "/api/v1/alerts/timeseries?severity=1",
         "/api/v1/alerts/42/export",
         "/api/v1/alerts/42/raw",
+        "/api/v1/alerts/42/payload",
     ] {
         let response = app
             .clone()
@@ -460,7 +462,11 @@ async fn triage_timeseries_and_export_validate_before_clickhouse() {
     }
 
     // Unauthenticated callers learn nothing and get 401.
-    for uri in ["/api/v1/alerts/42/export", "/api/v1/alerts/42/raw"] {
+    for uri in [
+        "/api/v1/alerts/42/export",
+        "/api/v1/alerts/42/raw",
+        "/api/v1/alerts/42/payload",
+    ] {
         let response = app.clone().oneshot(get(uri)).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
     }
@@ -1115,6 +1121,27 @@ async fn batch_list_timeseries_and_export_work_end_to_end() {
     assert!(http_summary.contains("design=keep"), "{http_summary}");
     assert!(!http_summary.contains("tl-secret"), "{http_summary}");
     assert!(!http_summary.contains("tl-frag"), "{http_summary}");
+    assert_eq!(http_entry["method"], "GET", "{http_entry}");
+    assert_eq!(http_entry["hostname"], "example.com", "{http_entry}");
+    assert_eq!(
+        http_entry["uri"], "/login?token=[REDACTED]&design=keep#access_token=[REDACTED]",
+        "{http_entry}"
+    );
+    assert_eq!(http_entry["status"], 200, "{http_entry}");
+    assert_eq!(http_entry["request_body_len"], 0, "{http_entry}");
+    assert_eq!(http_entry["response_body_len"], 0, "{http_entry}");
+    assert!(http_entry.get("pcap_ref").is_none(), "{http_entry}");
+    let alert_entry = timeline_items
+        .iter()
+        .find(|entry| entry["kind"] == "alert" && entry["alert_id"] == "2001")
+        .expect("alert timeline entry");
+    assert_eq!(alert_entry["signature"], "sig 2001", "{alert_entry}");
+    assert_eq!(alert_entry["category"], "test", "{alert_entry}");
+    assert_eq!(alert_entry["action"], "allowed", "{alert_entry}");
+    assert_eq!(alert_entry["proto"], "TCP", "{alert_entry}");
+    assert_eq!(alert_entry["app_proto"], "http", "{alert_entry}");
+    assert_eq!(alert_entry["severity"], 1, "{alert_entry}");
+    assert!(alert_entry["signature_zh"].is_null(), "{alert_entry}");
     assert!(!text.contains("tl-secret"));
     assert!(!text.contains("tl-frag"));
     assert_eq!(report["pcap"]["items"][0]["flow_id"], "5001");

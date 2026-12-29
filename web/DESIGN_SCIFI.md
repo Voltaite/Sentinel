@@ -559,13 +559,20 @@ API（props）：
 
 保留：560px 宽度、右侧滑出、`role="dialog"`/`aria-modal="true"`/`aria-label="告警详情"`、所有按钮文案与既有可访问名称、`#alert-note`、`p[role="status"]`、状态操作（open/acknowledged/closed/false_positive）、抑制表单、PCAP 下载、快捷键行为、只读提示。
 
-布局与交互（2026-12-23 重排）：
+布局与交互（2026-12-28 抽屉重构为固定摘要 + 5 页签）：
 
-- 结构自上而下：3px 级别信号带 → 头部（级别 badge、状态 LED 与状态文字、签名标题、`sensor_id · alert_id`、五元组行、导出 JSON/关闭）→ 处置 → 基本信息 → 地理信息 → 关联告警 → 时间线 → 抓包取证 → 抑制 → 扩展信息与原始告警记录。
-- 头部保持紧凑（`px-3 py-2.5 sm:px-4 sm:py-3`），元信息允许换行且不挤压右侧「导出 JSON」「关闭」；滚动区第一块为处置区，状态按钮、只读提示、备注 textarea、字节计数、保存备注与已保存备注回显紧随头部，打开后无需翻过长列表即可处置。
+- 结构自上而下：3px 级别信号带 → 固定顶部摘要（级别 badge、状态徽标/状态 LED、签名标题与原文、`sensor_id · alert_id`、告警时间、五元组 + 协议、规则方向、流字节摘要与比例条、导出 JSON/关闭）→ 固定提示区（主机失陷横幅、详情/导出错误）→ 固定页签条（`role="tablist"`，5 个 `role="tab"`：交互内容、时间线、关联、处置与 AI、详情）→ 唯一可滚动内容区（`overflow-y-auto`，5 个 `role="tabpanel"`，默认选中「交互内容」）。
+- 顶部摘要固定不随页签滚动，保持紧凑（`px-3 py-2.5 sm:px-4 sm:py-3`），元信息允许换行且不挤压右侧「导出 JSON」「关闭」；标题 `h2`（15px semibold，`data-drawer-title`、`tabindex="-1"`），ID/时间/五元组用 mono + `.num`。状态徽标（`data-testid="alert-triage-badge"`）复用 `triage_status` 文案与 `bg-st-*` LED。
+- **流字节摘要**（`flowSummaryView`，`web/src/lib/alerts/flow.ts`）：`flow_id=0` 显示「无流记录」；无 `flow_summary` 且非 `flow_id=0` 显示「无流量统计」；详情返回前显示「正在加载流量统计…」占位。有数据时文字展示 `发往服务器 … · N 包` / `发往客户端 … · N 包` 与比例条（`role="img"`，默认字节比例，0 字节回退包数比例），并标注「按流首包方向」与来源（告警原始记录 / 流记录表）。`alert_flow` 只标方向「发起方 → 响应方」；`flow_record` 用流记录的 `src_ip`/`dest_ip` 标「发起方 <ip> → 响应方 <ip>」。告警自身五元组与规则方向仍展示在摘要，回包方向告警不要用告警 `src→dest` 当作流方向。
 - 面板方角、表面色，唯一允许的 `--shadow-drawer` 阴影；左边界 1px `line`；遮罩 `--color-overlay`。分节 1px 细线分隔，分节标题 13px semibold `ink`，节内边距 `px-3 py-3.5 sm:px-4 sm:py-4`，不套圆角卡片和阴影。
-- 顶部 3px 级别信号带 `h-[3px] bg-sevN-signal` 横跨抽屉；标题 `h2`（15px semibold，`data-drawer-title`、`tabindex="-1"`），ID/时间/五元组用 mono + `.num`。
-- **地理信息**：位于「基本信息」之后、「关联告警」之前；`section` 带 `aria-labelledby="alert-geo-heading"`、标题「地理信息」与 `<dl>`，来源/目的两组各显示原始 IP（`.num break-all`）、国家/地区与 ASN。国家/地区由 `formatCountryLabel(country, ip)` 生成 `中文名（CODE）`（已知 ISO alpha-2）、`内网地址，无地理归属`（国家为空且私网/保留地址）或 `未知`（公网无记录/未知或占位代码）；ASN 由 `formatAsn(asn)` 生成 `ASxxxxx` 或 `—`。空值/私网不隐藏、不伪造，原始 IP 保留对照；使用中性文案「地理信息」「国家/地区」，不出现上游品牌词；扩展信息折叠区不再重复国家/ASN 行。
+- 页签键盘：roving `tabindex`（当前 0，其余 -1），`tablist` 上 `ArrowLeft`/`ArrowRight`/`Home`/`End` 使用共享 `web/src/lib/ui/tabs.ts` 的 `nextTabIndex`，`preventDefault` 后切页签并聚焦 `#alert-tab-<key>`。切告警时抽屉由页面按 key 重挂载，页签回到默认「交互内容」并重置加载态/过期响应（请求 token 丢弃旧响应）。
+- **交互内容**（`AlertInteractionTab.svelte`，默认页签）：进入即自动请求 `GET /api/v1/alerts/{alert_id}/payload`（成功后审计 `alert.payload` 一次；无 payload/旧告警/行为异常告警返回 `has_payload=false` 并显示原因）。载荷区显示长度与「触发报文的载荷（单报文，上限 4KB）」，默认可读文本（仅 `payload_printable`，已脱敏；Base64 不解码不脱敏），可切 Hex + ASCII（浏览器 Base64 解码、16 字节一行）；无 Base64 与非法 Base64 分别显示不同提示。同页签还包含行为检测证据/协议异常证据（条件渲染）与抓包取证（PCAP 元数据与下载）。
+- **时间线**（`AlertTimelineTab.svelte`）：窗口切换 5 分钟 / 1 小时 / 24 小时（`window_seconds` 300/3600/86400，切换即重新请求）；结构化条目按 kind 渲染（alert/flow/dns/http/tls，旧响应回退 `summary`），跨天显示日期，当前告警高亮（`data-current="true"`），告警条目点击经详情接口复用 `onOpenAlert` 切换；`truncated` 提示「较早记录已截断（每类最多 200 条）」，`flow_id=0` 显示「该告警没有关联流，无时间线」且隐藏窗口按钮/不发请求。保留前 5 条预览 + 每次 20 条增量展开与末批焦点回位，`ol` 不再有独立滚动条。
+- **关联**（`AlertRelatedTab.svelte`）：内容与既有四组关联/摘要带/折叠与增量展开一致（见下），不再与其它区块嵌套滚动。
+- **处置与 AI**（`AlertTriageAiTab.svelte`）：状态按钮、只读提示、备注 textarea 与已保存备注回显、更新时间/处理人、`AlertAiPanel`（见 §2.4）与抑制创建表单/现有抑制列表；`#alert-note`、`p[role="status"]` 契约不变。
+- **详情**（`AlertDetailTab.svelte`）：基本信息、地理信息、扩展信息（保留 `rule_direction`，不再重复五元组/协议/国家 ASN）、原始告警记录（`/raw` 按钮，`alert-raw-section`）与原始数据 JSON；原始记录/原始数据 `pre` 直接换行、不使用 `max-h-*`/`overflow-auto`。
+- 全抽屉仅内容区一个 `overflow-y-auto`；已移除时间线 `ol`、抑制 `ul`、原始记录/原始数据 `pre` 与 AI 面板 `pre` 的嵌套滚动/高度限制，长内容通过换行或折叠展开处理。
+- **地理信息**：位于详情页签「基本信息」之后、「扩展信息」之前；`section` 带 `aria-labelledby="alert-geo-heading"`、标题「地理信息」与 `<dl>`，来源/目的两组各显示原始 IP（`.num break-all`）、国家/地区与 ASN。国家/地区由 `formatCountryLabel(country, ip)` 生成 `中文名（CODE）`（已知 ISO alpha-2）、`内网地址，无地理归属`（国家为空且私网/保留地址）或 `未知`（公网无记录/未知或占位代码）；ASN 由 `formatAsn(asn)` 生成 `ASxxxxx` 或 `—`。空值/私网不隐藏、不伪造，原始 IP 保留对照；使用中性文案「地理信息」「国家/地区」，不出现上游品牌词；扩展信息不再重复国家/ASN 行。
 - **关联告警**：
   - 标题旁 `InfoHint` 说明四组口径、同一告警可跨组重复计数与每组 200 条上限。
   - 摘要带为四格并列（固定顺序「同流 / 同五元组 / 同源 / 同目标」，含 0 条），每格显示短名与计数；计数行显示 `窗口 ±N 秒`、`四组合计 M 条 · 去重后 U 条（同一告警可同时属于多组）`（无重叠时 `共 M 条`）与 `结果已截断（每组最多 200 条）`。去重键为 `sensor_id + alert_id + ts`，不做跨组重复渲染时计数误导。
@@ -575,8 +582,7 @@ API（props）：
   - 空组不渲染；四组全空只在分组区域显示一处「窗口内未发现关联告警。」（`relatedSummaryNote` 在 0 条时返回空串，组件不渲染计数行，避免重复空态）；加载与错误态保留中文原提示。DOM 测试锚点与面板 id 用中性 key（`flow` / `five-tuple` / `src` / `dst`，即 `related-count-*`、`related-group-*`、`related-<key>-panel`），不把后端 `/related` 字段名写进 DOM；聚合内部仍按后端键映射。
   - 展开到最后一批（按钮消失）后焦点移到新显示的末行按钮（时间线为最后一条 `li`），不落回 `<body>`。
   - 纯函数在 `web/src/lib/alerts/related.ts`：`buildRelatedSummary`（固定组顺序、组内时间倒序、主要签名、最新时间、四组合计/去重/重叠、截断）、`sortAlertsNewestFirst`、`primarySignature`、`relatedSummaryNote`、`visibleCountFromSteps`、`relatedVisibleCount`、`timelineVisibleCount`、`expandRemainingLabel`、`relatedExpandLabel`、`timelineExpandLabel`，由 `related.test.ts` 覆盖。
-- **时间线**：保留 `流记录 ... · ±N 秒` 与 `结果已截断` 提示；`ol` 保持 `max-h-64 overflow-y-auto`，先渲染前 5 条（保证种子数据的流事件在当前预览内），其余用「展开其余 / 再显示 20 条」增量展开。时间线使用方点/细线、不发光、不加动画。
-- **抓包取证、抑制、扩展信息与原始告警记录**：保持现有功能、文案与测试锚点（`summary` 文本「扩展信息与原始告警记录」、`查看原始告警记录`、`.term-block` 仅原始告警记录一处、`原始数据` 保持浅色 `panel-sunken` `<pre>`、`max-h-64 overflow-auto` 窄屏不横向撑开）；只做与整抽屉一致的间距与标题层级整理，不改抑制表单逻辑。（国家/ASN 已移到「地理信息」小节，扩展信息不重复展示原始国家代码。）
+- **测试锚点**：页签 `role="tab"`（id `alert-tab-content|timeline|related|triage|detail`）、`data-testid="alert-drawer-scroll"`、`alert-flow-summary`（`data-state="ready"|"no-stats"|"no-flow"`，加载中另有 `alert-flow-loading`）/`alert-flow-ratio`、`alert-payload-section`/`alert-payload-text`/`alert-payload-hex`、`alert-timeline-list`/`alert-timeline-entry`（`data-kind`/`data-current`）、`alert-related-section`、`alert-triage-section`、`alert-basic-section`/`alert-geo-section`/`alert-extended-section`/`alert-raw-section` 等；旧「扩展信息与原始告警记录」折叠 summary 已移除。
 - **可访问性与焦点**：`web/src/lib/ui/dialog.ts` 的 `modalFocus` action 负责抽屉模态焦点：打开后聚焦标题（不落在处置按钮上避免误触），Tab/Shift+Tab 在面板内可聚焦元素间循环（modal 专用选择器包含原生 `<summary>`，共享 `FOCUSABLE_SELECTOR` 保持原样供 `dialogFocus` 使用；排除关闭细节内隐藏项、嵌套 closed `<details>` 内容与禁用/无尺寸元素）。`Escape` 在 `window` 捕获阶段先检查焦点/事件目标是否位于打开的 InfoHint（`[data-info-hint-root]` 内且触发器 `aria-expanded="true"`）：是则不 `preventDefault`/`stopPropagation`、不关闭抽屉，交由 InfoHint 关闭浮层并归还触发器焦点；否则 `preventDefault` + `stopPropagation` 调 `onClose`，页面级快捷键不会二次关闭。抽屉打开时页面级快捷键全部屏蔽，只保留 `Esc` 关闭抽屉。关闭或销毁时焦点归还最初打开抽屉的触发元素/原始告警行（`/alerts` 页面记住触发元素、原始 `alert_id` 与原组键；关联行切换重挂载后最终关闭仍回到最初位置，直接关闭由 `modalFocus` 与页面同时归还同一行）；原始告警行已因刷新、处置或筛选消失时回退到原组行（按 `data-group-key` 查找 `alert-group-row`），该组也不在时回退到当前列表首组行，最后回退到页面标题 `[data-testid="alerts-heading"]`（或 `main h1[tabindex="-1"]`），不再停留 `<body>`。状态操作、备注与快捷键行为不变，`p[role="status"]` 仍保持唯一且不出现「已已确认」类重复文案。
 - **主题、响应式与动效**：全部使用语义 token（不写死颜色）；动效仅 `transition-colors duration-150` 并尊重 `prefers-reduced-motion`；头部与摘要带在 1440/720/320 均无横向溢出，320 下头部元信息正常换行、摘要四格与操作按钮不挤压溢出。
 - **已知限制**：抽屉内关联列表仅展示 `/related` 返回的四组（每组上限 200 条，无游标分页）；同一告警跨组重复出现时仍会在各分组内分别列出，仅在摘要与计数行做去重说明。

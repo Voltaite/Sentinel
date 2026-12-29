@@ -19,9 +19,10 @@ function readWebFile(relativePath: string): string {
 }
 
 const drawer = readWebFile('src/lib/components/alerts/AlertDrawer.svelte');
+const interaction = readWebFile('src/lib/components/alerts/AlertInteractionTab.svelte');
 const anomalyModule = readWebFile('src/lib/alerts/anomaly.ts');
 
-describe('AlertDrawer protocol anomaly evidence contract', () => {
+describe('AlertInteractionTab protocol anomaly evidence contract', () => {
 	it('auto-loads raw evidence for protocol anomaly alerts through the shared helper', () => {
 		expect(needsRawEvidence('protocol_anomaly')).toBe(true);
 		expect(needsRawEvidence('behavior')).toBe(true);
@@ -40,11 +41,11 @@ describe('AlertDrawer protocol anomaly evidence contract', () => {
 	});
 
 	it('renders loading, error/retry, empty and evidence branches with Chinese labels', () => {
-		const start = drawer.indexOf('<!-- Protocol anomaly evidence -->');
-		const end = drawer.indexOf('<!-- Geo -->');
+		const start = interaction.indexOf('<!-- Protocol anomaly evidence -->');
+		const end = interaction.indexOf('<!-- Payload -->');
 		expect(start).toBeGreaterThanOrEqual(0);
 		expect(end).toBeGreaterThan(start);
-		const section = drawer.slice(start, end);
+		const section = interaction.slice(start, end);
 
 		expect(section).toContain('<section');
 		expect(section).toContain('data-testid="alert-anomaly-section"');
@@ -53,7 +54,7 @@ describe('AlertDrawer protocol anomaly evidence contract', () => {
 		expect(section).toContain('协议异常证据');
 		expect(section).toContain('正在加载协议异常证据…');
 		expect(section).toContain('协议异常证据加载失败。');
-		expect(section).toContain('onclick={() => void loadRawEve(detail)}');
+		expect(section).toContain('onclick={onRetryRaw}');
 		expect(section).toContain('重试');
 		expect(section).toContain('该告警没有可展示的协议异常证据。');
 
@@ -74,12 +75,12 @@ describe('AlertDrawer protocol anomaly evidence contract', () => {
 		expect(section).not.toContain('detail.raw');
 	});
 
-	it('sits after the behavior section and before the geo section', () => {
-		const behavior = drawer.indexOf('<!-- Behavior evidence -->');
-		const anomaly = drawer.indexOf('<!-- Protocol anomaly evidence -->');
-		const geo = drawer.indexOf('<!-- Geo -->');
+	it('sits after the behavior section and before the payload section', () => {
+		const behavior = interaction.indexOf('<!-- Behavior evidence -->');
+		const anomaly = interaction.indexOf('<!-- Protocol anomaly evidence -->');
+		const payload = interaction.indexOf('<!-- Payload -->');
 		expect(behavior).toBeGreaterThanOrEqual(0);
 		expect(anomaly).toBeGreaterThan(behavior);
-		expect(geo).toBeGreaterThan(anomaly);
+		expect(payload).toBeGreaterThan(anomaly);
 	});
 });

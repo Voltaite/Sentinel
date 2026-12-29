@@ -122,6 +122,19 @@ export async function openAlertDrawer(page: Page, signature: string): Promise<Lo
 	return await openAlertFromGroup(page, signature);
 }
 
+export type AlertDrawerTabLabel = '交互内容' | '时间线' | '关联' | '处置与 AI' | '详情';
+
+/** Switch the alert drawer to one of its five tabs and wait until selected. */
+export async function selectAlertDrawerTab(
+	drawer: Locator,
+	label: AlertDrawerTabLabel
+): Promise<void> {
+	const tab = drawer.getByRole('tab', { name: label, exact: true });
+	await expect(tab).toBeVisible();
+	await tab.click();
+	await expect(tab).toHaveAttribute('aria-selected', 'true');
+}
+
 export async function selectSettingsGroup(page: Page, label: string): Promise<void> {
 	await page.getByRole('tab').filter({ hasText: label }).first().click();
 }

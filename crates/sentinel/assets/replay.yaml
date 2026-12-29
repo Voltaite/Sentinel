@@ -30,7 +30,19 @@ outputs:
       filename: eve.json
       community-id: yes
       types:
-        - alert
+        - alert:
+            # Keep replay EVE records shaped like the live capture templates:
+            # rule metadata, rule payload (Base64 + printable + length), and
+            # the alert-time flow counters. Suricata 8 emits payload fields at
+            # the top level of the alert record.
+            metadata:
+              rule:
+                metadata: yes
+              flow: true
+            payload: yes
+            payload-printable: yes
+            payload-length: yes
+            payload-buffer-size: 4kb
         - flow
         - http
         - dns

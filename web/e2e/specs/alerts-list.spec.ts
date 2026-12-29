@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 import { deleteAlerts, insertAlert, type SeedAlert } from '../ch';
-import { openAlertFromGroupRow } from '../flows';
+import { openAlertFromGroupRow, selectAlertDrawerTab } from '../flows';
 import { readState } from '../state';
 
 const COUNT_SIGNATURE_ID = 9000090;
@@ -139,6 +139,7 @@ test('alert list shows count and persisted triage status columns with fixed noti
 	const drawer = await openAlertFromGroupRow(page, rowA, COUNT_SIGNATURE);
 	await expect(drawer).toBeVisible();
 	await expect(drawer.getByRole('heading', { name: COUNT_SIGNATURE })).toBeVisible();
+	await selectAlertDrawerTab(drawer, '处置与 AI');
 
 	const [ackResponse] = await Promise.all([
 		page.waitForResponse(
@@ -197,6 +198,7 @@ test('alert list shows count and persisted triage status columns with fixed noti
 
 	const reopenedDrawer = await openAlertFromGroupRow(page, rowA, COUNT_SIGNATURE);
 	await expect(reopenedDrawer).toBeVisible();
+	await selectAlertDrawerTab(reopenedDrawer, '处置与 AI');
 	const reopenButton = reopenedDrawer.getByRole('button', { name: '重新打开' });
 	await expect(reopenButton).toBeVisible();
 	const [reopenResponse] = await Promise.all([
