@@ -661,7 +661,13 @@ describe('alert timeseries, batch and export endpoints', () => {
 			has_payload: true,
 			payload_printable: 'GET / HTTP/1.1\r\n',
 			payload: 'R0VUIC8gSFRUUC8xLjE=',
-			payload_length: 16
+			payload_length: 16,
+			has_response: true,
+			response_status: 200,
+			response_content_type: 'application/json',
+			response_printable: '{"ok":true}',
+			response_length: 11,
+			response_truncated: false
 		};
 		const fetchMock = vi.fn(async () => jsonResponse(body));
 		await expect(

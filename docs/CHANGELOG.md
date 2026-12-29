@@ -2,6 +2,87 @@
 
 ## 未发布
 
+### 主机失陷判定改为关联流内容命中（2026-12-29）
+
+**背景**
+
+旧口径把「告警有资产端点 + 关联流 `established`/`closed`」当作主机失陷，在真实数据上
+把 11,871 条告警里的 5,778 条（49%）标成失陷，绝大多数是入站扫描（Zmap/RDP）与
+协议解析异常。新口径只把「告警关联流里的实际内容命中高危内容」认定为失陷，并把
+回包内容落库供告警详情展示。
+
+**主要变化**
+
+- 数据层（`crates/sentinel/migrations/clickhouse/0005_alert_responses.sql`、
+  `store/clickhouse.rs`、`doctor.rs`）：`compromised_alerts` 增加 `evidence` 与
+  `evidence_snippet` 两列；新建 `alert_responses`（回包状态/类型/长度/脱敏摘录/截断，
+  `ReplacingMergeTree(detected_at)`，TTL 自 `detected_at`（写入时间）起 14 天，启动
+  补扫旧告警不会出生即过期）；迁移登记为 0005，`doctor` 期望 ClickHouse 表清单
+  11 → 12 张。旧口径行 `evidence=''`，迁移不自动删旧行；升级必须在停服务、
+  `sentinel migrate` 后且首次启动新版本 `sentinel serve` 前清空
+  `compromised_alerts`（若已启动并跑过补扫，则停服务并同时清空 `compromised_alerts`
+  与 `alert_responses` 后重启重跑补扫）。
+- 判定任务（`crates/sentinel/src/compromise/{mod,queries,pcap,content}.rs`）：每 60 秒
+  扫描最近 15 分钟（不再 14 天回填/维护游标），启动时对 `ring_dir` 现有 ring 文件补扫
+  （单文件查询/处理失败只 warn 并继续其余文件）；候选要求 `flow_id != 0`、至少一端
+  资产、raw `capture_file` 非空。从 ring pcap 解析 5 元组双向 TCP 负载（每方向最多
+  1 MiB 且最多 4096 个段，先匹配五元组再复制 payload，IPv6 支持；非 TCP 跳过；流方向
+  优先 raw `flow`，回退 `flows` 表）；响应方向 HTTP 必须状态行 2xx 才匹配，非 HTTP
+  直接匹配；请求方向仅资产发起时匹配，命中不要求有回包。高危内容规则集中在
+  `content.rs`（`regex::bytes` 预编译，覆盖系统账户/私钥/Windows 哈希/数据库连接串与
+  环境变量/云凭据/Web 泄露/htpasswd bcrypt 与 SSHA 变体/常见 token，含正反例单测）。
+  命中的 `evidence` 格式为 `<规则标签>,<response|request>,<HTTP状态码或->`，
+  `evidence_snippet` 为脱敏 ≤512 字节命中片段；成功解析出回包的告警（含未命中）写
+  `alert_responses`（`http_status` 非 HTTP/无法解析=0、`content_type` ≤128 字节、
+  `response_length` 受 1 MiB 重组上限截断、脱敏 ≤8 KiB `excerpt`、`truncated`）。每轮
+  分别加载两张表已有 `alert_id`：只有 `alert_responses` 有行的告警整条跳过，
+  `compromised_alerts` 已有 hit 只跳过 hit 写入并补写缺失的 `alert_responses`；资产
+  发起请求命中且无回包时写 hit 但不写 `alert_responses`；无命中且无回包/缺元数据下轮
+  重试；候选页 `CANDIDATE_LIMIT=2,000` 触顶按 `(ts, alert_id)` keyset 续页，候选只取
+  元数据与 `capture_file`，整列 `raw` 仅对剩余待处理候选按 `(sensor_id, alert_id)`
+  小批加载；服务端 `SETTINGS`/超时/失败只 warn 等约束不变。
+- 接口（`crates/sentinel/src/api/alerts.rs`、`mod.rs`）：`GET /api/v1/alerts/{alert_id}/payload`
+  增加 `has_response`、`response_status`、`response_content_type`、`response_printable`
+  （再次经 `sanitize_string` 脱敏）、`response_length`、`response_truncated`（按
+  `sensor_id + alert_id`、告警 ts ±1 小时取 `alert_responses` 最新）
+  `detected_at` 一行，无行时 `has_response=false`、其余 `null`/`false`）；既有
+  `has_payload`/`payload*`、404/503、`alert.payload` 审计语义不变。
+- 契约与前端：`docs/openapi.json` 与 `web/src/lib/api/schema.ts` 重新生成；前端组件
+  文案由独立切片更新（卡片副文案「响应命中高危内容 · 资产去重」、`HOST_COMPROMISED_HINT`
+  改为说明关联流内容命中高危内容、抽屉横幅不再提流状态、交互内容页签展示回包摘录）。
+- 文档：`docs/ADMIN.md` §2.13/§2.14、`docs/USER.md` §2/§3、`docs/KNOWN_ISSUES.md`
+  §4.16/§4.17、`docs/ARCHITECTURE.md` §3.4/§4.1/§4.9/§5.4/§6.1/§6.2、`docs/UPGRADE.md`
+  §4.3/§7 与 `CONTEXT.md` 文末同步。
+
+**测试与验证**
+
+- Rust 单测：`compromise/content.rs`（每条规则正反例、htpasswd bcrypt/SSHA、
+  `windows_system`、普通 HTML/JS/文档页与已知文档示例强特征命中、二进制/截断）、
+  `compromise/pcap.rs`（合成 pcap：乱序/重传重组、IPv6、TCP 序号回绕、同 seq 不同
+  长度部分重叠、带 payload 的 SYN、截断尾块、1 MiB 与 4096 段上限、无关大流不复制
+  负载、HTTP 200/404/畸形状态解析与 Content-Type）；`compromise/mod.rs` raw meta 与
+  启动补扫按文件错误隔离；`api/mod.rs` schema 字段断言。
+- 集成（ClickHouse，隔离临时库）：重写 `crates/sentinel/tests/compromise.rs` 覆盖入站
+  200+shadow 命中、404/普通 200/外部请求内容不命中、出站响应命中/出站请求外泄命中/
+  请求命中无回包也写 hit 且无 `alert_responses`、出站正常不命中、缺失
+  capture_file/文件不存在/无回包/缺 flow 元数据、路径越界、`alert_responses` 与
+  payload 接口字段/脱敏/截断、启动补扫旧告警、>2000 条分页与坏 pcap/非法 raw 不影响、
+  已有 hit 仅补缺失 `alert_responses` 的修复轮次、重复轮次幂等、总览/工作台/分组/
+  详情/列表/关联/导出/误报排除与恢复；更新 `tests/clickhouse_migrate.rs`（0005 新表
+  新列，并覆盖从 0004 旧数据升级、旧行保留/新列默认空与 `alert_responses` TTL 按
+  `detected_at` 验证）与 `tests/alert_payload_flow_timeline.rs`（payload 新字段与
+  脱敏）。
+
+**已知限制**
+
+- TLS 密文不可见、gzip/br 压缩响应不解压、每方向只看前 1 MiB 与前 4096 段；ring
+  轮转/文件缺失/超 14 天回包无数据；资产发起请求命中且无回包也写 hit（不写
+  `alert_responses`），无命中且无回包或缺少流方向元数据（raw `flow` 与 `flows` 表
+  均无）的告警不判且窗口滑出后不再重试；已有 `alert_responses` 行的告警不重评，ring
+  写入时序可能定格首轮解析结果；HTTP 非 2xx/状态行畸形不参与响应命中；规则为固定
+  强特征启发式，存在漏报/误报可能；`alert_responses` 自 `detected_at`（写入时间）起
+  14 天 TTL。详见 `docs/KNOWN_ISSUES.md` §4.16 与 §4.17。
+
 ### 告警详情抽屉重构：顶部摘要 + 页签，补齐 payload、流向与时间线（2026-12-28）
 
 **背景**

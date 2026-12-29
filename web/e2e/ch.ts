@@ -367,6 +367,92 @@ export async function deleteCompromisedAlerts(
 	);
 }
 
+export interface SeedAlertResponse {
+	ts: Date;
+	alertId: string;
+	flowId?: string;
+	httpStatus?: number;
+	contentType?: string;
+	responseLength?: number;
+	excerpt?: string;
+	truncated?: boolean;
+}
+
+/** Insert one persisted flow response excerpt row for an alert. */
+export async function insertAlertResponse(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	response: SeedAlertResponse
+): Promise<void> {
+	for (const [label, id] of [
+		['alert_id', response.alertId],
+		['flow_id', response.flowId ?? '0']
+	] as const) {
+		if (!/^\d+$/.test(id)) throw new Error(`invalid ${label} ${JSON.stringify(id)}`);
+	}
+	const db = databaseIdentifier(database);
+	const columns = [
+		'ts',
+		'sensor_id',
+		'alert_id',
+		'flow_id',
+		'http_status',
+		'content_type',
+		'response_length',
+		'excerpt',
+		'truncated'
+	];
+	const values = [
+		`toDateTime64(${sqlString(chTimestamp(response.ts))}, 6, 'UTC')`,
+		sqlString('sensor-e2e'),
+		response.alertId,
+		response.flowId ?? '0',
+		String(response.httpStatus ?? 0),
+		sqlString(response.contentType ?? ''),
+		String(response.responseLength ?? 0),
+		sqlString(response.excerpt ?? ''),
+		response.truncated ? '1' : '0'
+	];
+	await chExec(
+		clickhouse,
+		`INSERT INTO ${db}.alert_responses (${columns.join(', ')}) VALUES (${values.join(', ')})`
+	);
+}
+
+/** Delete seeded response excerpt rows and wait until the mutation is visible to reads. */
+export async function deleteAlertResponses(
+	clickhouse: ClickHouseSettings,
+	database: string,
+	alertIds: string[]
+): Promise<void> {
+	if (alertIds.length === 0) return;
+	for (const id of alertIds) {
+		if (!/^\d+$/.test(id)) throw new Error(`invalid alert_id ${JSON.stringify(id)}`);
+	}
+	const db = databaseIdentifier(database);
+	const ids = alertIds.join(', ');
+	await chExec(
+		clickhouse,
+		`ALTER TABLE ${db}.alert_responses DELETE WHERE sensor_id = ${sqlString('sensor-e2e')} ` +
+			`AND alert_id IN (${ids})`
+	);
+	const deadline = Date.now() + 10_000;
+	let remaining = Number.NaN;
+	while (Date.now() < deadline) {
+		const body = await chExec(
+			clickhouse,
+			`SELECT count() FROM ${db}.alert_responses WHERE sensor_id = ${sqlString('sensor-e2e')} ` +
+				`AND alert_id IN (${ids})`
+		);
+		remaining = Number(body.trim());
+		if (remaining === 0) return;
+		await new Promise((resolve) => setTimeout(resolve, 100));
+	}
+	throw new Error(
+		`alert responses ${ids} still present after delete (count=${String(remaining)})`
+	);
+}
+
 export interface SeedDns {
 	ts: Date;
 	flowId?: string;

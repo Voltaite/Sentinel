@@ -1,12 +1,14 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
 import {
+	deleteAlertResponses,
 	deleteAlerts,
 	deleteDnsByQuery,
 	deleteFlowsByFlowIds,
 	deleteHttpByHostname,
 	deleteTlsBySni,
 	insertAlert,
+	insertAlertResponse,
 	insertDns,
 	insertFlow,
 	insertHttp,
@@ -46,6 +48,9 @@ const RAW_PAYLOAD_TEXT =
 const RAW_PAYLOAD_BASE64 = Buffer.from(RAW_PAYLOAD_TEXT, 'utf8').toString('base64');
 const SANITIZED_PAYLOAD_TEXT =
 	'GET /payload?token=[REDACTED] HTTP/1.1\r\nAuthorization: [REDACTED]\r\n\r\n';
+const RESPONSE_EXCERPT =
+	'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{"ok":true,"service":"db-1"}';
+const RESPONSE_LENGTH = 4096;
 
 function payloadRaw(): string {
 	return JSON.stringify({
@@ -148,6 +153,16 @@ test.beforeAll(async () => {
 	await insertAlert(state.clickhouse, state.dbName, PAYLOAD_ALERT);
 	await insertAlert(state.clickhouse, state.dbName, SECOND_ALERT);
 	await insertAlert(state.clickhouse, state.dbName, BEHAVIOR_ALERT);
+	await insertAlertResponse(state.clickhouse, state.dbName, {
+		ts: BASE_TIME,
+		alertId: PAYLOAD_ALERT_ID,
+		flowId: FLOW_ID,
+		httpStatus: 200,
+		contentType: 'application/json',
+		responseLength: RESPONSE_LENGTH,
+		excerpt: RESPONSE_EXCERPT,
+		truncated: true
+	});
 	await insertFlow(state.clickhouse, state.dbName, PAYLOAD_ALERT);
 	await insertDns(state.clickhouse, state.dbName, {
 		ts: new Date(BASE_TIME.getTime() + 10_000),
@@ -183,6 +198,11 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
 	const state = readState();
+	await deleteAlertResponses(state.clickhouse, state.dbName, [
+		PAYLOAD_ALERT_ID,
+		TIMELINE_SECOND_ALERT_ID,
+		BEHAVIOR_ALERT_ID
+	]);
 	await deleteAlerts(state.clickhouse, state.dbName, [
 		PAYLOAD_ALERT_ID,
 		TIMELINE_SECOND_ALERT_ID,
@@ -269,6 +289,26 @@ test('interaction tab shows payload text/hex, empty reasons and writes one alert
 	await expect(section.getByRole('button', { name: '可读文本', exact: true })).toHaveAttribute(
 		'aria-pressed',
 		'false'
+	);
+
+	// Persisted flow response excerpt from alert_responses.
+	const responseSection = drawer.getByTestId('alert-response-section');
+	await expect(responseSection).toBeVisible();
+	await expect(responseSection).toContainText('响应内容');
+	await expect(responseSection.getByTestId('alert-response-status')).toHaveText('200');
+	await expect(responseSection.getByTestId('alert-response-content-type')).toHaveText(
+		'application/json'
+	);
+	await expect(responseSection.getByTestId('alert-response-length')).toHaveText(
+		`${RESPONSE_LENGTH} 字节`
+	);
+	await expect(responseSection.getByTestId('alert-response-truncated')).toContainText('截断');
+	await expect(responseSection.getByTestId('alert-response-truncated')).toContainText('8 KiB');
+	const responseText = await responseSection
+		.getByTestId('alert-response-text')
+		.textContent();
+	expect((responseText ?? '').replaceAll('\r\n', '\n')).toBe(
+		RESPONSE_EXCERPT.replaceAll('\r\n', '\n')
 	);
 
 	// Flow summary from the raw alert flow object (initiator/responder differ
@@ -387,6 +427,7 @@ test('flow summary falls back to flows table, shows no-stats and flowless empty 
 		'升级前未开启采集'
 	);
 	await expect(scanDrawer.getByTestId('alert-payload-empty')).toContainText('触发报文无载荷');
+	await expect(scanDrawer.getByTestId('alert-response-empty')).toContainText('无回包摘录');
 	await scanDrawer.getByRole('button', { name: '关闭', exact: true }).click();
 
 	// Behavior alert: flow_id=0, behavior evidence visible, payload empty reason,
@@ -407,6 +448,7 @@ test('flow summary falls back to flows table, shows no-stats and flowless empty 
 	await expect(behaviorDrawer.getByTestId('alert-payload-empty')).toContainText(
 		'行为/异常告警'
 	);
+	await expect(behaviorDrawer.getByTestId('alert-response-empty')).toContainText('无回包摘录');
 	await selectAlertDrawerTab(behaviorDrawer, '时间线');
 	await expect(behaviorDrawer.getByTestId('alert-timeline-no-flow')).toHaveText(
 		'该告警没有关联流，无时间线'

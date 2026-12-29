@@ -362,6 +362,23 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
         insert.end().await.unwrap();
     }
 
+    // Persisted response excerpt for 3001: the payload endpoint returns it
+    // sanitized again and the other alerts report has_response=false.
+    store
+        .client()
+        .query(
+            "INSERT INTO alert_responses \
+             (ts, sensor_id, alert_id, flow_id, http_status, content_type, \
+              response_length, excerpt, truncated) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-a', 3001, 7001, \
+                     200, 'text/plain', 42, ?, 0)",
+        )
+        .bind(ts.timestamp_micros())
+        .bind("HTTP/1.1 200 OK\r\nAuthorization: Bearer hdr\r\n\r\npassword=topsecret")
+        .execute()
+        .await
+        .unwrap();
+
     // Flows table rows:
     // - 7001 has different counters than alerts.raw so the detail endpoint can
     //   prove `alert_flow` wins; the timeline reads the flows table row.
@@ -482,6 +499,23 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
     assert!(!printable_body.contains("]]"), "{printable_body}");
     assert!(!printable_body.contains("secret"));
     assert!(!printable_body.contains("hdr"));
+    assert_eq!(body["has_response"], true, "{body}");
+    assert_eq!(body["response_status"], 200, "{body}");
+    assert_eq!(body["response_content_type"], "text/plain", "{body}");
+    assert_eq!(body["response_length"], 42, "{body}");
+    assert_eq!(body["response_truncated"], false, "{body}");
+    let response_printable = body["response_printable"].as_str().unwrap();
+    assert!(
+        response_printable.contains("Authorization: [REDACTED]"),
+        "{response_printable}"
+    );
+    assert!(
+        response_printable.contains("password=[REDACTED]"),
+        "{response_printable}"
+    );
+    assert!(!response_printable.contains("hdr"));
+    assert!(!response_printable.contains("topsecret"));
+    assert!(!response_printable.contains("]]"), "{response_printable}");
 
     for (alert_id, has_payload) in [(3002u64, false), (3003, false), (3004, false), (3005, true)] {
         let response = app
@@ -498,6 +532,10 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
         let body = body_json(response).await;
         assert_eq!(body["alert_id"], alert_id.to_string());
         assert_eq!(body["has_payload"], has_payload, "{alert_id}: {body}");
+        assert_eq!(body["has_response"], false, "{alert_id}: {body}");
+        assert_eq!(body["response_truncated"], false, "{alert_id}: {body}");
+        assert!(body["response_status"].is_null(), "{alert_id}: {body}");
+        assert!(body["response_printable"].is_null(), "{alert_id}: {body}");
         if !has_payload {
             assert!(body.get("payload_printable").is_none(), "{body}");
             assert!(body.get("payload").is_none(), "{body}");

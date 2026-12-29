@@ -121,6 +121,38 @@ describe('AlertDrawer layout and tabs', () => {
 		expect(interaction).toContain('下载抓包文件');
 	});
 
+	it('renders the flow response excerpt section with metadata, truncation and empty states', () => {
+		expect(interaction).toContain('data-testid="alert-response-section"');
+		expect(interaction).toContain('响应内容');
+		expect(interaction).toContain('RESPONSE_SCOPE_NOTE');
+		expect(interaction).toContain('payload.has_response');
+		expect(interaction).toContain('responseStatusLabel(payload.response_status)');
+		expect(interaction).toContain('responseContentTypeLabel(payload.response_content_type)');
+		expect(interaction).toContain('responseLengthLabel(payload.response_length)');
+		expect(interaction).toContain('data-testid="alert-response-status"');
+		expect(interaction).toContain('data-testid="alert-response-content-type"');
+		expect(interaction).toContain('data-testid="alert-response-length"');
+		expect(interaction).toContain('payload.response_truncated');
+		expect(interaction).toContain('RESPONSE_TRUNCATED_NOTICE');
+		expect(interaction).toContain('data-testid="alert-response-truncated"');
+		expect(interaction).toContain('responseHasPrintable(payload)');
+		expect(interaction).toContain('data-testid="alert-response-text"');
+		expect(interaction).toContain('responseText(payload)');
+		expect(interaction).toContain('data-testid="alert-response-no-text"');
+		expect(interaction).toContain('RESPONSE_EMPTY_MESSAGE');
+		expect(interaction).toContain('data-testid="alert-response-empty"');
+		const payloadSectionIndex = interaction.indexOf('data-testid="alert-payload-section"');
+		const responseSectionIndex = interaction.indexOf('data-testid="alert-response-section"');
+		const pcapSectionIndex = interaction.indexOf('data-testid="alert-pcap-section"');
+		// Final `{:else}` covers payload === null without loading/error so the
+		// response section never renders a bare heading.
+		const responseSection = interaction.slice(responseSectionIndex, pcapSectionIndex);
+		expect(responseSection).toMatch(/\{:else\}\s*<p[^>]*data-testid="alert-response-empty"/);
+		expect(responseSection).not.toContain('{:else if payload}');
+		expect(responseSectionIndex).toBeGreaterThan(payloadSectionIndex);
+		expect(pcapSectionIndex).toBeGreaterThan(responseSectionIndex);
+	});
+
 	it('renders timeline windows, structured entries, current alert highlight and notices', () => {
 		expect(timeline).toContain('TIMELINE_WINDOW_OPTIONS');
 		expect(timeline).toContain('onclick={() => onWindowChange(option.seconds)}');

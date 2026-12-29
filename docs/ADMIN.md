@@ -1486,54 +1486,145 @@ max_output_tokens = 1024 # 64..=8192
 
 ### 2.13 主机失陷判定与提醒
 
-`sentinel serve` 内置常驻主机失陷判定任务（无配置开关），在 ClickHouse 新表
-`compromised_alerts` 持久化判定结果，供总览 KPI、告警列表/详情/关联/导出与分组
-标记查询。实现见 `docs/ARCHITECTURE.md` §3.4/§4.9，用户界面见 `docs/USER.md`
-§2/§3，已知限制见 `docs/KNOWN_ISSUES.md` §4.16 与 `CONTEXT.md` 文末。
+`sentinel serve` 内置常驻主机失陷判定任务（无配置开关），读取告警关联流在 ring pcap
+中的实际载荷内容，持久化判定与回包摘录。实现见 `docs/ARCHITECTURE.md` §3.4/§4.9，
+用户界面见 `docs/USER.md` §2/§3，已知限制见 `docs/KNOWN_ISSUES.md` §4.16 与
+`CONTEXT.md` 文末。
 
-- **判定口径**：告警关联流（同 `sensor_id` + `flow_id`）存在 `flow_state` 为
-  `established` 或 `closed` 的记录，且告警 `src_asset`/`dst_asset` 至少一端非空，
-  即判定成立；`new`/`rejected`/无流记录不算；`flow_id=0` 的行为/协议异常告警永远
-  不成立；当前处置状态为 `false_positive` 的告警不计入/不标记，改回其他状态后恢复。
-  两端都是资产时都计数，同一资产名按去重计一次。
-- **数据表（ClickHouse 迁移 0004）**：`compromised_alerts` 一行对应一条成立判定的
-  告警（`ts`、`sensor_id`、`alert_id`、`flow_id`、`flow_state`、`src_asset`、
-  `dst_asset`、`detected_at`），去重键 `(sensor_id, ts, alert_id)`，引擎
-  `ReplacingMergeTree(detected_at)`，`PARTITION BY toDate(ts)`，TTL 180 天（与
-  `alerts` 一致），`alert_id` 带 bloom filter。迁移登记为 `0004_compromised_alerts.sql`，
-  `doctor` 期望的 ClickHouse 表清单更新为 11 张（含 `compromised_alerts`）。
-- **任务周期与回填**：每 60 秒一轮，每轮从 `min(游标, now - 15 分钟)` 扫描到当前，
-  按 1 天分块；流查询窗口右边界比告警窗口多 10 分钟；首次启动或表为空时从
-  `now - 14 天` 回填，重启从表内 `max(ts)` 起扫，但 `None` 与已有游标都会夹取到
-  `now - 14 天`（`flows` 只保留 14 天，避免陈旧游标导致长回扫）；单块候选上限 50,000，
-  触顶时按 `(ts, alert_id)` keyset 续页；每块先查已有 `alert_id` 集合，只插入差额，
-  再由 `ReplacingMergeTree` 兜底。所有查询带服务端 `SETTINGS`（执行时间取
-  `operation_timeout_ms` 折算、`max_threads=2`、结果行数上限）与客户端超时；单轮
-  查询失败只记 warn 且不推进游标，下一轮继续；游标仅在整轮成功后更新为 `now`。
-- **误报与截断上限**：查询侧用 `load_non_open_states` 最近 5000 条非 `open` 状态
-  派生误报 `alert_id` 列表；超过 5000 条时沿用 `triage_truncated=true` 提示，极少数
-  更早的误报可能仍被计入/标记。告警列表/详情/关联的 `host_compromised` 以页面合并
-  后的 `triage_status` 精确排除 `false_positive`；SSE 新告警默认 `false`。
-- **查询开销**：总览/工作台各多一条计数查询，告警列表/详情/关联各多一条 `alert_id`
-  IN 查询（列表/关联按页批量一次），均受现有 `operation_timeout_ms` 与 API 超时保护；
-  `compromise_alerts` TTL 180 天，清空或从零部署会重新回填最近 14 天。
-- **排障**：任务日志 target 为 `sentinel::compromise`，仅在有新写入时 info、失败时
-  warn；可查 `SELECT count(), max(ts) FROM sentinel.compromised_alerts`。表缺失时任务
-  每轮 warn 并保持游标，`sentinel migrate`/`serve` 的 schema 迁移会创建该表。
+- **判定口径（2026-12-29 起）**：只有告警关联流里的实际内容命中高危内容才标失陷：
+  - 候选告警：同一 `sensor_id`、`flow_id != 0`、`src_asset`/`dst_asset` 至少一端
+    非空、且 `raw.capture_file` 非空（行为检测/协议异常等没有 `capture_file` 的合成
+    告警自然排除）；不再看 `flows.flow_state` 或告警类别/严重级别。
+  - 从 `capture_file` 指向的 ring pcap 文件解析该流（5 元组两向，仅 TCP；非 TCP
+    跳过），重组 TCP 双向负载（每方向最多 1 MiB 且最多 4096 个 TCP 段，超出标记
+    `truncated` 并停止追加；先按五元组过滤再复制匹配方向的负载；解析到文件末尾被
+    写入截断的记录时优雅停止）。ring 目录取 `pcap.ring_dir`（省略时复用
+    `capture.ring_dir`）。只接受位于 ring 目录下且真实存在的普通文件，
+    缺失/不可读/越界路径跳过。
+  - 流方向（发起方 → 响应方）：优先取告警 raw 顶层 `flow` 对象的
+    `src_ip/src_port` 与 `dest_ip/dest_port`（流首包发起方，例
+    `45.194.92.200:51088 → 103.238.187.8:80`）；没有 `flow` 对象时回退查 `flows`
+    表同 `sensor_id + flow_id` 的端点；都没有则本轮跳过、下轮重试。资产端点由告警行
+    `src_asset`/`dst_asset` 与 `alerts.src_ip`/`dest_ip` 对应。
+  - **响应方向**：有回包负载时，若负载以 `HTTP/` 开头必须先解析状态行且状态码为
+    2xx，再对完整响应负载（状态行+头+体）做高危内容匹配；非 HTTP 协议直接对响应
+    负载匹配。命中即标失陷（入站表示资产被 LFI/webshell 返回敏感内容，出站表示
+    主机被当跳板取回敏感内容）。HTTP 非 2xx 或状态行无法解析不参与响应命中。
+  - **请求方向**：仅当流发起方是资产（资产发出的请求）时对请求负载做高危内容匹配，
+    命中即标失陷（外泄场景，不要求存在回包；请求命中但无回包时只写
+    `compromised_alerts`，不写 `alert_responses`）；外部→资产的请求内容不参与匹配。
+  - 当前处置状态为 `false_positive` 的告警仍由查询侧排除（任务不读取处置状态），
+    改回其他状态后恢复；两端都是资产都计，按资产名去重。
+- **高危内容规则（`crates/sentinel/src/compromise/content.rs`）**：按字节正则
+  （`regex::bytes`，非 UTF-8 二进制安全）匹配，首条命中规则决定标签，覆盖系统账户
+  （`shadow_hash`/`shadow_lock`/`passwd_root`/`gshadow_entry`/`sudoers_nopasswd`/
+  `id_root`/`windows_system`）、私钥与 SSH（`private_key`/`putty_key`/`ssh_key`）、Windows
+  （`windows_sam`/`windows_hash`/`windows_empty_lm`）、数据库
+  （`db_connection_string`/`db_client_config`/`pgpass_line`/`db_requirepass`/
+  `sql_credentials`/`db_env_secret`）、云凭据（`aws_access_key_id`/
+  `aws_secret_access_key`/`gcp_service_account`/`aliyun_access_key_id`/
+  `tencent_secret_id`/`azure_storage_connection`）、Web/应用泄露（`phpinfo`/
+  `git_config`/`wp_config`/`web_config_connection`/`htpasswd`/`sql_dump`/
+  `env_secret`）与常见 token（`github_token`/`gitlab_token`/`slack_token`/
+  `stripe_key`/`google_api_key`/`npm_token`）。规则按完整行/强特征设计，普通
+  HTML/JS/JSON 页面通常不误报，但文档示例页若包含字面量强特征（如 PEM 头示例、
+  AWS 示例 key）仍可能命中，命中会记录 `evidence_snippet` 供人工判断/标
+  `false_positive`；有正反例单测。
+- **证据格式（`compromised_alerts.evidence` / `evidence_snippet`）**：
+  - `evidence` = `<规则标签>,<方向>,<协议细节>`：方向为 `response`（响应方向命中）
+    或 `request`（资产发起的请求方向命中）；协议细节在 HTTP 响应命中时为状态码
+    （如 200），非 HTTP 或请求方向为 `-`。例：`shadow_hash,response,200`、
+    `shadow_hash,request,-`、`id_root,response,-`。
+  - `evidence_snippet` = 命中行或命中附近片段，可打印化后经 `sanitize_string`
+    脱敏，按 UTF-8 字符边界截断到 ≤512 字节。
+  - `flow_state` 在有 `flows` 行时填该流最新状态，否则空串。
+- **数据表（ClickHouse 迁移 0005）**：
+  - `compromised_alerts`（0004 建立，0005 加列）：`evidence LowCardinality(String)
+    DEFAULT ''`、`evidence_snippet String DEFAULT ''`；其余 `ts`/`sensor_id`/
+    `alert_id`/`flow_id`/`flow_state`/`src_asset`/`dst_asset`/`detected_at` 不变，
+    `ReplacingMergeTree(detected_at)` 按 `(sensor_id, ts, alert_id)` 去重，TTL 180 天。
+  - `alert_responses`（0005 新建）：一行对应一条成功解析出回包的告警（含未命中），
+    `ts`/`sensor_id`/`alert_id`/`flow_id`/`http_status`（非 HTTP 或无法解析=0）/
+    `content_type`（HTTP `Content-Type`，≤128 字节）/
+    `response_length`（响应负载总字节数，受每方向 1 MiB 重组上限截断）/
+    `excerpt`（响应可打印化后脱敏，≤8 KiB）/
+    `truncated`（摘录被截断或响应负载超过 1 MiB 上限）/`detected_at`，
+    `ReplacingMergeTree(detected_at)`，`PARTITION BY toDate(ts)`，
+    `ORDER BY (sensor_id, ts, alert_id)`，TTL 自写入时间 `detected_at` 起 14 天
+    （`toDateTime(detected_at) + INTERVAL 14 DAY`），`alert_id` bloom filter。
+    迁移登记为 `0005_alert_responses.sql`，`doctor` 期望 ClickHouse 表清单 11 → 12 张。
+- **任务周期**：每 60 秒一轮；每轮窗口为最近 15 分钟（`[now - 15m, now)`），不再做
+  14 天回填、不维护游标。候选查询只取元数据与
+  `JSONExtractString(raw,'capture_file')`（不拉整列 `raw`），页大小 2,000，触顶按
+  `(ts, alert_id)` keyset 续页；本轮先分别加载窗口内 `compromised_alerts` 与
+  `alert_responses` 的已有 `alert_id` 集合：只有 `alert_responses` 已有该告警才整条
+  跳过，其余候选按 `(sensor_id, alert_id)` 小批加载 `raw`（用于 `flow` 对象，缺失回退
+  `flows` 表）并处理。`compromised_alerts` 已有 hit 不重插（只补 `alert_responses` 或
+  重检请求命中）；`alert_responses` 缺失则补写；请求命中无回包的告警写 hit 但不写
+  `alert_responses`，后续轮次不重复插 hit。无请求命中且无回包/ring 文件缺失/缺 flow
+  元数据的候选不写行，留在窗口内下轮重试，直到窗口滑出；每批 64 条写入；查询带
+  服务端 `SETTINGS`（`max_execution_time` 取 `operation_timeout_ms` 折算、
+  `max_threads=2`、`max_result_rows`）与客户端超时；单轮失败只记 warn 不崩任务，
+  下轮继续。
+- **启动补扫**：任务启动时枚举 `ring_dir` 现有 `*.pcap` 文件，逐个查询
+  `JSONExtractString(raw,'capture_file')` 命中这些文件路径的告警并处理（分文件/分页，
+  不一次性读入全部告警），因此 ring 文件仍在的旧告警也能补判与补 `alert_responses`；
+  单个文件查询/处理失败只 warn 并继续其余文件，不影响后续周期轮询；坏/不可读 pcap
+  只跳过对应告警。
+- **查询开销与误报**：总览/工作台各多一条计数查询，告警列表/详情/关联各多一条
+  `alert_id` IN 查询（受现有 `operation_timeout_ms` 与 API 超时保护）；误报沿用
+  `load_non_open_states` 最近 5000 条非 `open` 状态截断口径
+  （`triage_truncated=true` 同提示），极少数更早的误报可能仍被计入/标记；告警列表/
+  详情/关联的 `host_compromised` 以页面合并后的 `triage_status` 精确排除
+  `false_positive`；SSE 新告警默认 `false`。
+- **升级清空旧判定**：迁移 0005 不回填也不删除旧行；旧口径写入的行 `evidence` 为空，
+  且滚动窗口与启动补扫中的旧行都会让新任务把对应告警当作已有命中而跳过该告警的
+  命中写入（不会补写新证据、旧标记继续展示）。
+  - **首次升级顺序**：必须在停止服务、`sentinel migrate` 成功之后且**首次启动新
+    版本 `sentinel serve` 之前**执行 `TRUNCATE TABLE sentinel.compromised_alerts`
+    （表名按实际 `<db>` 替换；`alert_responses` 为新表尚为空），这样启动补扫才能
+    按新口径重判并写 hit。
+  - **已经启动过新版本**：启动补扫会先为旧告警写入 `alert_responses`。此时若只清
+    `compromised_alerts`，这些告警会变成「有 response 行、无 hit 行」，后续滚动轮次
+    与重启补扫都因 `alert_responses` 已有行而整条跳过，新命中永久丢失直到 14 天
+    response TTL 过期。必须先停服务，**同时**执行
+    `TRUNCATE TABLE sentinel.compromised_alerts` 与
+    `TRUNCATE TABLE sentinel.alert_responses`，再启动重跑补扫。
+- **排障**：任务日志 target 为 `sentinel::compromise`，新写入 info、失败 warn；可查
+  `SELECT count(), max(ts) FROM sentinel.compromised_alerts`、
+  `SELECT count(), max(ts) FROM sentinel.alert_responses`；检查候选告警 raw 的
+  `capture_file` 是否指向 `pcap_ring_dir()` 下仍存在的 ring 文件、文件是否可读、
+  告警 raw 是否有 `flow` 对象或 `flows` 表是否有对应流。表缺失时迁移会创建；
   不提供手动标记/解除或主机级状态接口。
 
 ### 2.14 告警载荷、流摘要与结构化时间线
 
 - **接口**：`GET /api/v1/alerts/{alert_id}/payload` 与 `/raw` 参数语义一致
   （`sensor_id`/`from`/`to`，窗口校验与 404/503 映射相同），返回
-  `{alert_id, has_payload, payload_printable?, payload?, payload_length?}`；需要认证
-  与 `Read` 权限（viewer/analyst/admin 及 read-scope token 均可读），成功请求（含
-  `has_payload=false` 的 200）写 `alert.payload` 审计（对象类型 `alert`、对象 ID 为
-  告警 ID），404 不写审计。旧告警、无 raw、行为/协议异常告警（raw 非 EVE）与 raw
-  解析失败返回 `has_payload=false`；`payload_printable` 走与 `/raw` 相同的字符串
-  脱敏，Base64 `payload` 原样返回（不解码不脱敏）。进入告警抽屉的「交互内容」页签
-  自动请求该接口，视图写审计；`GET /api/v1/alerts/{alert_id}/ai` 读取历史上下文不会
-  写 `alert.payload` 审计。
+  `{alert_id, has_payload, payload_printable?, payload?, payload_length?,
+  has_response, response_status, response_content_type, response_printable,
+  response_length, response_truncated}`；需要认证与 `Read` 权限
+  （viewer/analyst/admin 及 read-scope token 均可读），成功请求（含
+  `has_payload=false`/`has_response=false` 的 200）写 `alert.payload` 审计（对象类型
+  `alert`、对象 ID 为告警 ID），404 不写审计。
+  - 触发报文载荷字段语义不变：旧告警、无 raw、行为/协议异常告警（raw 非 EVE）与 raw
+    解析失败返回 `has_payload=false`；`payload_printable` 走与 `/raw` 相同的字符串
+    脱敏，Base64 `payload` 原样返回（不解码不脱敏）。
+  - 回包摘录字段来自 ClickHouse `alert_responses`（迁移 0005）：按告警
+    `sensor_id + alert_id` 并在告警 `ts` ±1 小时范围内查最新 `detected_at` 一行
+    （`ORDER BY detected_at DESC LIMIT 1`，ReplacingMergeTree 去重）；无行返回
+    `has_response=false`、`response_status`/`response_content_type`/`response_printable`/
+    `response_length` 为 `null`（`payload_printable`/`payload`/`payload_length` 缺失时
+    省略，OpenAPI schema 中所有 Option 字段均为可选/可空）、`response_truncated=false`。有行时 `response_status`
+    在 `http_status=0`（非 HTTP 或无法解析）时为 `null`、`response_content_type` 在
+    空串时为 `null`、`response_printable` 为摘录再次经 `sanitize_string` 脱敏后的
+    文本、`response_length` 为响应负载总字节数、`response_truncated` 表示摘录是否被
+    截断（摘录 8 KiB 上限或响应方向 1 MiB 重组上限）。
+  - `alert_responses` 自写入时间 `detected_at` 起保留 14 天（与 ring/flows 保留期一致，
+    但按写入时间计算，启动补扫的旧告警不会出生即过期），旧告警或超过保留期后回包
+    字段返回 `has_response=false`。进入告警抽屉的「交互内容」页签自动请求该接口，
+    视图写审计；`GET /api/v1/alerts/{alert_id}/ai` 读取历史上下文不会写
+    `alert.payload` 审计。
 - **流摘要（`AlertItem.flow_summary`）**：仅告警详情填充，列表/关联/导出不填；
   优先级为 1）`alerts.raw` 顶层 `flow` 对象（`pkts_*`/`bytes_*`/`start` 与流端点，
   `source="alert_flow"`，缺 `state`/`end` 时省略对应字段，`start` 归一化为 RFC 3339）；

@@ -31,7 +31,8 @@ describe('host compromise UI contracts', () => {
 			expect(source).toContain('wide:grid-cols-5');
 			expect(source).toContain('已失陷主机');
 			expect(source).toContain(value);
-			expect(source).toContain('告警关联流已建立 · 资产去重');
+			expect(source).toContain('响应命中高危内容 · 资产去重');
+			expect(source).not.toContain('告警关联流已建立');
 			expect(source).toContain('窗口内无告警');
 			expect(source).toContain('bg-danger');
 			const highIndex = source.indexOf('高危告警');

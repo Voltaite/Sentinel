@@ -4827,3 +4827,96 @@
 - **AI 上下文 payload**：`build_context` 从原始 raw 提取 `payload_printable`，经 `sanitize_string` 只脱敏一次并截断到 2 KB（`MAX_PAYLOAD_BYTES=2048`，UTF-8 字符边界），写入 `payload: { payload_printable, truncated }`，无 payload 省略；`fit_context` 在 `evidence.summary` 之后丢弃整个 payload 段再裁剪 suppressions/tags/cve。不送原始 EVE/Base64 payload。`GET /ai` 读取历史快照不写 `alert.payload` 审计。
 - **测试锚点与 E2E**：`data-testid` 约定 `alert-drawer-scroll`、`alert-flow-summary`（`data-state=ready/no-stats/no-flow`，加载中有 `alert-flow-loading`）、`alert-flow-ratio`/`alert-flow-toserver-bar`/`alert-flow-toclient-bar`、`alert-payload-section`/`alert-payload-text`/`alert-payload-hex`/`alert-payload-empty`/`alert-payload-hex-message`、`alert-timeline-list`/`alert-timeline-entry`（`data-kind`/`data-current`）/`alert-timeline-truncated`/`alert-timeline-no-flow`、`alert-related-section`、`alert-triage-section`、`alert-basic-section`/`alert-geo-section`/`alert-extended-section`/`alert-raw-section`；E2E 辅助 `selectAlertDrawerTab`；新增 `alert-payload-flow-timeline.spec.ts` 覆盖载荷文本/hex/审计一次、flow_summary 两来源与空态、结构化时间线/窗口/高亮/切换、截断与 summary 回退；`alert-detail-layout.spec.ts` 覆盖固定摘要/页签条/单滚动条、键盘方向键与切告警重置。
 - **已知限制/风险**：单报文 payload 受 4KB buffer 限制（实测 4095）、Base64 不解码不脱敏、旧告警无 payload/flow 元数据；`flows` 14 天保留导致旧告警可能无流摘要；时间线每表最新 200 条较早被截断（含当前告警可能被截）；AI 上下文送 2KB 截断 `payload_printable` 有数据出网隐私影响；`/raw`/`/export` raw 含新 payload 且随 `alerts` 保留 180 天需关注存储增长；`alert_flow` 无 `state`/`end`；完整说明见 `docs/KNOWN_ISSUES.md` §4.17，用户/管理员/架构见 `docs/USER.md` §2.3、`docs/ADMIN.md` §2.5/§2.14、`docs/ARCHITECTURE.md` §3.2/§3.4/§3.7/§3.8。
+
+## 主机失陷判定改为关联流内容命中（2026-12-29，分支 `feat/compromise-response-content`）
+
+- **背景与口径**：旧口径（告警有资产端点 + 关联流 `established`/`closed`）在
+  sentinel-test 11,871 条告警里标出 5,778 条（49%），绝大多数是入站扫描与协议解析
+  异常。新口径只有告警关联流里的实际内容命中高危内容才标失陷：候选要求
+  `flow_id != 0`、`src_asset`/`dst_asset` 至少一端非空、raw `capture_file` 非空；
+  从 ring pcap 按 5 元组两向重组 TCP 流量（每方向 1 MiB；非 TCP 跳过）；流发起方优先
+  取 raw `flow` 对象，回退 `flows` 表同 `sensor_id + flow_id`，都没有本轮跳过重试；
+  响应方向 HTTP 必须先解析状态行且状态码 2xx 再匹配完整响应（非 HTTP 直接匹配），
+  请求方向仅当发起方是资产（资产 `src_asset`/`dst_asset` 与告警 `src_ip`/`dest_ip`
+  对应）时匹配，且请求命中不要求有回包（只写 hit 不写 `alert_responses`）；
+  `false_positive` 仍由查询侧排除，任务不管。
+- **代码**：`compromise/mod.rs` 重写为 60 秒滚动窗口最近 15 分钟（`LOOKBACK`，
+  不再 14 天回填/游标），启动时 `run_startup_catchup` 枚举 `ring_dir` 现有 `*.pcap`
+  并按 `JSONExtractString(raw,'capture_file')` 分文件/分页补扫，单个文件查询/处理
+  失败只 warn 并继续其余文件；每轮/每页分别加载 `compromised_alerts` 与
+  `alert_responses` 已有 `alert_id`：仅 `alert_responses` 已有行时整条跳过，
+  `compromised_alerts` 已有 hit 不重插（只补 `alert_responses` 或重检请求命中），
+  无请求命中且无回包/文件缺失/缺 flow 元数据时不写行、窗口内下轮重试；候选页 2,000
+  keyset 续页，候选仅取元数据与 `JSONExtractString(raw,'capture_file')`，整列 `raw`
+  只对过滤后剩余待处理候选按 `(sensor_id, alert_id)` 小批加载（缺 `flow` 对象回退
+  `flows` 表）；每批 64 条写入、保留服务端 `SETTINGS`/超时/失败 warn 不崩。
+  `compromise/pcap.rs` 流式解析 ring pcap（截断尾块优雅停止）、5 元组匹配、
+  TCP 乱序/重传/序号回绕/重叠重组（每方向 1 MiB、4096 段上限，超限标记 truncated
+  并停止追加；先匹配五元组再复制 payload）、IPv6、HTTP 状态行与 Content-Type 解析；
+  `compromise/content.rs` 用 `regex::bytes` + `OnceLock` 覆盖系统账户/私钥与
+  SSH/Windows/数据库/云凭据/Web 应用泄露/命令回显（含 `windows_system`）/常见 token
+  （含 htpasswd bcrypt 与 SSHA 变体），含正反例单测；`compromise/queries.rs` 新增候选
+  查询（只取 `capture_file` 过滤）、按路径查询、按 `(sensor_id, alert_id)` 小批读取
+  raw、批量 `flows` 元数据、两张表已有 id 分别加载与批量写入。`supervise` 增加
+  `ring_dir` 参数，`server.rs` 注入 `config.pcap_ring_dir().to_path_buf()`。
+- **数据模型（ClickHouse 迁移 0005）**：`compromised_alerts` 增加
+  `evidence LowCardinality(String) DEFAULT ''` 与 `evidence_snippet String DEFAULT ''`；
+  新建 `alert_responses`（`ts`/`sensor_id`/`alert_id`/`flow_id`/`http_status`/
+  `content_type`/`response_length`/`excerpt`/`truncated`/`detected_at`，
+  `ReplacingMergeTree(detected_at)`、`PARTITION BY toDate(ts)`、
+  `ORDER BY (sensor_id, ts, alert_id)`、TTL 自写入时间 `detected_at` 起 14 天
+  （`toDateTime(detected_at) + INTERVAL 14 DAY`，启动补扫旧告警不会出生即过期）、
+  `alert_id` bloom filter）。注册到 `store/clickhouse.rs`；`doctor.rs`
+  `EXPECTED_CLICKHOUSE_TABLES` 11 → 12；`clickhouse_migrate.rs` 版本/表/新列断言
+  同步。升级需手工清空旧判定数据（如 `TRUNCATE TABLE sentinel.compromised_alerts`），
+  迁移不自动删除旧行（旧行 `evidence=''` 否则会继续展示，且滚动窗口与启动补扫都会
+  把对应告警当作已有命中而跳过写入）；新增 `alert_responses` 表默认为空。
+- **证据/回包格式约定**：
+  - `evidence` = `<规则标签>,<方向>,<协议细节>`；方向 `response`（响应方向命中）或
+    `request`（资产发起请求命中）；协议细节在 HTTP 响应命中时为状态码（如 200），
+    非 HTTP 或请求方向为 `-`；例 `shadow_hash,response,200`、`shadow_hash,request,-`、
+    `id_root,response,-`。
+  - `evidence_snippet` = 命中行/附近片段可打印化 → `sanitize_string` → UTF-8 边界
+    截断 ≤512 字节；`flow_state` 有 `flows` 行填最新状态，否则空串。
+  - `alert_responses` 对**所有**成功解析出回包的告警写入（含未命中；请求命中但无
+    回包不写）：`http_status` 非 HTTP/无法解析=0，`content_type` HTTP 响应头
+    ≤128 字节，`response_length` 响应负载总字节数（受 1 MiB 重组上限截断），
+    `excerpt` 响应可打印化 → `sanitize_string` → ≤8 KiB，`truncated` = 摘录 8 KiB
+    截断或响应方向 1 MiB 重组上限。
+- **API**：`GET /api/v1/alerts/{alert_id}/payload` 保留 `alert_id`/`has_payload`/
+  `payload_printable?`/`payload?`/`payload_length?`，新增 `has_response: bool`、
+  `response_status: Option<u16>`、`response_content_type: Option<String>`、
+  `response_printable: Option<String>`（再次 `sanitize_string`）、
+  `response_length: Option<u64>`、`response_truncated: bool`（`payload_*` Option 缺失
+  时省略，`response_*` Option 始终输出 `null`；schema 中 Option 字段均为可选/可空）；
+  按 `sensor_id + alert_id`、告警 ts ±1 小时查 `alert_responses`
+  `ORDER BY detected_at DESC LIMIT 1`，无行 `has_response=false` 其余 `null`/`false`；
+  404/503/参数校验/`alert.payload` 审计不变。`api/mod.rs` schema 断言、`docs/openapi.json`
+  与 `web/src/lib/api/schema.ts` 已重新生成；前端同步更新了
+  `AlertInteractionTab.svelte`、`DashboardWorkbench.svelte`、`OverviewKpi.svelte` 与
+  `web/src/lib/alerts/{format,payload,requests}` 等组件/工具及其测试（本子任务仅重新
+  生成 schema.ts，不改前端组件）。
+- **文档/文案依据**：`docs/ADMIN.md` §2.13 全量改写（口径/表/周期/启动补扫/证据格式/
+  升级清空旧数据/排障）与 §2.14 payload 新字段；`docs/USER.md` 失陷卡片副文案
+  「响应命中高危内容 · 资产去重」、徽章/横幅（不再提流状态）/交互内容回包摘录说明；
+  `docs/KNOWN_ISSUES.md` §4.16（TLS、gzip 不解压、1 MiB、ring 轮转/文件缺失、无回包、
+  alert_responses 14 天、旧告警与旧判定清理等）与 §4.17（回包摘录）；`docs/ARCHITECTURE.md`
+  §3.4/§4.1/§4.9/§5.4/§6.1/§6.2；`docs/CHANGELOG.md` 未发布条目。
+- **测试**：单测 `compromise/content.rs`（规则正反例/普通 HTML/JS 文档页/文档示例
+  强特征命中/二进制/截断）、`compromise/pcap.rs`（乱序/重传重组、IPv6、序号回绕、
+  同 seq 不同长度部分重叠、带 payload 的 SYN、截断尾块、1 MiB 与 4096 段上限、无关大流
+  不复制负载、HTTP 200/404/畸形状态与 Content-Type）、`compromise/mod.rs` raw meta
+  与按文件错误隔离；集成 `tests/compromise.rs` 含主流程（含请求命中无回包→hit 且无
+  `alert_responses`、幂等、hit 已存在仅补缺失 `alert_responses` 的修复轮次、payload
+  字段、总览/工作台/分组/详情/列表/关联/导出/误报）、回包摘录脱敏截断与非 HTTP、
+  启动补扫、>2000 分页/坏 pcap/空与非法 raw 不影响扫描、失败轮次与 supervise 退出；
+  `tests/clickhouse_migrate.rs` 增加从 0004 数据升级到 0005（旧行保留、新列默认空、
+  `alert_responses` TTL 按 `detected_at`）用例；更新
+  `tests/alert_payload_flow_timeline.rs`、`api/mod.rs` 断言。
+- **已知限制**：TLS 密文不可见；gzip/br 不解压；只看每方向前 1 MiB 与前 4096 段；
+  ring 轮转后文件被删无法判定且启动补扫只覆盖启动时仍存在的文件；无请求命中且无回包/
+  缺方向元数据的告警不判且窗口滑出后不补（请求命中但无回包仍标失陷）；HTTP 非 2xx/
+  状态行畸形不命中；规则是固定强特征启发式（自定义格式/编码/丢包等可能漏报，文档
+  示例页恰好出现强特征可能误报）；`alert_responses` 自写入起 14 天 TTL、旧告警仅在
+  ring 仍存在时补到；升级不自动清空旧 `compromised_alerts`；正文摘要与回包摘录为
+  best-effort 脱敏，需合规评估访问与保留。
