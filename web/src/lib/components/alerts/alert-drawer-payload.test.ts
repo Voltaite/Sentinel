@@ -18,11 +18,14 @@ function readWebFile(relativePath: string): string {
 
 const drawer = readWebFile('src/lib/components/alerts/AlertDrawer.svelte');
 const header = readWebFile('src/lib/components/alerts/AlertDrawerHeader.svelte');
+const flowRail = readWebFile('src/lib/components/alerts/AlertFlowRail.svelte');
+const flowSource = readWebFile('src/lib/alerts/flow.ts');
 const interaction = readWebFile('src/lib/components/alerts/AlertInteractionTab.svelte');
 const timeline = readWebFile('src/lib/components/alerts/AlertTimelineTab.svelte');
 const detail = readWebFile('src/lib/components/alerts/AlertDetailTab.svelte');
 const related = readWebFile('src/lib/components/alerts/AlertRelatedTab.svelte');
 const triage = readWebFile('src/lib/components/alerts/AlertTriageAiTab.svelte');
+const aiPanel = readWebFile('src/lib/components/alerts/AlertAiPanel.svelte');
 
 describe('AlertDrawer layout and tabs', () => {
 	it('renders five fixed tabs with interaction content as the default', () => {
@@ -55,11 +58,13 @@ describe('AlertDrawer layout and tabs', () => {
 		for (const [name, source] of [
 			['drawer', drawer],
 			['header', header],
+			['flow rail', flowRail],
 			['interaction', interaction],
 			['timeline', timeline],
 			['detail', detail],
 			['related', related],
-			['triage', triage]
+			['triage', triage],
+			['ai panel', aiPanel]
 		] as const) {
 			expect(source, `${name} nested scroll`).not.toMatch(/max-h-\d|overflow-auto/);
 		}
@@ -77,29 +82,43 @@ describe('AlertDrawer layout and tabs', () => {
 		expect(drawer).toContain('if (tab === \'content\' && !payload && !payloadLoading && !payloadError)');
 	});
 
-	it('keeps the fixed header summary with flow bars, direction and export/close controls', () => {
+	it('keeps the fixed header summary and renders the attack-flow rail with ratio band and controls', () => {
 		expect(header).toContain('h-[3px]');
 		expect(header).toContain('severityBandClass');
 		expect(header).toContain('data-testid="alert-triage-badge"');
 		expect(header).toContain('signatureLabel(detail.signature, detail.signature_zh)');
 		expect(header).toContain('data-testid="alert-signature-original"');
-		expect(header).toContain('formatAlertEndpoints(detail)');
-		expect(header).toContain('protocolLabel(detail)');
-		expect(header).toContain('ruleDirectionLabel(detail.rule_direction)');
-		expect(header).toContain('flowSummaryView(detail)');
-		expect(header).toContain('data-testid="alert-flow-ratio"');
-		expect(header).toContain('data-testid="alert-flow-toserver-bar"');
-		expect(header).toContain('data-testid="alert-flow-toclient-bar"');
-		expect(header).toContain('flowView.note');
-		expect(header).toContain('flowView.endpointsLabel');
-		expect(header).toContain('正在加载流量统计…');
-		expect(header).toContain('流字节比例');
-		expect(header).toContain('流包数比例');
-		expect(header).toContain('流量比例');
-		expect(header).toContain('loading && !detail.flow_summary && !isFlowlessFlowId(detail.flow_id)');
-		expect(drawer).toContain('loading={detailLoading}');
+		expect(header).toContain('data-testid="alert-time"');
+		expect(header).toContain('<AlertFlowRail {detail} {loading} />');
 		expect(header).toContain('导出 JSON');
 		expect(header).toContain('关闭');
+		expect(drawer).toContain('loading={detailLoading}');
+
+		expect(flowRail).toContain('flowRailView(detail)');
+		expect(flowRail).toContain('data-testid="alert-flow-rail"');
+		expect(flowRail).toContain('data-testid="alert-flow-src-ip"');
+		expect(flowRail).toContain('data-testid="alert-flow-dst-ip"');
+		expect(flowRail).toContain('data-testid="alert-flow-dst-port"');
+		expect(flowRail).toContain('data-testid="alert-flow-event-badge"');
+		expect(flowRail).toContain('data-testid="alert-rule-direction"');
+		expect(flowRail).toContain('data-testid="alert-flow-ratio"');
+		expect(flowRail).toContain('data-testid="alert-flow-toserver-bar"');
+		expect(flowRail).toContain('data-testid="alert-flow-toclient-bar"');
+		expect(flowRail).toContain('data-testid="alert-flow-summary"');
+		expect(flowRail).toContain('data-testid="alert-flow-provenance"');
+		expect(flowRail).toContain('view.provenanceText');
+		expect(flowRail).toContain('正在加载流量统计…');
+		expect(flowRail).toContain(
+			'loading && !detail.flow_summary && !isFlowlessFlowId(detail.flow_id)'
+		);
+		expect(flowRail).toContain('prefers-reduced-motion: reduce');
+		expect(flowRail).toContain('requestAnimationFrame');
+
+		expect(flowSource).toContain('flowSummaryView(alert)');
+		expect(flowSource).toContain('流字节比例');
+		expect(flowSource).toContain('流包数比例');
+		expect(flowSource).toContain('流量比例');
+		expect(flowSource).toContain('flowRatioAriaLabel');
 	});
 
 	it('renders payload text/hex modes, empty reasons and PCAP in the interaction tab', () => {
@@ -158,7 +177,8 @@ describe('AlertDrawer layout and tabs', () => {
 		expect(timeline).toContain('onclick={() => onWindowChange(option.seconds)}');
 		expect(timeline).toContain('aria-pressed={windowSeconds === option.seconds}');
 		expect(timeline).toContain('timelineEntryView(entry)');
-		expect(timeline).toContain('timelineEntryTimeLabel(entry.ts, detail.ts)');
+		expect(timeline).toContain('timelineEntryTimeLines(entry.ts, detail.ts)');
+		expect(timeline).toContain('timelineEntryTimeLabel(timeline.items[0].ts, detail.ts)');
 		expect(timeline).toContain('TIMELINE_TRUNCATED_NOTICE');
 		expect(timeline).toContain('TIMELINE_NO_FLOW_NOTICE');
 		expect(timeline).toContain('data-current={current ? \'true\' : undefined}');

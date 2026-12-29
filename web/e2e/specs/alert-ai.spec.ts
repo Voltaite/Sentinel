@@ -234,6 +234,7 @@ test('viewer reads saved AI verdict, context and conversation without write cont
 	await expect(answer).toContainText('第二行包含 <b>不是 HTML</b> 的文本');
 	await expect(answer.locator('b')).toHaveCount(0);
 	await expect(panel.getByTestId('alert-ai-conversation')).not.toContainText('"verdict":');
+	await expect(panel.getByTestId('alert-ai-conversation')).toContainText('对话 · 1 轮');
 
 	const context = panel.getByTestId('alert-ai-context');
 	await expect(context).toBeVisible();
@@ -527,7 +528,6 @@ test('analyst sees unparsed verdict formatted, thinking foldable and inert text'
 	expect(rawText).not.toContain('<think>');
 	await expect(panel.getByTestId('alert-ai-verdict').locator('b')).toHaveCount(0);
 	await expect(rawBody).toHaveCSS('white-space', 'pre-wrap');
-	await expect(rawBody).toHaveCSS('overflow-y', 'auto');
 	await expect(panel).toContainText('模型返回内容（已格式化 JSON）');
 	await expect(panel.getByTestId('alert-ai-context')).toHaveCount(0);
 	await expect(panel.getByTestId('alert-ai-conversation')).toHaveCount(0);

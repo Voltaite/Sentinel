@@ -1,7 +1,13 @@
 import type { AlertItem, FlowSummary } from '$lib/api/client';
 
 import { formatNumber } from '../utils/format';
-import { formatBytes } from './format';
+import {
+	eventTypeLabel,
+	formatBytes,
+	isUnspecifiedAddress,
+	ruleDirectionLabel,
+	severityBadge
+} from './format';
 
 export type FlowSummaryState = 'no-flow' | 'no-stats' | 'ready';
 
@@ -128,5 +134,136 @@ export function flowSummaryView(
 		endpointsLabel,
 		note: '按流首包方向',
 		ratio: flowRatio(summary)
+	};
+}
+
+/** Accessible label for the flow direction ratio band. */
+export function flowRatioAriaLabel(ratio: FlowRatio): string {
+	const basis = ratio.totalBytes > 0 ? '流字节比例' : ratio.totalPackets > 0 ? '流包数比例' : '流量比例';
+	return `${basis}：发往服务器 ${ratio.toserverPercent}%，发往客户端 ${ratio.toclientPercent}%`;
+}
+
+function nonEmpty(value: string | null | undefined): string {
+	return (value ?? '').trim();
+}
+
+export function formatFlowSeconds(
+	start: string | null | undefined,
+	end: string | null | undefined
+): string {
+	const startText = nonEmpty(start);
+	const endText = nonEmpty(end);
+	if (!startText || !endText) return '';
+	const startMs = Date.parse(startText);
+	const endMs = Date.parse(endText);
+	if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return '';
+	const seconds = (endMs - startMs) / 1000;
+	const rounded = Math.round(seconds * 10) / 10;
+	const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+	return `持续 ${text} s`;
+}
+
+export interface FlowRailView {
+	sourceIp: string;
+	sourceMeta: string;
+	targetIp: string;
+	targetPort: string;
+	targetAssetLine: string;
+	targetLocationLine: string;
+	eventTypeLabel: string;
+	severityLabel: string;
+	directionLabel: string;
+	flowState: FlowSummaryState;
+	flowSummaryText: string;
+	ratio: FlowRatio;
+	ratioLabel: string;
+	toserverText: string;
+	toclientText: string;
+	flowMetaText: string;
+	provenanceText: string;
+}
+
+/**
+ * Presentation model for the drawer's attack-flow rail. Endpoint cards always
+ * use the alert's own five-tuple; the traffic band keeps the existing
+ * `flowSummaryView` direction semantics (flow first-packet direction).
+ */
+export function flowRailView(alert: AlertItem): FlowRailView {
+	const sourceUnspecified = isUnspecifiedAddress(alert.src_ip);
+	const targetUnspecified = isUnspecifiedAddress(alert.dest_ip);
+	const sourceIp = sourceUnspecified ? '—' : nonEmpty(alert.src_ip);
+	const targetIp = targetUnspecified ? '—' : nonEmpty(alert.dest_ip);
+
+	const sourceParts: string[] = [];
+	if (!sourceUnspecified) {
+		if (Number.isFinite(alert.src_port) && alert.src_port > 0) {
+			sourceParts.push(`端口 ${alert.src_port}`);
+		}
+		const country = nonEmpty(alert.src_country);
+		if (country) sourceParts.push(country);
+		if (Number.isFinite(alert.src_asn) && alert.src_asn > 0) {
+			sourceParts.push(`AS${alert.src_asn}`);
+		}
+	}
+
+	const targetPort =
+		!targetUnspecified && Number.isFinite(alert.dest_port) && alert.dest_port > 0
+			? String(alert.dest_port)
+			: '';
+	const targetAssetParts: string[] = [];
+	if (!targetUnspecified) {
+		const dstAsset = nonEmpty(alert.dst_asset);
+		if (dstAsset) targetAssetParts.push(`资产 ${dstAsset}`);
+		const assetGroup = nonEmpty(alert.asset_group);
+		if (assetGroup) targetAssetParts.push(`资产组 ${assetGroup}`);
+	}
+	const targetAssetLine = targetAssetParts.join(' · ');
+	const targetLocationParts: string[] = [];
+	if (!targetUnspecified) {
+		const country = nonEmpty(alert.dst_country);
+		if (country) targetLocationParts.push(country);
+		if (Number.isFinite(alert.dst_asn) && alert.dst_asn > 0) {
+			targetLocationParts.push(`AS${alert.dst_asn}`);
+		}
+	}
+
+	const flow = flowSummaryView(alert);
+	const summary = alert.flow_summary;
+	let toserverText = '';
+	let toclientText = '';
+	let flowMetaText = '';
+	let provenanceText = '';
+	if (flow.state === 'ready' && summary) {
+		provenanceText = [flow.endpointsLabel, flow.note, flow.sourceLabel].filter(Boolean).join(' · ');
+		toserverText = `上行 ${formatBytes(summary.bytes_toserver)} · ${formatNumber(
+			summary.packets_toserver
+		)} 包`;
+		toclientText = `下行 ${formatBytes(summary.bytes_toclient)} · ${formatNumber(
+			summary.packets_toclient
+		)} 包`;
+		const duration = formatFlowSeconds(summary.flow_start, summary.flow_end);
+		const state = nonEmpty(summary.flow_state) ? flowStateLabel(summary.flow_state) : '';
+		flowMetaText = [duration, state].filter(Boolean).join(' · ');
+	}
+
+	const direction = nonEmpty(alert.rule_direction);
+	return {
+		sourceIp,
+		sourceMeta: sourceParts.join(' · '),
+		targetIp,
+		targetPort,
+		targetAssetLine,
+		targetLocationLine: targetLocationParts.join(' · '),
+		eventTypeLabel: eventTypeLabel(alert.event_type),
+		severityLabel: severityBadge(alert.severity).label,
+		directionLabel: direction ? ruleDirectionLabel(direction) : '',
+		flowState: flow.state,
+		flowSummaryText: flow.summaryText,
+		ratio: flow.ratio,
+		ratioLabel: flowRatioAriaLabel(flow.ratio),
+		toserverText,
+		toclientText,
+		flowMetaText,
+		provenanceText
 	};
 }

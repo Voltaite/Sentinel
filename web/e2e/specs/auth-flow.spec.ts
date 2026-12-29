@@ -180,7 +180,9 @@ test('authenticated main flow: login, overview, alerts, SSE, triage, PCAP, setti
 
 	// --- 5. PCAP download (19-digit flow_id string, real bytes) ---
 	await selectAlertDrawerTab(drawer, '交互内容');
-	await expect(drawer.getByText(/1234567890123456789/).first()).toBeVisible();
+	const flowIdLabel = drawer.getByTitle('1234567890123456789');
+	await expect(flowIdLabel).toBeVisible();
+	await expect(flowIdLabel).toContainText('1234…6789');
 	const downloadButton = drawer.getByRole('button', { name: '下载抓包文件' });
 	await expect(downloadButton).toBeVisible();
 	const [download] = await Promise.all([page.waitForEvent('download'), downloadButton.click()]);

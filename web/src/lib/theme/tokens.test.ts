@@ -138,6 +138,10 @@ const SEMANTIC_TOKENS = [
 	'signal',
 	'signal-cyan',
 	'signal-amber',
+	'sankey-source',
+	'sankey-event',
+	'sankey-target',
+	'sankey-group',
 	'overlay',
 	'term-bg',
 	'term-surface',
@@ -228,6 +232,10 @@ describe('app.css theme tokens', () => {
 			signal: '#0b6e4f',
 			'signal-cyan': '#175da8',
 			'signal-amber': '#8a6200',
+			'sankey-source': '#b04a0b',
+			'sankey-event': '#1f5fbf',
+			'sankey-target': '#8a6200',
+			'sankey-group': '#0b6e4f',
 			overlay: 'rgba(6, 12, 18, 0.48)',
 			'term-bg': '#0c141c',
 			'term-surface': '#111b25',
@@ -257,6 +265,30 @@ describe('app.css theme tokens', () => {
 			expect(color(darkOverrides, name), `dark override --color-${name}`).toBe(value);
 			expect(color(darkTokens, name), `dark --color-${name}`).toBe(value);
 		}
+	});
+
+	it('keeps the drawer sankey tokens aligned across themes', () => {
+		const expectedDarkSankey: Record<string, string> = {
+			'sankey-source': '#49cbff',
+			'sankey-event': '#3bf0b0',
+			'sankey-target': '#f4b54b',
+			'sankey-group': '#9db2c2'
+		};
+		for (const [name, value] of Object.entries(expectedDarkSankey)) {
+			expect(color(darkOverrides, name), `dark --color-${name}`).toBe(value);
+			expect(color(darkTokens, name), `dark --color-${name}`).toBe(value);
+			expect(color(lightTokens, name), `light --color-${name}`).toBeTruthy();
+		}
+		// Light values mirror the existing chart legend tokens.
+		expect(color(lightTokens, 'sankey-source')).toBe(color(lightTokens, 'chart-3'));
+		expect(color(lightTokens, 'sankey-event')).toBe(color(lightTokens, 'chart-2'));
+		expect(color(lightTokens, 'sankey-target')).toBe(color(lightTokens, 'chart-4'));
+		expect(color(lightTokens, 'sankey-group')).toBe(color(lightTokens, 'chart-1'));
+		// Dark values mirror the dark chart/signal legend tokens.
+		expect(color(darkTokens, 'sankey-source')).toBe(color(darkTokens, 'signal-cyan'));
+		expect(color(darkTokens, 'sankey-event')).toBe(color(darkTokens, 'signal'));
+		expect(color(darkTokens, 'sankey-target')).toBe(color(darkTokens, 'signal-amber'));
+		expect(color(darkTokens, 'sankey-group')).toBe(color(darkTokens, 'ink-3'));
 	});
 
 	it('defines every semantic token in both themes and only overrides known tokens', () => {
@@ -440,6 +472,14 @@ describe('WCAG contrast in both themes', () => {
 					).toBeGreaterThanOrEqual(3);
 				}
 				expect(ratio(tokens, 'chart-trend', 'surface')).toBeGreaterThanOrEqual(3);
+				for (const sankey of [
+					'sankey-source',
+					'sankey-event',
+					'sankey-target',
+					'sankey-group'
+				]) {
+					expect(ratio(tokens, sankey, 'surface'), `${name}: ${sankey} on surface`).toBeGreaterThanOrEqual(3);
+				}
 				for (const terminalInk of [
 					'term-ink',
 					'term-muted',

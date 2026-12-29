@@ -5,6 +5,8 @@
 	import type { AlertItem } from '$lib/api/client';
 	import {
 		AI_VERDICT_UNPARSED_NOTICE,
+		aiConfidenceBarClass,
+		aiConfidencePercent,
 		aiErrorMessage,
 		aiVerdictMeta,
 		analyzeAlertAi,
@@ -74,6 +76,9 @@
 		)
 	);
 	let hasHistory = $derived(conversationMessages.length > 0);
+	let questionCount = $derived(
+		conversationMessages.filter((message) => message.kind === 'question').length
+	);
 
 	function abortInFlight(): void {
 		loadAbort?.abort();
@@ -425,7 +430,12 @@
 		aria-labelledby="alert-ai-heading"
 	>
 		<div class="flex flex-wrap items-center justify-between gap-2">
-			<h3 id="alert-ai-heading" class="text-[13px] leading-5 font-semibold text-ink">AI 研判</h3>
+			<div class="flex flex-wrap items-baseline gap-2">
+				<h3 id="alert-ai-heading" class="text-[13px] leading-5 font-semibold text-ink">AI 研判</h3>
+				{#if verdictEntry}
+					<span class="text-[11px] text-ink-3">1 条判决</span>
+				{/if}
+			</div>
 			{#if canWrite && (verdictEntry || hasHistory)}
 				<div class="flex flex-wrap items-center gap-1.5">
 					{#if verdictEntry}
@@ -468,71 +478,96 @@
 		{/if}
 
 		{#if verdictEntry}
-			<div class="panel space-y-3 border-line bg-surface p-3" data-testid="alert-ai-verdict">
+			<div
+				class="space-y-2.5 border border-line-strong bg-surface p-2.5"
+				data-testid="alert-ai-verdict"
+			>
 				{#if parsedVerdict}
 					{@const parsed = parsedVerdict}
 					{@const meta = aiVerdictMeta(parsed.verdict)}
-					<div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+					<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
 						<span class="badge {meta.className}" data-testid="alert-ai-verdict-badge">
 							{meta.label}
 						</span>
-						<span class="text-[12px] text-ink-2">
+						<span class="inline-flex items-baseline gap-1 text-[12px] text-ink-3 whitespace-nowrap">
 							置信度
-							<span class="num font-semibold text-ink" data-testid="alert-ai-confidence">
+							<span
+								class="num text-[15px] leading-none font-semibold text-ink"
+								data-testid="alert-ai-confidence"
+							>
 								{formatAiConfidence(parsed.confidence)}
 							</span>
 						</span>
+						<span
+							class="block h-1 min-w-[60px] flex-1 overflow-hidden bg-line"
+							role="img"
+							aria-label={`置信度 ${formatAiConfidence(parsed.confidence)}`}
+						>
+							<span
+								class="block h-full {aiConfidenceBarClass(parsed.verdict)}"
+								style={`width: ${aiConfidencePercent(parsed.confidence) ?? 0}%`}
+							></span>
+						</span>
+					</div>
+					<p
+						class="break-words whitespace-pre-wrap text-[13px] leading-[1.55] text-ink"
+						data-testid="alert-ai-summary"
+					>
+						{parsed.summary || '—'}
+					</p>
+					<div>
+						<h5 class="text-[11px] leading-[1.4] font-semibold tracking-[0.02em] text-ink-3">
+							理由
+						</h5>
+						{#if parsed.reasons.length > 0}
+							<ul class="mt-1 list-disc space-y-0.5 pl-4 text-[12px] leading-[1.55] text-ink-2">
+								{#each parsed.reasons as reason, index (index)}
+									<li class="break-words whitespace-pre-wrap">{reason}</li>
+								{/each}
+							</ul>
+						{:else}
+							<p class="mt-1 text-[12px] text-ink-3">无</p>
+						{/if}
 					</div>
 					<div>
-						<p class="field-label">摘要</p>
+						<h5 class="text-[11px] leading-[1.4] font-semibold tracking-[0.02em] text-ink-3">
+							建议动作
+						</h5>
 						<p
-							class="mt-1 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink"
-							data-testid="alert-ai-summary"
+							class="mt-1 border-l-2 border-primary bg-sunken px-2 py-1.5 text-[12px] leading-[1.5] break-words whitespace-pre-wrap text-ink"
 						>
-							{parsed.summary || '—'}
+							{parsed.suggested_action || '—'}
 						</p>
 					</div>
-					<dl class="space-y-2.5 text-[12px]">
-						<div>
-							<dt class="field-label">理由</dt>
-							{#if parsed.reasons.length > 0}
-								<ul class="mt-1 list-disc space-y-0.5 pl-4 text-ink-2">
-									{#each parsed.reasons as reason, index (index)}
-										<li class="whitespace-pre-wrap break-words">{reason}</li>
-									{/each}
-								</ul>
-							{:else}
-								<dd class="mt-1 text-ink-3">无</dd>
-							{/if}
-						</div>
-						<div>
-							<dt class="field-label">建议动作</dt>
-							<dd class="mt-1 whitespace-pre-wrap break-words text-ink-2">
-								{parsed.suggested_action || '—'}
-							</dd>
-						</div>
-						<div>
-							<dt class="field-label">缺失证据</dt>
-							{#if parsed.missing_context.length > 0}
-								<ul class="mt-1 list-disc space-y-0.5 pl-4 text-ink-2">
-									{#each parsed.missing_context as item, index (index)}
-										<li class="whitespace-pre-wrap break-words">{item}</li>
-									{/each}
-								</ul>
-							{:else}
-								<dd class="mt-1 text-ink-3">无</dd>
-							{/if}
-						</div>
-					</dl>
+					<div>
+						<h5 class="text-[11px] leading-[1.4] font-semibold tracking-[0.02em] text-ink-3">
+							缺失证据
+						</h5>
+						{#if parsed.missing_context.length > 0}
+							<ul class="mt-1 list-disc space-y-0.5 pl-4 text-[12px] leading-[1.5] text-ink-2">
+								{#each parsed.missing_context as item, index (index)}
+									<li class="break-words whitespace-pre-wrap">{item}</li>
+								{/each}
+							</ul>
+						{:else}
+							<p class="mt-1 text-[12px] text-ink-3">无</p>
+						{/if}
+					</div>
 				{:else}
 					<div class="space-y-2" data-testid="alert-ai-unparsed-block">
 						<div class="flex flex-wrap items-center gap-1.5">
-							<span class="badge border-warn-line bg-warn-bg text-warn" data-testid="alert-ai-unparsed">
+							<span
+								class="badge border-warn-line bg-warn-bg text-warn"
+								data-testid="alert-ai-unparsed"
+							>
 								{AI_VERDICT_UNPARSED_NOTICE}
 							</span>
 							<span class="text-[11px] text-ink-3">模型输出未能解析为约定结构</span>
 						</div>
-						<p class="text-[12px] leading-snug text-ink-2" data-testid="alert-ai-unparsed-hint">
+						<p
+							class="text-[12px] leading-snug text-ink-2"
+							data-testid="alert-ai-unparsed-hint"
+						>
 							模型未按约定 JSON 结构或字段返回（也可能因上游未提供 finish_reason 而被截断）。
 							{#if canWrite}
 								可点击「重新研判」重试；
@@ -547,29 +582,31 @@
 									模型思考过程
 								</summary>
 								<pre
-									class="max-h-60 overflow-auto border-t border-line p-2.5 font-mono text-[12px] leading-5 break-words whitespace-pre-wrap text-ink-2"
+									class="border-t border-line p-2.5 font-mono text-[12px] leading-5 break-words whitespace-pre-wrap text-ink-2"
 									data-testid="alert-ai-thinking-text">{rawView.thinking}</pre
 								>
 							</details>
 						{/if}
 						<div class="space-y-1">
-							<p class="field-label">
+							<p class="text-[11px] leading-[1.4] font-semibold tracking-[0.02em] text-ink-3">
 								{rawView?.isJson ? '模型返回内容（已格式化 JSON）' : '模型原始返回（未解析为 JSON）'}
 							</p>
 							<pre
-								class="max-h-80 overflow-auto border border-line bg-sunken p-2.5 font-mono text-[12px] leading-5 break-words whitespace-pre-wrap text-ink-2"
+								class="border border-line bg-sunken p-2.5 font-mono text-[12px] leading-5 break-words whitespace-pre-wrap text-ink-2"
 								data-testid="alert-ai-raw-body">{rawView?.body || '—'}</pre
 							>
 						</div>
 					</div>
 				{/if}
-				<div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-line pt-2 text-[11px] text-ink-3">
-					<span>模型：{verdictEntry.model?.trim() || '—'}</span>
+				<div
+					class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-line pt-2 text-[11px] leading-[1.5] text-ink-3"
+				>
+					<span class="break-words">模型：{verdictEntry.model?.trim() || '—'}</span>
 					<span class="num" data-testid="alert-ai-verdict-time">
 						生成时间：{formatAiTimestamp(verdictEntry.created_at)}
 					</span>
 				</div>
-				<p class="text-[11px] text-ink-3">仅供辅助，不改变处置状态。</p>
+				<p class="text-[11px] leading-[1.5] text-ink-3">仅供辅助，不改变处置状态。</p>
 			</div>
 
 			{#if contextText !== null && contextText !== ''}
@@ -577,9 +614,11 @@
 					<summary class="cursor-pointer px-2.5 py-1.5 text-[12px] font-medium text-ink-2">
 						查看本次发送的上下文
 					</summary>
-					<pre
-						class="border-t border-line p-2.5 font-mono text-[11px] leading-4 break-words whitespace-pre-wrap text-ink-2">{contextText}</pre
-					>
+					<div class="border-t border-line p-2">
+						<div class="term-block">
+							<pre class="p-2.5 text-[11px] leading-4 break-words whitespace-pre-wrap">{contextText}</pre>
+						</div>
+					</div>
 				</details>
 			{/if}
 		{:else}
@@ -625,13 +664,16 @@
 			{#if hasHistory || pendingQuestion !== null || asking || askError}
 				<h4 id="alert-ai-conversation-heading" class="sr-only">AI 追问记录</h4>
 				<div
-					class="space-y-2"
+					class="space-y-1.5"
 					data-testid="alert-ai-conversation"
 					role="log"
 					aria-labelledby="alert-ai-conversation-heading"
 					aria-live="polite"
 					aria-relevant="additions text"
 				>
+					<p class="text-[11px] leading-[1.5] text-ink-3">
+						对话 · {questionCount + (pendingQuestion !== null ? 1 : 0)} 轮
+					</p>
 					{#each conversationMessages as message (message.id)}
 						{#if message.kind === 'question'}
 							<div
@@ -639,8 +681,10 @@
 								data-testid="alert-ai-question"
 								data-seq={message.seq}
 							>
-								<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-3">
-									<span>{message.actor_name?.trim() || '未知用户'}</span>
+								<div
+									class="flex flex-wrap items-center justify-between gap-2 text-[11px] leading-4 text-ink-3"
+								>
+									<span class="font-semibold text-ink-2">{message.actor_name?.trim() || '未知用户'}</span>
 									<span class="num">{formatAiTimestamp(message.created_at)}</span>
 								</div>
 								<p class="mt-1 break-words whitespace-pre-wrap text-[13px] text-ink">
@@ -649,11 +693,13 @@
 							</div>
 						{:else if message.kind === 'answer'}
 							<div
-								class="border border-line bg-surface px-2.5 py-2"
+								class="border border-line border-l-2 border-l-sankey-event bg-surface px-2.5 py-2"
 								data-testid="alert-ai-answer"
 								data-seq={message.seq}
 							>
-								<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-3">
+								<div
+									class="flex flex-wrap items-center justify-between gap-2 text-[11px] leading-4 text-ink-3"
+								>
 									<span>
 										AI 助手{#if message.model?.trim()}
 											· {message.model.trim()}{/if}
@@ -671,9 +717,14 @@
 					{/each}
 
 					{#if pendingQuestion !== null}
-						<div class="border border-line bg-sunken px-2.5 py-2" data-testid="alert-ai-pending-question">
-							<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-3">
-								<span>{pendingActorName || '当前用户'}</span>
+						<div
+							class="border border-line bg-sunken px-2.5 py-2"
+							data-testid="alert-ai-pending-question"
+						>
+							<div
+								class="flex flex-wrap items-center justify-between gap-2 text-[11px] leading-4 text-ink-3"
+							>
+								<span class="font-semibold text-ink-2">{pendingActorName || '当前用户'}</span>
 								<span class="num">{formatAiTimestamp(pendingAskedAt)}</span>
 							</div>
 							<p class="mt-1 break-words whitespace-pre-wrap text-[13px] text-ink">
@@ -682,12 +733,12 @@
 						</div>
 						{#if asking || streamingAnswer.length > 0}
 							<div
-								class="border border-line bg-surface px-2.5 py-2"
+								class="border border-line border-l-2 border-l-sankey-event bg-surface px-2.5 py-2"
 								data-testid="alert-ai-streaming-answer"
 								role="status"
 								aria-live="polite"
 							>
-								<div class="text-[11px] text-ink-3">
+								<div class="text-[11px] leading-4 text-ink-3">
 									AI 助手{#if asking} · 回答中…{/if}{#if !asking && pendingQuestion !== null} · 未完成{/if}
 								</div>
 								{#if streamingAnswer.length > 0}
@@ -726,32 +777,32 @@
 			{/if}
 
 			{#if canWrite}
-				<div class="space-y-2">
+				<div class="space-y-1.5">
 					<label for="alert-ai-question" class="field-label">追问</label>
-					<textarea
-						id="alert-ai-question"
-						rows="2"
-						class="input-area"
-						placeholder="输入追问，Enter 发送，Shift+Enter 换行"
-						value={questionDraft}
-						oninput={(event) => {
-							questionDraft = event.currentTarget.value;
-							questionError = null;
-						}}
-						onkeydown={handleQuestionKeydown}
-						disabled={!canWrite || isBusy}
-					></textarea>
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<span class="text-[11px] text-ink-3">Enter 发送，Shift+Enter 换行</span>
+					<div class="flex items-end gap-1.5">
+						<textarea
+							id="alert-ai-question"
+							rows="2"
+							class="input-area min-h-[44px] flex-1"
+							placeholder="输入追问，Enter 发送，Shift+Enter 换行"
+							value={questionDraft}
+							oninput={(event) => {
+								questionDraft = event.currentTarget.value;
+								questionError = null;
+							}}
+							onkeydown={handleQuestionKeydown}
+							disabled={!canWrite || isBusy}
+						></textarea>
 						<button
 							type="button"
-							class="btn btn-sm btn-primary"
+							class="btn btn-sm btn-primary shrink-0"
 							disabled={!canWrite || isBusy || questionDraft.trim() === ''}
 							onclick={() => void sendQuestion()}
 						>
 							{asking ? '发送中…' : '发送'}
 						</button>
 					</div>
+					<span class="block text-[11px] text-ink-3">Enter 发送，Shift+Enter 换行</span>
 					{#if questionError}
 						<p class="text-[12px] text-danger" role="alert">{questionError}</p>
 					{/if}

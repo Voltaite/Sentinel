@@ -4978,3 +4978,101 @@
   有记录但 excerpt/snippet 为空时保留空字符串段；24 KiB 是序列化 JSON 上限，
   `escape_context_json` 转义后上游消息体积可能更大；旧 verdict 需重新研判；新增两条
   ClickHouse 点查未做大数据量延迟基准。
+
+## 告警详情抽屉重设计：攻击流向轨与五页签层级（2026-12-29，分支 `feat/alert-drawer-redesign`）
+
+- **头部与流向轨**：`AlertDrawerHeader.svelte` 保留 3px 严重度信号带、严重度/状态徽标、
+  签名标题与原文、单行 meta（`时间 · sensor_id · alert_id`）、导出/关闭按钮与
+  `host_compromised` 横幅（仍在 `AlertDrawer`）；原五元组一行文本、规则方向行与 6px
+  流量比例条由新组件 `AlertFlowRail.svelte` 取代。流向轨三栏为 威胁来源 → 事件类型 →
+  受害目标：源/目标块使用告警自身五元组（未指定地址显示 `—`，空端口/国家/ASN 省略、
+  资产/资产组空字段省略且二者都空时整行省略），中间徽标用 `eventTypeLabel`，其下 `severity · 告警方向
+  ruleDirectionLabel`（方向为空时只显示 severity）；`alert-rule-direction` testid 保留
+  在方向文本上。颜色使用 `app.css` 新增的 `--color-sankey-source/event/target/group`
+  （浅色对齐 chart-3/2/4/1，深色对齐 signal-cyan/signal/signal-amber/ink-3），与总览
+  Sankey 图例同源。流量带 `data-testid="alert-flow-summary"` 保留 `data-state`
+  （ready/no-stats/no-flow），4px 比例条（source/ink-4）沿用 `flowSummaryView` 口径，
+  指标为 `上行/下行 {bytes} · {n} 包` 与 `持续 {n} s · flowStateLabel`（起止缺失或
+  非正时长省略 duration），并在流量带下以 11px 小字（`alert-flow-provenance`）保留
+  `发起方 → 响应方` / `发起方 <ip> → 响应方 <ip>` · `按流首包方向` · `来源：…`，
+  避免回包方向告警把告警 `src→dest` 误读为流方向；`alert-flow-ratio`/
+  `alert-flow-toserver-bar`/`alert-flow-toclient-bar` 与 aria-label 文案（流字节比例/
+  流包数比例/流量比例）保留；无流/无统计仍显示「无流记录」/「无流量统计」，详情
+  返回前显示加载占位。
+- **流向动效**：`AlertFlowRail` 在打开时用 rAF/600ms transition 从源描线到目标（620ms
+  后加 `drawn`），随后虚线 1.15s 循环、脉冲圆点沿 `getPointAtLength` 每 2.6s 循环
+  （82% 行程）；时间常量集中在组件顶部 `FLOW_*` 常量并与 `app.css` 注释对齐。
+  `ResizeObserver` 跳过首次 observe 回调避免与 onMount 首播重复，后续尺寸变化/窗口
+  resize 120ms 防抖重放；`view`（detail 刷新改变端点/文案）变化时也会重算几何并重放；
+  `prefers-reduced-motion: reduce` 或媒体查询变化时直接静态基线 + 箭头、不播描线/
+  dash/脉冲（CSS 内也显式 `transition:none` 且隐藏 dash/pulse）。无 ECharts/新依赖，
+  无「重播」按钮；该动效是 `web/DESIGN_SCIFI.md` §2.4 的唯一功能性例外。
+- **交互内容**：`AlertInteractionTab` 顺序保持 行为证据 → 协议异常证据 → 触发报文载荷
+  → 响应内容 → 抓包取证。行为证据：模型/置信度/评分/分析窗口 2×2 字段格 + summary 块，
+  `entries` 收进默认收起 `<details>`（summary `查看全部 N 项特征`）；协议异常证据改
+  2 列紧凑字段格（异常类型/触发层级/事件标识/应用协议/错误码按存在渲染 + 跨列描述，
+  `data-testid="alert-anomaly-section"`、全部既有标签与 dt/dd 结构保留）；载荷标题行
+  增加 `载荷长度：… / 4 KB` 与进度细条（`PAYLOAD_MAX_BYTES=4096`、`payloadMeterPercent`），
+  Hex 视图改 `term-block` 3 列 offset/hex/ascii（320px 内 break-all 换行不横向溢出），
+  响应内容（main 的 `alert-response-*`/`RESPONSE_*` 文案与最后一支 `{:else}` 空态）改为
+  紧凑字段格 + term-block；抓包卡显示首末包时间（同日仅时分秒、跨日带日期）、
+  `size · packets 包 · 流 shortFlowId`（full id 在 title）、下载按钮与
+  `alert-pcap-section` 保留，SHA-256 收进默认收起 `<details>`。
+- **时间线**：`AlertTimelineTab` 保留标题/meta/窗口切换/截断与无流提示/testid；
+  新增 `timelineKindCounts`（固定顺序 告警/流/DNS/HTTP/TLS + 未知 kind，含 0 计数）与
+  `timelineMiniTicks`（按后端 ±window 对称窗口映射到 0–100%，当前告警按 alert_id
+  高亮，非法时间跳过），迷你轴 1px 基线 + 事件刻度 + 首尾时间；kind 计数在
+  loading/error 时隐藏；行改为 `minmax(46px,4.5rem)` 时间列 + 14px 节点线/方点 +
+  事件 chip/当前告警 chip + 主文案 + 拆分 detail span；跨天时间由
+  `timelineEntryTimeLines` 拆成日期（10px）与时间两行，`alert-timeline-time`/
+  `alert-timeline-body` 锚点供 320px 几何断言使用，当前行 sunken 底 + 左侧 2px
+  sev1 信号边；展开文案与末行聚焦不变。
+- **关联**：`AlertRelatedTab` 摘要 4 格（`related-summary`/`related-count-*`）加按最大
+  组归一的 3px 比例条与 Sankey 色块，`sm` 以下 2×2；分组头按钮下方新增 top 2 签名
+  分布条与文案（`related-sig-dist-*`，折叠时仍可见；`signatureDistribution` 复用
+  primarySignature 同款排序/平局规则），旧组头「主要签名」与「最近」文案保留；窗口
+  ±N 秒只在顶部显示一次；行加第二行元信息 `{src:port} → {dest:port} ·
+  eventTypeLabel · triageStatusMeta(resolveTriageStatus(triage_status))`；
+  `relatedSummaryNote` 旧子串不变并在有重叠时追加 `· 重叠 K 条`（截断说明也留在
+  `related-summary-note`）。
+- **处置与 AI**：`AlertTriageAiTab` 处置区新增「当前状态」行（`alert-triage-current`）；
+  已确认/已关闭/标记为误报始终显示，重新打开仅非 open 显示；两个普通动作按钮与
+  标记为误报均带 `aria-pressed`，非 open 时匹配动作高亮（已确认/已关闭 `btn-primary`，
+  标记为误报 `btn-danger-solid`），open 时不标 active（已确认/已关闭为 secondary、
+  标记为误报为 `btn-danger`）；
+  备注/字节计数/保存备注/状态提示与 `p[role="status"]` 文案不变。新建抑制表单收进
+  默认收起 `<details><summary>新建抑制规则</summary>`；现有抑制列表改两行（类型短
+  chip + match_value + 删除 / 时间窗 · 原因 · 到期）。`AlertAiPanel` 判决头行增加按
+  verdict 语义色的置信度条（`aiConfidencePercent`/`aiConfidenceBarClass`，宽度 0–100），
+  摘要/理由/建议动作浅底块/缺失证据/模型与生成时间/免责声明与所有 `alert-ai-*` testid
+  和 e2e 文案保留；思考过程与原始返回移除 `max-h-60/80 overflow-auto`，保持抽屉唯一
+  滚动区（`alert-drawer-payload.test.ts` 的扫描范围加入 `AlertAiPanel`）。
+- **详情**：`AlertDetailTab` 基本信息补协议 `protocolLabel`（原有 5 项：时间/事件类型/
+  分类/动作/协议）；地理信息改两张三行卡片（来源/目的 × IP/国家地区/ASN + 查看 IP
+  画像，保留 `alert-geo-*` testid、未指定地址 `—` + 无可用地理信息、私网文案与 `美国（US）`
+  等既有文案）；扩展信息按 标识 / 规则与 MITRE / 资产 / 处置 分组（`detailGroups`，
+  去掉与基本信息重复的事件类型/动作，保留 `规则方向` 与 `alert-extended-section`）；
+  `原始数据` `<details>` 默认收起（`alert-raw-data-section` 保留，mockup/term-block 风格），
+  `alert-raw-section` 与「查看原始告警记录」/错误/空态不变。
+- **testid 与测试**：新增/保留锚点见 `web/DESIGN_SCIFI.md` §8.1；新增
+  `alert-flow-rail`、`alert-flow-src-ip`/`src-meta`、`alert-flow-dst-ip`/`dst-port`/
+  `dst-asset`/`dst-location`、`alert-flow-event-badge`、`alert-flow-kind-sub`、
+  `alert-flow-provenance`、`alert-timeline-counts`/`alert-timeline-mini`/
+  `alert-timeline-time`/`alert-timeline-body`、`related-sig-dist-*`（组头下方、折叠可见）、
+  `alert-triage-current`、`alert-payload-meter`。更新单测 `alert-drawer-payload.test.ts`、
+  `geo-contract.test.ts`、`related.test.ts`（重叠文案）、新增/扩展 `flow.test.ts`、
+  `timeline.test.ts`、`payload.test.ts`、`format.test.ts`、`ai.test.ts` 的纯函数用例；
+  E2E 同步 `alert-payload-flow-timeline.spec.ts`、`alert-detail-layout.spec.ts`、
+  `alert-ai.spec.ts`、`roles.spec.ts`（先展开「新建抑制规则」）、
+  `signature-localization.spec.ts`（先展开「原始数据」）、`behavior-detection.spec.ts`
+  （先断言行为特征 `<details>` 收起再展开检查状态）。
+- **已知限制**：流向动效无手动暂停开关（仅系统 reduced-motion 静态降级）；320px 下
+  三栏纵向堆叠、SVG 流向线改为源块下缘到目标块上缘；载荷 Hex 3 列在 320px 依赖换行
+  而非横向滚动（`pre` 无嵌套滚动）；时间线迷你轴按 ±window 对称分布并将越界事件
+  钳制在 100%，不是窗口裁剪；未新增 ECharts 或任何图表/动画依赖。
+- **验证（sentinel-dev）**：返工后 `pnpm -C web test` 95 文件 / 1210 用例通过；
+  `pnpm -C web check` 0 errors / 0 warnings；`pnpm -C web lint` 通过。定向 E2E（真实
+  ClickHouse + 重新构建的 sentinel 二进制）`alert-detail-layout` 12 passed、`alert-ai`
+  9 passed、`alert-payload-flow-timeline` 5 passed、`auth-flow` 1 passed、`roles`
+  2 passed、`signature-localization` 3 passed、`host-compromise` 2 passed、
+  `behavior-detection` 4 passed（合计 38 passed）。

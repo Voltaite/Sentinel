@@ -102,6 +102,12 @@
 	--color-signal-cyan: #175da8;
 	--color-signal-amber: #8a6200;
 
+	/* 告警流向轨：与总览 Sankey 图例同一套浅色语义 */
+	--color-sankey-source: #b04a0b;
+	--color-sankey-event: #1f5fbf;
+	--color-sankey-target: #8a6200;
+	--color-sankey-group: #0b6e4f;
+
 	/* 遮罩与终端块 */
 	--color-overlay: rgba(6, 12, 18, 0.48);
 	--color-term-bg: #0c141c;
@@ -237,6 +243,12 @@ html {
 		--color-signal: #3bf0b0;
 		--color-signal-cyan: #49cbff;
 		--color-signal-amber: #f4b54b;
+
+		/* 告警流向轨：与总览 Sankey 图例同一套深色语义 */
+		--color-sankey-source: #49cbff;
+		--color-sankey-event: #3bf0b0;
+		--color-sankey-target: #f4b54b;
+		--color-sankey-group: #9db2c2;
 
 		/* 遮罩与终端块：终端底比面板更沉，边框与面板保持 3:1 边界 */
 		--color-overlay: rgba(2, 6, 10, 0.68);
@@ -517,5 +529,78 @@ body {
 		right: -1px;
 		bottom: -1px;
 		border-width: 0 1px 1px 0;
+	}
+}
+
+/* 告警抽屉攻击流向轨：功能性流向线（唯一允许的非 transition-colors 动效，见 DESIGN_SCIFI §2.4） */
+.flow-svg {
+	z-index: 0;
+}
+
+.flow-base {
+	stroke: var(--color-sankey-source);
+	stroke-width: 1.5;
+	stroke-opacity: 0.4;
+	fill: none;
+}
+
+.flow-arrowhead {
+	fill: var(--color-sankey-source);
+	opacity: 0;
+	transition: opacity 120ms linear;
+}
+
+.flow-dash {
+	stroke: var(--color-sankey-source);
+	stroke-width: 1.75;
+	fill: none;
+	stroke-dasharray: 4 12;
+	stroke-dashoffset: 0;
+	opacity: 0;
+}
+
+.flow-pulse {
+	fill: var(--color-sankey-source);
+	stroke: var(--color-surface);
+	stroke-width: 1.5;
+	opacity: 0;
+}
+
+.flow-svg.drawn .flow-base {
+	stroke-opacity: 0.55;
+}
+
+.flow-svg.drawn .flow-arrowhead {
+	opacity: 1;
+}
+
+/* 与 AlertFlowRail.svelte 的 FLOW_* 常量保持同步：draw 600ms/完成 620ms、pulse 2600ms、dash 1.15s。 */
+.flow-svg.drawn .flow-dash {
+	opacity: 1;
+	animation: flow-dash 1.15s linear infinite;
+}
+
+@keyframes flow-dash {
+	to {
+		stroke-dashoffset: -32;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.flow-base {
+		transition: none !important;
+	}
+
+	.flow-svg.drawn .flow-dash,
+	.flow-svg.drawn .flow-pulse {
+		display: none;
+	}
+
+	.flow-svg.drawn .flow-dash {
+		animation: none;
+	}
+
+	.flow-arrowhead {
+		transition: none !important;
 	}
 }

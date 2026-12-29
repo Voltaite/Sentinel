@@ -270,6 +270,10 @@ test('interaction tab shows payload text/hex, empty reasons and writes one alert
 	await expect(section).toBeVisible();
 	await expect(section).toContainText(`载荷长度：${Buffer.byteLength(RAW_PAYLOAD_TEXT, 'utf8')} 字节`);
 	await expect(section).toContainText('触发报文的载荷（单报文，上限 4KB）');
+	const meter = section.getByTestId('alert-payload-meter');
+	await expect(meter).toContainText(
+		`载荷长度：${Buffer.byteLength(RAW_PAYLOAD_TEXT, 'utf8')} 字节 / 4 KB`
+	);
 	const text = await section.getByTestId('alert-payload-text').textContent();
 	const normalized = (text ?? '').replaceAll('\r\n', '\n');
 	expect(normalized).toBe(SANITIZED_PAYLOAD_TEXT.replaceAll('\r\n', '\n'));
@@ -311,20 +315,27 @@ test('interaction tab shows payload text/hex, empty reasons and writes one alert
 		RESPONSE_EXCERPT.replaceAll('\r\n', '\n')
 	);
 
-	// Flow summary from the raw alert flow object (initiator/responder differ
-	// from the response-direction alert five-tuple).
+	// Flow rail endpoints come from the response-direction alert five-tuple;
+	// the traffic band keeps the flow first-packet direction (initiator/responder
+	// can differ from the alert five-tuple).
 	const flow = drawer.getByTestId('alert-flow-summary');
 	await expect(flow).toHaveAttribute('data-state', 'ready');
+	await expect(flow).toContainText('上行 300 B · 3 包');
+	await expect(flow).toContainText('下行 700 B · 7 包');
 	await expect(flow).toContainText('发起方 → 响应方');
 	await expect(flow).toContainText('按流首包方向');
 	await expect(flow).toContainText('来源：告警原始记录');
-	await expect(flow).toContainText('发往服务器 300 B · 3 包');
-	await expect(flow).toContainText('发往客户端 700 B · 7 包');
 	await expect(flow).not.toContainText(FLOW_SRC);
 	await expect(flow).not.toContainText(FLOW_DST);
-	await expect(drawer.getByTestId('alert-five-tuple')).toContainText(
-		`${FLOW_DST}:443 → ${FLOW_SRC}:40000`
-	);
+	await expect(flow.getByTestId('alert-flow-provenance')).toBeVisible();
+	const flowRail = drawer.getByTestId('alert-flow-rail');
+	await expect(flowRail).toBeVisible();
+	await expect(flowRail.getByTestId('alert-flow-src-ip')).toHaveText(FLOW_DST);
+	await expect(flowRail.getByTestId('alert-flow-src-meta')).toContainText('端口 443');
+	await expect(flowRail.getByTestId('alert-flow-dst-ip')).toHaveText(FLOW_SRC);
+	await expect(flowRail.getByTestId('alert-flow-dst-port')).toHaveText(':40000');
+	await expect(flowRail.getByTestId('alert-flow-event-badge')).toContainText('网络攻击');
+	await expect(flowRail.getByTestId('alert-flow-kind-sub')).toContainText('告警方向');
 	await expect(drawer.getByTestId('alert-rule-direction')).toContainText('发往客户端');
 	await expect(drawer.getByTestId('alert-flow-ratio')).toHaveAttribute(
 		'aria-label',
@@ -382,11 +393,17 @@ test('flow summary falls back to flows table, shows no-stats and flowless empty 
 	const highDrawer = await openAlertDrawer(page, HIGH_ALERT.signatureZh);
 	const highFlow = highDrawer.getByTestId('alert-flow-summary');
 	await expect(highFlow).toHaveAttribute('data-state', 'ready');
+	await expect(highFlow).toContainText('上行 1.2 KiB · 8 包');
+	await expect(highFlow).toContainText('下行 3.3 KiB · 12 包');
+	await expect(highFlow).toContainText('已关闭');
 	await expect(highFlow).toContainText(`发起方 ${HIGH_ALERT.srcIp} → 响应方 ${HIGH_ALERT.dstIp}`);
 	await expect(highFlow).toContainText('按流首包方向');
 	await expect(highFlow).toContainText('来源：流记录表');
-	await expect(highFlow).toContainText('发往服务器 1.2 KiB · 8 包');
-	await expect(highFlow).toContainText('发往客户端 3.3 KiB · 12 包');
+	await expect(highDrawer.getByTestId('alert-flow-src-ip')).toHaveText(HIGH_ALERT.srcIp);
+	await expect(highDrawer.getByTestId('alert-flow-dst-ip')).toHaveText(HIGH_ALERT.dstIp);
+	await expect(highDrawer.getByTestId('alert-flow-dst-asset')).toContainText(
+		`资产 ${HIGH_ALERT.dstAsset} · 资产组 ${HIGH_ALERT.assetGroup}`
+	);
 	await expect(highDrawer.getByTestId('alert-flow-ratio')).toHaveAttribute(
 		'aria-label',
 		/流字节比例：发往服务器 26%，发往客户端 74%/
@@ -472,10 +489,14 @@ test('timeline renders structured entries, window switching, highlight and alert
 
 	const list = drawer.getByTestId('alert-timeline-list');
 	await expect(list).toBeVisible();
+	await expect(drawer.getByTestId('alert-timeline-mini')).toBeVisible();
+	await expect(drawer.getByTestId('alert-timeline-counts')).toContainText('告警 2');
+	await expect(drawer.getByTestId('alert-timeline-counts')).toContainText('DNS 1');
 	const alertEntry = list
 		.locator('[data-testid="alert-timeline-entry"][data-kind="alert"]')
 		.filter({ hasText: PAYLOAD_SIGNATURE });
 	await expect(alertEntry).toHaveAttribute('data-current', 'true');
+	await expect(alertEntry).toContainText('当前告警');
 	await expect(alertEntry).toContainText('分类：Web Application Attack');
 	await expect(alertEntry).toContainText('动作：拦截');
 	await expect(alertEntry).toContainText('协议：TCP/http');
@@ -550,6 +571,74 @@ test('timeline renders structured entries, window switching, highlight and alert
 	await expect(
 		nextDrawer.getByRole('tab', { name: '交互内容', exact: true })
 	).toHaveAttribute('aria-selected', 'true');
+});
+
+test('timeline cross-day entry stacks date and time without overlapping the body at 320px', async ({
+	page
+}) => {
+	test.setTimeout(120_000);
+	await page.setViewportSize({ width: 320, height: 700 });
+	const state = readState();
+	const base = state.auth.url;
+	const crossDayTs = new Date(BASE_TIME.getTime() + 24 * 60 * 60 * 1000 + 3_000).toISOString();
+	await page.route(`**/api/v1/alerts/${PAYLOAD_ALERT_ID}/timeline**`, async (route) => {
+		await route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				alert_id: PAYLOAD_ALERT_ID,
+				sensor_id: 'sensor-e2e',
+				flow_id: FLOW_ID,
+				window_seconds: 3600,
+				truncated: false,
+				items: [
+					{
+						ts: BASE_TIME.toISOString(),
+						kind: 'alert',
+						flow_id: FLOW_ID,
+						summary: '告警旧版摘要',
+						alert_id: PAYLOAD_ALERT_ID,
+						severity: 1
+					},
+					{
+						ts: crossDayTs,
+						kind: 'flow',
+						flow_id: FLOW_ID,
+						summary: '跨天流事件'
+					}
+				]
+			})
+		});
+	});
+	await loginAs(page, base, state.admin.username, state.admin.password);
+	const drawer = await openDrawerFor(page, PAYLOAD_SIGNATURE);
+	await selectAlertDrawerTab(drawer, '时间线');
+	const list = drawer.getByTestId('alert-timeline-list');
+	const alertEntry = list.locator('[data-testid="alert-timeline-entry"][data-kind="alert"]');
+	await expect(alertEntry).toHaveAttribute('data-current', 'true');
+	await expect(alertEntry).toContainText('当前告警');
+	await expect(drawer.getByTestId('alert-timeline-counts')).toContainText('告警 1');
+	await expect(drawer.getByTestId('alert-timeline-counts')).toContainText('流 1');
+	await expect(drawer.getByTestId('alert-timeline-mini')).toBeVisible();
+
+	const flowEntry = list.locator('[data-testid="alert-timeline-entry"][data-kind="flow"]');
+	await expect(flowEntry).toContainText('跨天流事件');
+	const timeCell = flowEntry.getByTestId('alert-timeline-time');
+	await expect(timeCell).toContainText(/\d{4}-\d{2}-\d{2}/);
+	await expect(timeCell).toContainText(/\d{2}:\d{2}:\d{2}/);
+	const timeBox = await timeCell.boundingBox();
+	const bodyBox = await flowEntry.getByTestId('alert-timeline-body').boundingBox();
+	expect(timeBox && bodyBox).toBeTruthy();
+	expect(timeBox!.x + timeBox!.width).toBeLessThanOrEqual(bodyBox!.x + 1);
+	const overflow = await page.evaluate(() => {
+		const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="告警详情"]');
+		const scroller = dialog?.querySelector<HTMLElement>('.overflow-y-auto');
+		return {
+			scrollWidth: scroller?.scrollWidth ?? 0,
+			clientWidth: scroller?.clientWidth ?? 0
+		};
+	});
+	expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 1);
 });
 
 test('timeline shows truncated notice and legacy summary fallback', async ({ page }) => {

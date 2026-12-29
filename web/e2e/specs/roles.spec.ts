@@ -43,6 +43,7 @@ test('viewer is read-only in alerts and cannot open settings', async ({ page }) 
 	await expect(drawer.getByRole('button', { name: '已关闭', exact: true })).toBeDisabled();
 	await expect(drawer.locator('#alert-note')).toBeDisabled();
 	await expect(drawer.getByRole('button', { name: '保存备注' })).toBeDisabled();
+	await drawer.getByTestId('alert-suppression-section').locator('summary').click();
 	await expect(drawer.getByRole('button', { name: '创建抑制规则' })).toBeDisabled();
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();
 	expect(writes, 'viewer must not issue alert write requests').toEqual([]);

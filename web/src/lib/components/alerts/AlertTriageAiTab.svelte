@@ -24,7 +24,7 @@
 		validateNote,
 		validateSuppressionForm
 	} from '$lib/alerts/actions';
-	import { resolveTriageStatus, statusActionLabel } from '$lib/alerts/format';
+	import { resolveTriageStatus, statusActionLabel, triageStatusMeta } from '$lib/alerts/format';
 	import AlertAiPanel from '$lib/components/alerts/AlertAiPanel.svelte';
 	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { formatTimestamp } from '$lib/utils/format';
@@ -275,6 +275,18 @@
 	const matchTypeLabels: Record<string, string> = Object.fromEntries(
 		Object.entries(matchTypeMeta).map(([type, meta]) => [type, meta.label])
 	);
+
+	const matchTypeShortLabels: Record<string, string> = {
+		signature: '签名',
+		category: '分类',
+		tag: '标签',
+		mitre_tactic: 'MITRE 战术',
+		src_ip: '来源 IP',
+		dst_ip: '目标 IP',
+		cidr: 'CIDR',
+		port: '目的端口',
+		domain: '域名'
+	};
 </script>
 
 <!-- Triage -->
@@ -316,41 +328,58 @@
 		</div>
 	{/if}
 
-	<div class="flex flex-wrap gap-2">
-		<button
-			type="button"
-			class="btn btn-md btn-primary"
-			disabled={!canWrite || busy}
-			onclick={() => void triage('acknowledged')}
-		>
-			{busy ? '处理中…' : statusActionLabel('acknowledged')}
-		</button>
-		<button
-			type="button"
-			class="btn btn-md btn-secondary"
-			disabled={!canWrite || busy}
-			onclick={() => void triage('closed')}
-		>
-			{statusActionLabel('closed')}
-		</button>
-		<button
-			type="button"
-			class="btn btn-md btn-danger"
-			disabled={!canWrite || busy}
-			onclick={() => void triage('false_positive')}
-		>
-			{statusActionLabel('false_positive')}
-		</button>
-		{#if stateStatus !== 'open'}
+	<div class="space-y-2">
+		<div class="flex flex-wrap items-center gap-2">
+			<span class="text-[11px] leading-[1.5] text-ink-3">当前状态</span>
+			<span
+				class="badge inline-flex items-center gap-1.5 border border-line bg-sunken px-1.5 text-[11px] text-ink-2"
+				data-testid="alert-triage-current"
+			>
+				<span class="h-1.5 w-1.5 shrink-0 rounded-full {triageStatusMeta(stateStatus).className}"
+				></span>
+				{triageStatusMeta(stateStatus).label}
+			</span>
+			<span class="ml-auto text-[11px] leading-[1.5] text-ink-4">点击动作后切换处置状态</span>
+		</div>
+		<div class="flex flex-wrap gap-1.5">
 			<button
 				type="button"
-				class="btn btn-md btn-ghost"
+				class="btn btn-md {stateStatus === 'acknowledged' ? 'btn-primary' : 'btn-secondary'}"
+				aria-pressed={stateStatus === 'acknowledged'}
 				disabled={!canWrite || busy}
-				onclick={() => void triage('open')}
+				onclick={() => void triage('acknowledged')}
 			>
-				{statusActionLabel('open')}
+				{busy ? '处理中…' : statusActionLabel('acknowledged')}
 			</button>
-		{/if}
+			<button
+				type="button"
+				class="btn btn-md {stateStatus === 'closed' ? 'btn-primary' : 'btn-secondary'}"
+				aria-pressed={stateStatus === 'closed'}
+				disabled={!canWrite || busy}
+				onclick={() => void triage('closed')}
+			>
+				{statusActionLabel('closed')}
+			</button>
+			<button
+				type="button"
+				class="btn btn-md {stateStatus === 'false_positive' ? 'btn-danger-solid' : 'btn-danger'}"
+				aria-pressed={stateStatus === 'false_positive'}
+				disabled={!canWrite || busy}
+				onclick={() => void triage('false_positive')}
+			>
+				{statusActionLabel('false_positive')}
+			</button>
+			{#if stateStatus !== 'open'}
+				<button
+					type="button"
+					class="btn btn-md btn-ghost"
+					disabled={!canWrite || busy}
+					onclick={() => void triage('open')}
+				>
+					{statusActionLabel('open')}
+				</button>
+			{/if}
+		</div>
 	</div>
 
 	{#if actionError}
@@ -371,11 +400,11 @@
 	{/if}
 
 	<div class="space-y-1.5">
-		<label for="alert-note" class="block text-[12px] font-medium text-ink-2">备注</label>
+		<label for="alert-note" class="block text-[11px] leading-[1.4] text-ink-3">处置备注</label>
 		<textarea
 			id="alert-note"
 			rows="3"
-			class="w-full border border-line-strong bg-surface px-2 py-1.5 text-[13px] text-ink placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60"
+			class="block min-h-[62px] w-full resize-y border border-line-strong bg-surface px-2 py-1.5 text-[12px] leading-relaxed text-ink placeholder:text-ink-4 focus:border-primary focus-visible:border-primary disabled:opacity-60"
 			placeholder="记录处置结论、误报原因或后续动作"
 			value={noteDraft}
 			oninput={(event) => {
@@ -386,7 +415,7 @@
 			disabled={!canWrite || busy}
 		></textarea>
 		<div class="flex flex-wrap items-center justify-between gap-2">
-			<span class="text-[11px] {noteBytes > 4096 ? 'text-danger' : 'text-ink-3'}">
+			<span class="num text-[11px] {noteBytes > 4096 ? 'text-danger' : 'text-ink-3'}">
 				{noteBytes} / 4096 字节
 			</span>
 			<button
@@ -427,10 +456,16 @@
 	{#if !canWrite}
 		<p class="text-[12px] text-ink-3">{readOnlyReason}</p>
 	{/if}
-	<form class="space-y-2" onsubmit={submitSuppression}>
-		<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+	<details class="border border-line bg-sunken">
+		<summary class="cursor-pointer px-2.5 py-1.5 text-[12px] leading-5 text-ink-2">
+			新建抑制规则
+		</summary>
+		<form
+			class="grid grid-cols-1 gap-2.5 border-t border-line px-2.5 py-2.5 sm:grid-cols-2"
+			onsubmit={submitSuppression}
+		>
 			<label class="block min-w-0">
-				<span class="field-label">匹配类型</span>
+				<span class="text-[11px] leading-[1.4] text-ink-3">匹配类型</span>
 				<select
 					class="input mt-1"
 					value={matchType}
@@ -443,7 +478,7 @@
 				</select>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">匹配值</span>
+				<span class="text-[11px] leading-[1.4] text-ink-3">匹配值</span>
 				<input
 					type="text"
 					class="input mt-1"
@@ -453,7 +488,7 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">原因（可选）</span>
+				<span class="text-[11px] leading-[1.4] text-ink-3">原因（可选）</span>
 				<input
 					type="text"
 					class="input mt-1"
@@ -462,7 +497,9 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">过期时间（可选，留空永不过期，北京时间）</span>
+				<span class="text-[11px] leading-[1.4] text-ink-3"
+					>过期时间（可选，留空永不过期，北京时间）</span
+				>
 				<input
 					type="datetime-local"
 					step="1"
@@ -472,7 +509,9 @@
 				/>
 			</label>
 			<div class="min-w-0 sm:col-span-2">
-				<span class="field-label">生效星期（1=周一…7=周日；全不选=每天）</span>
+				<span class="text-[11px] leading-[1.4] text-ink-3"
+					>生效星期（1=周一…7=周日；全不选=每天）</span
+				>
 				<div class="mt-1 flex flex-wrap gap-1.5">
 					{#each SUPPRESSION_STATUS_WEEKDAYS as day (day)}
 						<label
@@ -490,7 +529,7 @@
 				</div>
 			</div>
 			<label class="block min-w-0">
-				<span class="field-label">生效开始时间（可选，HH:MM）</span>
+				<span class="text-[11px] leading-[1.4] text-ink-3">生效开始时间（可选，HH:MM）</span>
 				<input
 					type="time"
 					class="input mt-1"
@@ -499,7 +538,9 @@
 				/>
 			</label>
 			<label class="block min-w-0">
-				<span class="field-label">生效结束时间（可选，早于开始时间表示跨午夜）</span>
+				<span class="text-[11px] leading-[1.4] text-ink-3"
+					>生效结束时间（可选，早于开始时间表示跨午夜）</span
+				>
 				<input
 					type="time"
 					class="input mt-1"
@@ -507,20 +548,24 @@
 					disabled={!canWrite || suppressionBusy}
 				/>
 			</label>
-		</div>
-		<p class="text-[11px] text-ink-3">{matchTypeMeta[matchType].hint}</p>
-		<p class="text-[11px] text-ink-3">起止时间需同时填写或同时留空；过期时间按本地输入自动转换。</p>
-		<div class="flex flex-wrap items-center gap-2">
-			<button
-				type="submit"
-				class="btn btn-md btn-primary"
-				disabled={!canWrite || suppressionBusy}
-			>
-				{suppressionBusy ? '创建中…' : '创建抑制规则'}
-			</button>
-			<span class="text-[11px] text-ink-3">抑制仅用于告警外发过滤，不改变告警存储与展示。</span>
-		</div>
-	</form>
+			<div class="min-w-0 sm:col-span-2">
+				<p class="text-[11px] leading-[1.5] text-ink-3">{matchTypeMeta[matchType].hint}</p>
+				<p class="text-[11px] leading-[1.5] text-ink-3">
+					起止时间需同时填写或同时留空；过期时间按本地输入自动转换。
+				</p>
+			</div>
+			<div class="flex flex-wrap items-center gap-2 sm:col-span-2">
+				<button
+					type="submit"
+					class="btn btn-md btn-primary"
+					disabled={!canWrite || suppressionBusy}
+				>
+					{suppressionBusy ? '创建中…' : '创建抑制规则'}
+				</button>
+				<span class="text-[11px] text-ink-3">抑制仅用于告警外发过滤，不改变告警存储与展示。</span>
+			</div>
+		</form>
+	</details>
 	{#if suppressionError}
 		<p
 			class="break-words border border-danger-line border-l-[3px] border-l-danger bg-danger-bg px-2.5 py-1.5 text-[12px] text-danger"
@@ -539,7 +584,7 @@
 	{/if}
 
 	<div class="space-y-1.5">
-		<h4 class="text-[12px] font-medium text-ink-2">现有抑制规则</h4>
+		<h4 class="text-[12px] leading-[1.5] font-semibold text-ink-2">现有抑制规则</h4>
 		{#if suppressionsLoading}
 			<p class="text-[12px] text-ink-3">正在加载抑制规则…</p>
 		{:else if suppressionsError}
@@ -555,46 +600,47 @@
 		{:else if suppressions.length === 0}
 			<p class="text-[12px] text-ink-3">暂无抑制规则。</p>
 		{:else}
-			<ul class="space-y-1">
+			<ul class="divide-y divide-line border-t border-line">
 				{#each suppressions as item (item.id)}
-					<li
-						class="flex min-w-0 flex-wrap items-center gap-2 border border-line bg-surface px-2 py-1 text-[11px]"
-					>
-						<span class="shrink-0 border border-line bg-sunken px-1.5 py-0.5 text-ink-3">
-							{Object.hasOwn(matchTypeLabels, item.match_type)
-								? matchTypeLabels[item.match_type]
-								: item.match_type}
-						</span>
-						<span class="num min-w-0 flex-1 break-all text-ink-2">{item.match_value}</span>
-						<span
-							class="shrink-0 border border-primary-line bg-primary-tint px-1.5 py-0.5 text-[11px] text-primary"
-							title="时间窗按服务端时区计算"
-						>
-							{suppressionWindowLabel(item)}
-						</span>
-						{#if item.reason}
-							<span class="hidden max-w-32 truncate text-ink-3 sm:inline" title={item.reason}>
-								{item.reason}
-							</span>
-						{/if}
-						<span
-							class="num shrink-0 text-[11px] text-ink-3"
-							title={item.expires_at ? formatTimestamp(item.expires_at) : '永不过期'}
-						>
-							{item.expires_at
-								? `${formatTimestamp(item.expires_at).slice(0, 16)} 到期`
-								: '永不过期'}
-						</span>
-						{#if canWrite}
-							<button
-								type="button"
-								class="btn btn-sm btn-danger h-6 shrink-0 px-1.5"
-								disabled={suppressionDeleting !== null}
-								onclick={() => void removeSuppression(item)}
+					<li class="min-w-0 py-2">
+						<div class="flex flex-wrap items-start gap-x-1.5 gap-y-1">
+							<span
+								class="inline-flex h-[18px] shrink-0 items-center border border-line-strong bg-surface px-1.5 text-[11px] leading-none text-ink-2"
 							>
-								{suppressionDeleting === item.id ? '删除中…' : '删除'}
-							</button>
-						{/if}
+								{Object.hasOwn(matchTypeShortLabels, item.match_type)
+									? matchTypeShortLabels[item.match_type]
+									: Object.hasOwn(matchTypeLabels, item.match_type)
+										? matchTypeLabels[item.match_type]
+										: item.match_type}
+							</span>
+							<span class="num min-w-0 flex-1 break-all text-[12px] leading-[1.5] text-ink"
+								>{item.match_value}</span
+							>
+							{#if canWrite}
+								<button
+									type="button"
+									class="btn btn-sm btn-danger h-6 shrink-0 px-1.5"
+									disabled={suppressionDeleting !== null}
+									onclick={() => void removeSuppression(item)}
+								>
+									{suppressionDeleting === item.id ? '删除中…' : '删除'}
+								</button>
+							{/if}
+						</div>
+						<p class="mt-1 break-words text-[11px] leading-[1.5] text-ink-3">
+							<span title="时间窗按服务端时区计算">时间窗：{suppressionWindowLabel(item)}</span>
+							{#if item.reason}
+								<span> · 原因：{item.reason}</span>
+							{/if}
+							<span
+								class="num"
+								title={item.expires_at ? formatTimestamp(item.expires_at) : '永不过期'}
+							>
+								· {item.expires_at
+									? `${formatTimestamp(item.expires_at).slice(0, 16)} 到期`
+									: '永不过期'}
+							</span>
+						</p>
 					</li>
 				{/each}
 			</ul>

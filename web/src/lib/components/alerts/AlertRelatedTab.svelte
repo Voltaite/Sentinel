@@ -11,9 +11,13 @@
 		type RelatedGroupKey
 	} from '$lib/alerts/related';
 	import {
+		eventTypeLabel,
+		formatAlertEndpoints,
+		resolveTriageStatus,
 		severityBadge,
 		signatureLabel,
-		signatureTitle
+		signatureTitle,
+		triageStatusMeta
 	} from '$lib/alerts/format';
 	import InfoHint from '$lib/components/InfoHint.svelte';
 	import { formatNumber, formatTimestamp } from '$lib/utils/format';
@@ -31,12 +35,36 @@
 	let relatedCollapsed = $state<Partial<Record<RelatedGroupKey, boolean>>>({});
 
 	let relatedSummary = $derived(related ? buildRelatedSummary(related) : null);
+	let maxGroupCount = $derived(
+		relatedSummary ? Math.max(0, ...relatedSummary.counts.map((entry) => entry.count)) : 0
+	);
 
 	function severityBandClass(code: number): string {
 		if (code === 1) return 'bg-sev1-signal';
 		if (code === 2) return 'bg-sev2-signal';
 		if (code === 3) return 'bg-sev3-signal';
 		return 'bg-sev4-signal';
+	}
+
+	function relatedSwatchClass(domKey: string): string {
+		if (domKey === 'flow') return 'bg-sankey-source';
+		if (domKey === 'five-tuple') return 'bg-sankey-event';
+		if (domKey === 'src') return 'bg-sankey-target';
+		return 'bg-sankey-group';
+	}
+
+	function relatedBarClass(domKey: string): string {
+		return relatedSwatchClass(domKey);
+	}
+
+	function countPercent(count: number): number {
+		if (maxGroupCount <= 0) return 0;
+		return Math.round((count / maxGroupCount) * 100);
+	}
+
+	function signaturePercent(count: number, total: number): number {
+		if (total <= 0) return 0;
+		return Math.round((count / total) * 100);
 	}
 
 	function toggleRelatedGroup(key: RelatedGroupKey): void {
@@ -77,9 +105,8 @@
 			/>
 		</div>
 		{#if relatedSummary}
-			<span class="text-[11px] text-ink-3">
+			<span class="num text-[11px] text-ink-3">
 				窗口 ±{formatNumber(relatedSummary.windowSeconds)} 秒
-				{#if relatedSummary.truncated}· 结果已截断{/if}
 			</span>
 		{/if}
 	</div>
@@ -94,22 +121,35 @@
 		</p>
 	{:else if relatedSummary}
 		<div
-			class="grid grid-cols-4 divide-x divide-line border border-line bg-sunken"
+			class="grid grid-cols-2 gap-px border border-line bg-line sm:grid-cols-4"
 			data-testid="related-summary"
 		>
 			{#each relatedSummary.counts as entry (entry.key)}
-				<div class="min-w-0 px-2 py-1.5" data-testid={`related-count-${entry.domKey}`}>
-					<span class="block truncate text-[11px] leading-4 text-ink-3">{entry.shortLabel}</span>
-					<span class="num block text-[15px] leading-5 font-semibold text-ink">
+				<div class="min-w-0 bg-surface px-2 py-1.5" data-testid={`related-count-${entry.domKey}`}>
+					<div class="flex items-center justify-between gap-1 text-[11px] leading-4 text-ink-3">
+						<span class="truncate">{entry.shortLabel}</span>
+						<span
+							class="inline-block h-1.5 w-1.5 shrink-0 {relatedSwatchClass(entry.domKey)}"
+							aria-hidden="true"
+						></span>
+					</div>
+					<div class="num mt-0.5 text-[14px] leading-[1.3] font-semibold text-ink">
 						{formatNumber(entry.count)}
-					</span>
+						<span class="text-[11px] font-normal text-ink-3">条</span>
+					</div>
+					<div class="mt-1 h-[3px] overflow-hidden bg-line" aria-hidden="true">
+						<span
+							class="block h-full {relatedBarClass(entry.domKey)}"
+							style={`width: ${countPercent(entry.count)}%`}
+						></span>
+					</div>
 				</div>
 			{/each}
 		</div>
 		{#if relatedSummary.total === 0}
 			<p class="text-[12px] text-ink-3" data-testid="related-empty">窗口内未发现关联告警。</p>
 		{:else}
-			<p class="text-[11px] leading-4 text-ink-3" data-testid="related-summary-note">
+			<p class="num text-[11px] leading-[1.55] text-ink-2" data-testid="related-summary-note">
 				{relatedSummaryNote(relatedSummary)}
 				{#if relatedSummary.truncated}
 					· 结果已截断（每组最多 {RELATED_GROUP_LIMIT} 条）
@@ -155,10 +195,10 @@
 								</span>
 								<span class="min-w-0 flex-1">
 									<span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5">
-										<span class="text-[13px] leading-5 font-medium text-ink"
+										<span class="text-[13px] leading-5 font-semibold text-ink"
 											>{group.label}</span
 										>
-										<span class="num text-[11px] leading-4 text-ink-3"
+										<span class="num text-[11px] leading-4 text-ink-2"
 											>{formatNumber(group.count)} 条</span
 										>
 										{#if group.latestTs}
@@ -176,6 +216,26 @@
 									{/if}
 								</span>
 							</button>
+							{#if group.signatureDistribution.length > 0}
+								<div
+									class="border-t border-line px-2.5 py-2"
+									data-testid={`related-sig-dist-${group.domKey}`}
+								>
+									<div class="flex h-[3px] w-full overflow-hidden bg-line" aria-hidden="true">
+										{#each group.signatureDistribution as stat, index (stat.label)}
+											<span
+												class="block h-full {index === 0 ? 'bg-sankey-source' : 'bg-sankey-event'}"
+												style={`width: ${signaturePercent(stat.count, group.count)}%`}
+											></span>
+										{/each}
+									</div>
+									<p class="mt-1 break-words text-[11px] leading-[1.5] text-ink-3">
+										{group.signatureDistribution
+											.map((stat) => `${stat.label} ${formatNumber(stat.count)} 条`)
+											.join(' · ')}
+									</p>
+								</div>
+							{/if}
 							<div id={panelId} hidden={collapsed}>
 								{#if !collapsed}
 									<ul class="divide-y divide-line border-t border-line">
@@ -189,26 +249,39 @@
 												></span>
 												<button
 													type="button"
-													class="flex w-full min-w-0 items-center gap-2 py-1.5 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover motion-reduce:transition-none"
+													class="flex w-full min-w-0 items-start gap-2 py-2 pr-2 pl-3 text-left text-[12px] transition-colors duration-150 hover:bg-row-hover motion-reduce:transition-none"
 													onclick={() => onOpenAlert(item)}
 												>
-													<span class="badge shrink-0 {severityBadge(item.severity).className}">
+													<span class="badge mt-0.5 shrink-0 {severityBadge(item.severity).className}">
 														{severityBadge(item.severity).label}
 													</span>
 													<span class="min-w-0 flex-1">
+														<span class="flex min-w-0 items-start gap-2">
+															<span
+																class="min-w-0 flex-1 truncate text-[13px] leading-[1.45] font-medium text-ink"
+																title={signatureTitle(item.signature, item.signature_zh)}
+																>{signatureLabel(item.signature, item.signature_zh)}</span
+															>
+															<span
+																class="num hidden shrink-0 text-[11px] leading-[1.5] text-ink-3 sm:inline"
+																>{formatTimestamp(item.ts)}</span
+															>
+														</span>
 														<span
-															class="block truncate text-ink"
-															title={signatureTitle(item.signature, item.signature_zh)}
-															>{signatureLabel(item.signature, item.signature_zh)}</span
-														>
-														<span
-															class="num mt-0.5 block truncate text-[11px] text-ink-3 sm:hidden"
+															class="num mt-0.5 block truncate text-[11px] leading-[1.5] text-ink-3 sm:hidden"
 															>{formatTimestamp(item.ts)}</span
 														>
+														<span
+															class="mt-0.5 block break-words text-[11px] leading-[1.5] text-ink-3"
+														>
+															<span class="num text-ink-2">{formatAlertEndpoints(item)}</span>
+															<span>
+																· {eventTypeLabel(item.event_type)} · {triageStatusMeta(
+																	resolveTriageStatus(item.triage_status, null)
+																).label}
+															</span>
+														</span>
 													</span>
-													<span class="num hidden shrink-0 text-[11px] text-ink-3 sm:inline"
-														>{formatTimestamp(item.ts)}</span
-													>
 												</button>
 											</li>
 										{/each}

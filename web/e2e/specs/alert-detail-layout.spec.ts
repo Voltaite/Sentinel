@@ -421,6 +421,10 @@ test('large related groups preview three rows and expand incrementally', async (
 	await expect(flowHeader).toContainText('25 条');
 	await expect(flowHeader).toContainText('主要签名：高频同流告警（20 条）');
 	await expect(flowHeader).toContainText('最近 2026-12-16 11:00:25');
+	const flowDistribution = drawer.getByTestId('related-sig-dist-flow');
+	await expect(flowDistribution).toBeVisible();
+	await expect(flowDistribution).toContainText('高频同流告警 20 条');
+	await expect(flowDistribution).toContainText('长尾同流告警 4 条');
 
 	const panel = drawer.locator('#related-flow-panel');
 	const rows = panel.locator('ul li button');
@@ -443,10 +447,12 @@ test('large related groups preview three rows and expand incrementally', async (
 	// The expand button disappears; focus lands on the last newly shown row.
 	await expect(rows.last()).toBeFocused();
 
-	// Collapse hides the rendered rows, expanding again keeps the full list.
+	// Collapse hides the rendered rows, expanding again keeps the full list; the
+	// signature distribution stays visible in the group header area.
 	await flowHeader.click();
 	await expect(flowHeader).toHaveAttribute('aria-expanded', 'false');
 	await expect(panel).toBeHidden();
+	await expect(flowDistribution).toBeVisible();
 	await flowHeader.click();
 	await expect(flowHeader).toHaveAttribute('aria-expanded', 'true');
 	await expect(rows).toHaveCount(25);
@@ -490,6 +496,9 @@ test('geo section sits between basic info and related alerts with country and AS
 	await expect(drawer.getByTestId('alert-geo-dst-ip')).toHaveText('223.5.5.5');
 	await expect(drawer.getByTestId('alert-geo-dst-country')).toHaveText('中国（CN）');
 	await expect(drawer.getByTestId('alert-geo-dst-asn')).toHaveText('AS37963');
+	await expect(drawer.getByTestId('alert-flow-src-meta')).toContainText('US · AS64500');
+	await expect(drawer.getByTestId('alert-flow-dst-location')).toContainText('CN · AS37963');
+	await expect(drawer.getByTestId('alert-flow-dst-asset')).toContainText('资产 db-1 · 资产组 core');
 
 	// The extended fields no longer repeat raw country/ASN codes.
 	await expect(drawer.getByText('源国家 / ASN')).toHaveCount(0);
@@ -571,13 +580,21 @@ test('drawer focus trap, Escape close and triage actions still work', async ({ p
 
 	// Triage and note saving live in the 处置与 AI tab.
 	await selectAlertDrawerTab(drawer, '处置与 AI');
+	const triageCurrent = drawer.getByTestId('alert-triage-current');
+	await expect(triageCurrent).toContainText('待处理');
 	await drawer.getByRole('button', { name: '已确认', exact: true }).click();
 	await expect(drawer.locator('p[role="status"]')).toHaveText('已确认');
+	await expect(triageCurrent).toContainText('已确认');
+	await expect(drawer.getByRole('button', { name: '已确认', exact: true })).toHaveAttribute(
+		'aria-pressed',
+		'true'
+	);
 	await drawer.locator('#alert-note').fill('抽屉布局测试备注');
 	await drawer.getByRole('button', { name: '保存备注' }).click();
 	await expect(drawer.getByText('已保存备注：抽屉布局测试备注')).toBeVisible();
 	await drawer.getByRole('button', { name: '重新打开' }).click();
 	await expect(drawer.locator('p[role="status"]')).toHaveText('已重新打开');
+	await expect(triageCurrent).toContainText('待处理');
 	await drawer.locator('#alert-note').fill('');
 	await drawer.getByRole('button', { name: '保存备注' }).click();
 	await expect(drawer.getByText(/已保存备注/)).toHaveCount(0);

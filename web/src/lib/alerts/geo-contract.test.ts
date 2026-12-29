@@ -52,7 +52,7 @@ describe('AlertDetailTab geo section contract', () => {
 		expect(geo).toContain('<dl');
 		expect(geo).toContain('<dt');
 		expect(geo).toContain('<dd');
-		for (const label of ['来源 IP', '目的 IP', '国家/地区', 'ASN']) {
+		for (const label of ['来源', '目的', 'IP', '国家/地区', 'ASN']) {
 			expect(geo).toContain(label);
 		}
 		for (const testId of [
@@ -89,12 +89,14 @@ describe('AlertDetailTab geo section contract', () => {
 	});
 
 	it('does not duplicate country/ASN rows in the extended details and keeps the extended heading', () => {
-		const detailFields = sliceBetween(detailTab, 'let detailFields = $derived([', ']);');
-		expect(detailFields).not.toContain('源国家');
-		expect(detailFields).not.toContain('目标国家');
-		expect(detailFields).not.toContain('src_country');
-		expect(detailFields).not.toContain('dst_country');
-		expect(detailFields).toContain('规则方向');
+		const detailGroups = sliceBetween(detailTab, 'let detailGroups = $derived([', ']);');
+		expect(detailGroups).not.toContain('源国家');
+		expect(detailGroups).not.toContain('目标国家');
+		expect(detailGroups).not.toContain('src_country');
+		expect(detailGroups).not.toContain('dst_country');
+		expect(detailGroups).toContain('规则方向');
+		expect(detailGroups).not.toContain('事件类型');
+		expect(detailGroups).not.toContain('动作');
 		expect(detailTab).toContain('扩展信息');
 		expect(detailTab).toContain('原始告警记录');
 		expect(detailTab).toContain('原始数据');
@@ -104,9 +106,9 @@ describe('AlertDetailTab geo section contract', () => {
 		const basic = sliceBetween(detailTab, '<!-- Summary fields -->', '<!-- Geo -->');
 		expect(basic).not.toContain('formatAlertEndpoints');
 		expect(basic).not.toContain('源 → 目的');
-		const detailFields = sliceBetween(detailTab, 'let detailFields = $derived([', ']);');
-		expect(detailFields).not.toContain('src_ip');
-		expect(detailFields).not.toContain('dest_ip');
+		const detailGroups = sliceBetween(detailTab, 'let detailGroups = $derived([', ']);');
+		expect(detailGroups).not.toContain('src_ip');
+		expect(detailGroups).not.toContain('dest_ip');
 	});
 
 	it('uses neutral customer-facing wording without upstream geo data brand names', () => {
