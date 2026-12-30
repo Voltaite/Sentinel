@@ -1,8 +1,11 @@
 # 规则源许可与归属
 
-本目录只包含 Sentinel 自带的模板与占位文件（`deploy/rules/overrides/*.conf`、
-`deploy/suricata/rules/sentinel.rules` 等，随 Sentinel 以 Apache-2.0 发布）。
-运行时下载的规则由各上游按其自身许可提供，不随源码仓库分发。
+本目录只包含 Sentinel 自带的模板、占位文件与可选本地评估规则
+（`deploy/rules/overrides/*.conf`、`deploy/suricata/rules/sentinel.rules`、
+`deploy/rules/local/sentinel-local.rules` 等，随 Sentinel 以 Apache-2.0 发布；
+其中 `deploy/rules/local/sentinel-local.rules` 仅存在于源码仓库，不随安装/发布包
+分发，也不被默认安装）。运行时下载的规则由各上游按其自身许可提供，不随源码
+仓库分发。
 
 | 源名 | 来源 | 许可 | 分发要求 |
 |---|---|---|---|
@@ -35,6 +38,11 @@
   与 `abuse.ch/threatfox` → `abuse.ch Terms of Use (commercial use may require
   subscription)`；`ipsum` → `Unlicense`；其他 `abuse.ch/*` 源 → `abuse.ch Terms of Use`；
   其他名字为空串。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与品牌许可长摘要；真实上游来源与许可见本文与 `docs/THIRD_PARTY.md`。
+- `deploy/rules/local/sentinel-local.rules`（SID `9001001-9001014`）是源码
+  仓库提供的可选本地规则原型/示例，按仓库 Apache-2.0 提供；不随安装包/发布包
+  分发，不被默认安装。部署方复制到 `rules.overrides_dir` 后其来源名为 `local`
+  并纳入现有本地规则许可归属（由部署方自行确定其使用与许可责任）；规则内容
+  含工具/家族指纹和部分样本风格路径，启用前需自行评估误报与适用范围。
 - 本仓库不包含 ET Open 或 abuse.ch 的许可全文；ET Open 许可文本以上游归档
   内的文件及其官网说明为准，abuse.ch 条款见 <https://abuse.ch/terms-of-use/>，
   请勿凭猜测填写。分发规则包时从最新上游归档或官方页面获取并原样附带。

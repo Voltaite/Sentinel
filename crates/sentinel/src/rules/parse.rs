@@ -1127,6 +1127,109 @@ mod tests {
     }
 
     #[test]
+    fn repo_local_rules_parse_strictly_and_use_the_documented_sid_range() {
+        const LOCAL_RULES: &str =
+            include_str!("../../../../deploy/rules/local/sentinel-local.rules");
+        let rules = parse_rule_text(LOCAL_RULES, "local").unwrap();
+        assert_eq!(rules.len(), 14, "expected the full 14-rule local rule set");
+
+        let expected_sids: std::collections::BTreeSet<u32> = (9_001_001..=9_001_014).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let allowed_classtypes = [
+            "attempted-dos",
+            "attempted-admin",
+            "web-application-attack",
+            "trojan-activity",
+            "unsuccessful-user",
+        ];
+        for rule in &rules {
+            assert_eq!(rule.source, "local", "{}", rule.raw);
+            assert!(rule.sid >= LOCAL_SID_MIN, "{}", rule.raw);
+            assert!(
+                (9_001_000..=9_001_999).contains(&rule.sid),
+                "local rule SID must stay in the documented 9001000-9001999 range: {}",
+                rule.raw
+            );
+            for (start, end, name) in [
+                (9_100_001, 9_100_011, "behaviour"),
+                (9_200_001, 9_200_099, "protocol anomaly"),
+                (908_000_000, 908_999_999, "IPsum"),
+                (903_200_000, 903_210_956, "sslbl-cert snapshot"),
+            ] {
+                assert!(
+                    !(start..=end).contains(&rule.sid),
+                    "local rule SID {} collides with reserved {name} range: {}",
+                    rule.sid,
+                    rule.raw
+                );
+            }
+            assert!(
+                seen.insert(rule.sid),
+                "duplicate local rule SID {}",
+                rule.sid
+            );
+
+            let msg = rule.msg.as_deref().unwrap_or_default();
+            assert!(msg.starts_with("SENTINEL LOCAL "), "{}", rule.raw);
+            assert!(!msg.starts_with("ET INFO "), "{}", rule.raw);
+            let classtype = rule.classtype.as_deref().unwrap_or_default();
+            assert!(
+                allowed_classtypes.contains(&classtype),
+                "unexpected classtype {classtype:?}: {}",
+                rule.raw
+            );
+
+            // Evaluation runs both the default HOME_NET and a narrowed
+            // HOME_NET; local rules must not depend on EXTERNAL_NET.
+            assert!(!rule.source_addr.contains("$EXTERNAL_NET"), "{}", rule.raw);
+            assert!(!rule.dest_addr.contains("$EXTERNAL_NET"), "{}", rule.raw);
+            for forbidden in ["205.174.165.73", "192.168.10.50", "/dv/"] {
+                assert!(
+                    !rule.raw.contains(forbidden),
+                    "local rule must not hard-code dataset literal {forbidden}: {}",
+                    rule.raw
+                );
+            }
+        }
+        assert_eq!(seen, expected_sids);
+        let ftp = rules.iter().find(|rule| rule.sid == 9_001_014).unwrap();
+        assert!(
+            ftp.raw
+                .contains("threshold:type threshold, track by_dst, count 5, seconds 300"),
+            "FTP response rule must track the attacking client (by_dst): {}",
+            ftp.raw
+        );
+    }
+
+    #[test]
+    fn repo_local_rules_load_through_overrides_dir() {
+        const LOCAL_RULES: &str =
+            include_str!("../../../../deploy/rules/local/sentinel-local.rules");
+        let dir = std::env::temp_dir().join(format!(
+            "sentinel-repo-local-overrides-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sentinel-local.rules"), LOCAL_RULES).unwrap();
+
+        let overrides = load_overrides(&dir).unwrap();
+        assert_eq!(overrides.local.len(), 14);
+        let mut rules = Vec::new();
+        let report = overrides.apply(&mut rules).unwrap();
+        assert_eq!(report.local, 14);
+        assert_eq!(report.disabled, 0);
+        assert_eq!(report.enabled, 0);
+        assert_eq!(report.modified, 0);
+        assert_eq!(rules.len(), 14);
+        assert!(rules.iter().all(|rule| rule.source == "local"));
+        let sids: std::collections::BTreeSet<u32> = rules.iter().map(|rule| rule.sid).collect();
+        assert_eq!(sids, (9_001_001..=9_001_014).collect());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn local_rules_must_use_the_local_sid_range() {
         let dir = std::env::temp_dir().join(format!("sentinel-local-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
