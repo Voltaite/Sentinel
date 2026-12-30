@@ -372,7 +372,7 @@
 	></button>
 
 	<div
-		class="relative z-50 flex h-full w-full max-w-[min(92vw,560px)] min-w-0 flex-col border-l border-line bg-surface shadow-[var(--shadow-drawer)]"
+		class="relative z-50 flex h-full w-full max-w-[min(94vw,680px)] min-w-0 flex-col border-l border-line bg-surface shadow-[var(--shadow-drawer)]"
 		role="dialog"
 		aria-modal="true"
 		aria-label="告警详情"

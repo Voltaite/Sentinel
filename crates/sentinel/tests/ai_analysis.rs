@@ -4,8 +4,8 @@
 //! Suricata alert and a local fake OpenAI-compatible upstream. No external
 //! network access is used.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,9 +49,20 @@ fn ai_config(base_url: &str, timeout_secs: u64) -> AiConfig {
 }
 
 async fn create_app(clickhouse_url: &str, ai: AiConfig) -> TestApp {
+    create_app_with_timeout(clickhouse_url, ai, None).await
+}
+
+async fn create_app_with_timeout(
+    clickhouse_url: &str,
+    ai: AiConfig,
+    operation_timeout_ms: Option<u64>,
+) -> TestApp {
     let mut config = Config::default();
     config.auth.require_auth = true;
     config.storage.clickhouse.url = clickhouse_url.to_owned();
+    if let Some(timeout_ms) = operation_timeout_ms {
+        config.storage.clickhouse.operation_timeout_ms = timeout_ms;
+    }
     config.ai = ai;
     let store = SqliteStore::connect_in_memory().await.unwrap();
     store.migrate().await.unwrap();
@@ -211,12 +222,12 @@ fn alert_ts_micros() -> i64 {
     (Utc::now() - ChronoDuration::seconds(60)).timestamp_micros()
 }
 
-fn alert_row_binary(alert_id: u64, micros: i64) -> Vec<u8> {
-    let mut out = alert_header();
+fn alert_row_data(alert_id: u64, micros: i64, flow_id: u64) -> Vec<u8> {
+    let mut out = Vec::new();
     out.extend_from_slice(&micros.to_le_bytes());
     write_string("sensor-test", &mut out);
     out.extend_from_slice(&alert_id.to_le_bytes());
-    out.extend_from_slice(&777u64.to_le_bytes());
+    out.extend_from_slice(&flow_id.to_le_bytes());
     write_string("1:test", &mut out);
     write_string("::ffff:10.0.0.1", &mut out);
     out.extend_from_slice(&54321u16.to_le_bytes());
@@ -250,6 +261,29 @@ fn alert_row_binary(alert_id: u64, micros: i64) -> Vec<u8> {
     out
 }
 
+fn alert_row_binary(alert_id: u64, micros: i64, flow_id: u64) -> Vec<u8> {
+    let mut out = alert_header();
+    out.extend_from_slice(&alert_row_data(alert_id, micros, flow_id));
+    out
+}
+
+fn alert_rows_binary(rows: &[FakeAlert]) -> Vec<u8> {
+    let mut out = alert_header();
+    for row in rows {
+        out.extend_from_slice(&alert_row_data(row.alert_id, row.micros, row.flow_id));
+    }
+    out
+}
+
+fn raw_row_for(raw: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_varint(1, &mut out);
+    write_string("raw", &mut out);
+    write_string("String", &mut out);
+    write_string(raw, &mut out);
+    out
+}
+
 fn raw_row_binary() -> Vec<u8> {
     let raw = json!({
         "event_type": "alert",
@@ -257,12 +291,7 @@ fn raw_row_binary() -> Vec<u8> {
         "tls": {"sni": "example.test"}
     })
     .to_string();
-    let mut out = Vec::new();
-    encode_varint(1, &mut out);
-    write_string("raw", &mut out);
-    write_string("String", &mut out);
-    write_string(&raw, &mut out);
-    out
+    raw_row_for(&raw)
 }
 
 fn compromised_hits_header() -> Vec<u8> {
@@ -347,6 +376,285 @@ fn signature_history_row_binary() -> Vec<u8> {
     out
 }
 
+fn field_header(names: &[&str], types: &[&str]) -> Vec<u8> {
+    assert_eq!(names.len(), types.len());
+    let mut out = Vec::new();
+    encode_varint(names.len(), &mut out);
+    for name in names {
+        write_string(name, &mut out);
+    }
+    for kind in types {
+        write_string(kind, &mut out);
+    }
+    out
+}
+
+fn timeline_alert_header() -> Vec<u8> {
+    field_header(
+        &[
+            "ts",
+            "alert_id",
+            "flow_id",
+            "signature_id",
+            "signature",
+            "category",
+            "severity",
+            "action",
+            "proto",
+            "app_proto",
+            "pcap_ref",
+        ],
+        &[
+            "DateTime64(6)",
+            "UInt64",
+            "UInt64",
+            "UInt32",
+            "String",
+            "String",
+            "UInt8",
+            "String",
+            "String",
+            "String",
+            "String",
+        ],
+    )
+}
+
+fn timeline_flow_header() -> Vec<u8> {
+    field_header(
+        &[
+            "ts",
+            "flow_id",
+            "flow_state",
+            "bytes_toserver",
+            "bytes_toclient",
+            "packets_toserver",
+            "packets_toclient",
+            "flow_start",
+            "flow_end",
+            "pcap_ref",
+        ],
+        &[
+            "DateTime64(6)",
+            "UInt64",
+            "String",
+            "UInt64",
+            "UInt64",
+            "UInt64",
+            "UInt64",
+            "DateTime64(6)",
+            "DateTime64(6)",
+            "String",
+        ],
+    )
+}
+
+fn timeline_dns_header() -> Vec<u8> {
+    field_header(
+        &[
+            "ts",
+            "flow_id",
+            "query",
+            "query_type",
+            "rcode",
+            "answers",
+            "pcap_ref",
+        ],
+        &[
+            "DateTime64(6)",
+            "UInt64",
+            "String",
+            "String",
+            "String",
+            "Array(String)",
+            "String",
+        ],
+    )
+}
+
+fn timeline_tls_header() -> Vec<u8> {
+    field_header(
+        &[
+            "ts",
+            "flow_id",
+            "sni",
+            "tls_version",
+            "ja3",
+            "ja4",
+            "pcap_ref",
+        ],
+        &[
+            "DateTime64(6)",
+            "UInt64",
+            "String",
+            "String",
+            "String",
+            "String",
+            "String",
+        ],
+    )
+}
+
+fn timeline_http_header() -> Vec<u8> {
+    field_header(
+        &[
+            "ts",
+            "flow_id",
+            "method",
+            "hostname",
+            "uri",
+            "status",
+            "request_body_len",
+            "response_body_len",
+            "pcap_ref",
+        ],
+        &[
+            "DateTime64(6)",
+            "UInt64",
+            "String",
+            "String",
+            "String",
+            "UInt16",
+            "UInt64",
+            "UInt64",
+            "String",
+        ],
+    )
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeTimelineAlert {
+    micros: i64,
+    alert_id: u64,
+    flow_id: u64,
+    signature: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeTimelineFlow {
+    micros: i64,
+    flow_id: u64,
+    flow_state: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeTimelineDns {
+    micros: i64,
+    flow_id: u64,
+    query: String,
+    answers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeTimelineTls {
+    micros: i64,
+    flow_id: u64,
+    sni: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeTimelineHttp {
+    micros: i64,
+    flow_id: u64,
+    hostname: String,
+    uri: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeTimelineData {
+    alerts: Vec<FakeTimelineAlert>,
+    flows: Vec<FakeTimelineFlow>,
+    dns: Vec<FakeTimelineDns>,
+    tls: Vec<FakeTimelineTls>,
+    http: Vec<FakeTimelineHttp>,
+}
+
+fn write_string_vec(values: &[String], out: &mut Vec<u8>) {
+    encode_varint(values.len(), out);
+    for value in values {
+        write_string(value, out);
+    }
+}
+
+fn timeline_alerts_binary(rows: &[FakeTimelineAlert]) -> Vec<u8> {
+    let mut out = timeline_alert_header();
+    for row in rows {
+        out.extend_from_slice(&row.micros.to_le_bytes());
+        out.extend_from_slice(&row.alert_id.to_le_bytes());
+        out.extend_from_slice(&row.flow_id.to_le_bytes());
+        out.extend_from_slice(&9001u32.to_le_bytes());
+        write_string(&row.signature, &mut out);
+        write_string("Test Category", &mut out);
+        out.push(2);
+        write_string("allowed", &mut out);
+        write_string("TCP", &mut out);
+        write_string("http", &mut out);
+        write_string("", &mut out);
+    }
+    out
+}
+
+fn timeline_flows_binary(rows: &[FakeTimelineFlow]) -> Vec<u8> {
+    let mut out = timeline_flow_header();
+    for row in rows {
+        out.extend_from_slice(&row.micros.to_le_bytes());
+        out.extend_from_slice(&row.flow_id.to_le_bytes());
+        write_string(&row.flow_state, &mut out);
+        out.extend_from_slice(&10u64.to_le_bytes());
+        out.extend_from_slice(&20u64.to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes());
+        out.extend_from_slice(&3u64.to_le_bytes());
+        out.extend_from_slice(&row.micros.to_le_bytes());
+        out.extend_from_slice(&row.micros.to_le_bytes());
+        write_string("", &mut out);
+    }
+    out
+}
+
+fn timeline_dns_binary(rows: &[FakeTimelineDns]) -> Vec<u8> {
+    let mut out = timeline_dns_header();
+    for row in rows {
+        out.extend_from_slice(&row.micros.to_le_bytes());
+        out.extend_from_slice(&row.flow_id.to_le_bytes());
+        write_string(&row.query, &mut out);
+        write_string("A", &mut out);
+        write_string("NOERROR", &mut out);
+        write_string_vec(&row.answers, &mut out);
+        write_string("", &mut out);
+    }
+    out
+}
+
+fn timeline_tls_binary(rows: &[FakeTimelineTls]) -> Vec<u8> {
+    let mut out = timeline_tls_header();
+    for row in rows {
+        out.extend_from_slice(&row.micros.to_le_bytes());
+        out.extend_from_slice(&row.flow_id.to_le_bytes());
+        write_string(&row.sni, &mut out);
+        write_string("TLSv1.3", &mut out);
+        write_string("ja3-hash", &mut out);
+        write_string("ja4-hash", &mut out);
+        write_string("", &mut out);
+    }
+    out
+}
+
+fn timeline_http_binary(rows: &[FakeTimelineHttp]) -> Vec<u8> {
+    let mut out = timeline_http_header();
+    for row in rows {
+        out.extend_from_slice(&row.micros.to_le_bytes());
+        out.extend_from_slice(&row.flow_id.to_le_bytes());
+        write_string("GET", &mut out);
+        write_string(&row.hostname, &mut out);
+        write_string(&row.uri, &mut out);
+        out.extend_from_slice(&200u16.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        write_string("", &mut out);
+    }
+    out
+}
+
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -417,15 +725,22 @@ fn parse_quoted_after(text: &str, needle: &str) -> Option<String> {
 struct FakeAlert {
     alert_id: u64,
     micros: i64,
+    flow_id: u64,
 }
 
 struct FakeClickHouse {
     url: String,
     alerts: Arc<Mutex<Vec<FakeAlert>>>,
-    response: Arc<Mutex<Option<FakeResponseRow>>>,
-    compromise: Arc<Mutex<Option<FakeCompromiseRow>>>,
+    related_alerts: Arc<Mutex<Vec<FakeAlert>>>,
+    raw_by_alert: Arc<Mutex<HashMap<u64, String>>>,
+    response: Arc<Mutex<HashMap<u64, FakeResponseRow>>>,
+    compromise: Arc<Mutex<HashMap<u64, FakeCompromiseRow>>>,
+    timeline: Arc<Mutex<FakeTimelineData>>,
+    fail_raw: Arc<AtomicBool>,
     fail_response: Arc<AtomicBool>,
     fail_compromise: Arc<AtomicBool>,
+    fail_timeline: Arc<AtomicBool>,
+    related_evidence_delay_ms: Arc<AtomicU64>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -442,31 +757,70 @@ impl FakeClickHouse {
         let alerts = Arc::new(Mutex::new(vec![FakeAlert {
             alert_id: ALERT_ID,
             micros: alert_ts_micros(),
+            flow_id: 777,
         }]));
-        let response_row: Arc<Mutex<Option<FakeResponseRow>>> = Arc::new(Mutex::new(None));
-        let compromise_row: Arc<Mutex<Option<FakeCompromiseRow>>> = Arc::new(Mutex::new(None));
+        let related_alerts = Arc::new(Mutex::new(Vec::new()));
+        let raw_by_alert: Arc<Mutex<HashMap<u64, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let response_row: Arc<Mutex<HashMap<u64, FakeResponseRow>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let compromise_row: Arc<Mutex<HashMap<u64, FakeCompromiseRow>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let timeline = Arc::new(Mutex::new(FakeTimelineData::default()));
+        let fail_raw = Arc::new(AtomicBool::new(false));
         let fail_response = Arc::new(AtomicBool::new(false));
         let fail_compromise = Arc::new(AtomicBool::new(false));
+        let fail_timeline = Arc::new(AtomicBool::new(false));
+        let related_evidence_delay_ms = Arc::new(AtomicU64::new(0));
         let shared = Arc::clone(&alerts);
+        let shared_related = Arc::clone(&related_alerts);
+        let shared_raw_by_alert = Arc::clone(&raw_by_alert);
         let shared_response = Arc::clone(&response_row);
         let shared_compromise = Arc::clone(&compromise_row);
+        let shared_timeline = Arc::clone(&timeline);
+        let shared_fail_raw = Arc::clone(&fail_raw);
         let shared_fail_response = Arc::clone(&fail_response);
         let shared_fail_compromise = Arc::clone(&fail_compromise);
+        let shared_fail_timeline = Arc::clone(&fail_timeline);
+        let shared_delay = Arc::clone(&related_evidence_delay_ms);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     continue;
                 };
                 let alerts = Arc::clone(&shared);
+                let related_alerts = Arc::clone(&shared_related);
+                let raw_by_alert = Arc::clone(&shared_raw_by_alert);
                 let response_row = Arc::clone(&shared_response);
                 let compromise_row = Arc::clone(&shared_compromise);
+                let timeline = Arc::clone(&shared_timeline);
+                let fail_raw = Arc::clone(&shared_fail_raw);
                 let fail_response = Arc::clone(&shared_fail_response);
                 let fail_compromise = Arc::clone(&shared_fail_compromise);
+                let fail_timeline = Arc::clone(&shared_fail_timeline);
+                let related_delay = Arc::clone(&shared_delay);
                 tokio::spawn(async move {
                     let request = read_http_request(&mut stream).await;
                     let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                    let evidence_alert_id = parse_u64_after(body, "alert_id = ");
+                    let delay_ms = if evidence_alert_id != Some(ALERT_ID) {
+                        related_delay.load(Ordering::SeqCst)
+                    } else {
+                        0
+                    };
                     let response = if body.contains("SELECT raw FROM alerts") {
-                        http_response(200, "application/octet-stream", &raw_row_binary())
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                        if fail_raw.load(Ordering::SeqCst) {
+                            http_response(500, "text/plain", b"INJECTED_RAW_QUERY_FAILURE")
+                        } else {
+                            let alert_id = evidence_alert_id.unwrap_or_default();
+                            let payload = match raw_by_alert.lock().unwrap().get(&alert_id) {
+                                Some(raw) => raw_row_for(raw),
+                                None => raw_row_binary(),
+                            };
+                            http_response(200, "application/octet-stream", &payload)
+                        }
                     } else if body.contains("SELECT count() AS alerts") {
                         http_response(
                             200,
@@ -474,11 +828,15 @@ impl FakeClickHouse {
                             &signature_history_row_binary(),
                         )
                     } else if body.contains("SELECT evidence, evidence_snippet") {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
                         if fail_compromise.load(Ordering::SeqCst) {
                             http_response(500, "text/plain", b"INJECTED_COMPROMISE_QUERY_FAILURE")
                         } else {
-                            let payload = match compromise_row.lock().unwrap().clone() {
-                                Some(row) => compromise_context_row_binary(&row),
+                            let alert_id = evidence_alert_id.unwrap_or_default();
+                            let payload = match compromise_row.lock().unwrap().get(&alert_id) {
+                                Some(row) => compromise_context_row_binary(row),
                                 None => compromise_context_header(),
                             };
                             http_response(200, "application/octet-stream", &payload)
@@ -486,18 +844,24 @@ impl FakeClickHouse {
                     } else if body.contains("FROM compromised_alerts") {
                         http_response(200, "application/octet-stream", &compromised_hits_header())
                     } else if body.contains("FROM alert_responses") {
+                        if delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
                         if fail_response.load(Ordering::SeqCst) {
                             http_response(500, "text/plain", b"INJECTED_RESPONSE_QUERY_FAILURE")
                         } else {
-                            let payload = match response_row.lock().unwrap().clone() {
-                                Some(row) => alert_responses_row_binary(&row),
+                            let alert_id = evidence_alert_id.unwrap_or_default();
+                            let payload = match response_row.lock().unwrap().get(&alert_id) {
+                                Some(row) => alert_responses_row_binary(row),
                                 None => alert_responses_header(),
                             };
                             http_response(200, "application/octet-stream", &payload)
                         }
                     } else if body.contains("SELECT ts, sensor_id, alert_id") {
                         if body.contains("ORDER BY ts DESC, alert_id DESC") {
-                            http_response(200, "application/octet-stream", &alert_header())
+                            let payload =
+                                alert_rows_binary(&related_alerts.lock().unwrap().clone());
+                            http_response(200, "application/octet-stream", &payload)
                         } else {
                             let requested = parse_u64_after(body, "alert_id = ");
                             let sensor = parse_quoted_after(body, "sensor_id = '");
@@ -513,12 +877,36 @@ impl FakeClickHouse {
                                 Some(alert) => http_response(
                                     200,
                                     "application/octet-stream",
-                                    &alert_row_binary(alert.alert_id, alert.micros),
+                                    &alert_row_binary(alert.alert_id, alert.micros, alert.flow_id),
                                 ),
                                 None => {
                                     http_response(200, "application/octet-stream", &alert_header())
                                 }
                             }
+                        }
+                    } else if body.contains("SELECT ts, alert_id, flow_id, signature_id")
+                        || body.contains("FROM flows")
+                        || body.contains("FROM dns")
+                        || body.contains("FROM tls")
+                        || body.contains("FROM http")
+                    {
+                        if fail_timeline.load(Ordering::SeqCst) {
+                            http_response(500, "text/plain", b"INJECTED_TIMELINE_QUERY_FAILURE")
+                        } else {
+                            let timeline = timeline.lock().unwrap().clone();
+                            let payload =
+                                if body.contains("SELECT ts, alert_id, flow_id, signature_id") {
+                                    timeline_alerts_binary(&timeline.alerts)
+                                } else if body.contains("FROM flows") {
+                                    timeline_flows_binary(&timeline.flows)
+                                } else if body.contains("FROM dns") {
+                                    timeline_dns_binary(&timeline.dns)
+                                } else if body.contains("FROM tls") {
+                                    timeline_tls_binary(&timeline.tls)
+                                } else {
+                                    timeline_http_binary(&timeline.http)
+                                };
+                            http_response(200, "application/octet-stream", &payload)
                         }
                     } else {
                         http_response(200, "application/octet-stream", &[])
@@ -531,20 +919,70 @@ impl FakeClickHouse {
         Self {
             url: format!("http://{addr}"),
             alerts,
+            related_alerts,
+            raw_by_alert,
             response: response_row,
             compromise: compromise_row,
+            timeline,
+            fail_raw,
             fail_response,
             fail_compromise,
+            fail_timeline,
+            related_evidence_delay_ms,
             handle,
         }
     }
 
     fn set_response(&self, row: FakeResponseRow) {
-        *self.response.lock().unwrap() = Some(row);
+        self.response.lock().unwrap().insert(ALERT_ID, row);
     }
 
     fn set_compromise(&self, row: FakeCompromiseRow) {
-        *self.compromise.lock().unwrap() = Some(row);
+        self.compromise.lock().unwrap().insert(ALERT_ID, row);
+    }
+
+    fn set_related_alert(&self, alert_id: u64) {
+        let micros = self
+            .alerts
+            .lock()
+            .unwrap()
+            .first()
+            .map(|alert| alert.micros - 1_000_000)
+            .unwrap_or_else(alert_ts_micros);
+        let mut related = self.related_alerts.lock().unwrap();
+        if !related.iter().any(|alert| alert.alert_id == alert_id) {
+            related.push(FakeAlert {
+                alert_id,
+                micros,
+                flow_id: 777,
+            });
+        }
+    }
+
+    fn base_alert_micros(&self) -> i64 {
+        self.alerts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|alert| alert.alert_id == ALERT_ID)
+            .map(|alert| alert.micros)
+            .expect("base fake alert")
+    }
+
+    fn set_raw_for(&self, alert_id: u64, raw: String) {
+        self.raw_by_alert.lock().unwrap().insert(alert_id, raw);
+    }
+
+    fn set_response_for(&self, alert_id: u64, row: FakeResponseRow) {
+        self.response.lock().unwrap().insert(alert_id, row);
+    }
+
+    fn set_compromise_for(&self, alert_id: u64, row: FakeCompromiseRow) {
+        self.compromise.lock().unwrap().insert(alert_id, row);
+    }
+
+    fn set_fail_raw(&self, fail: bool) {
+        self.fail_raw.store(fail, Ordering::SeqCst);
     }
 
     fn set_fail_response(&self, fail: bool) {
@@ -555,12 +993,76 @@ impl FakeClickHouse {
         self.fail_compromise.store(fail, Ordering::SeqCst);
     }
 
+    fn set_fail_timeline(&self, fail: bool) {
+        self.fail_timeline.store(fail, Ordering::SeqCst);
+    }
+
+    fn set_related_evidence_delay_ms(&self, delay_ms: u64) {
+        self.related_evidence_delay_ms
+            .store(delay_ms, Ordering::SeqCst);
+    }
+
+    fn set_timeline_alert(&self, micros: i64, alert_id: u64, signature: &str) {
+        self.timeline
+            .lock()
+            .unwrap()
+            .alerts
+            .push(FakeTimelineAlert {
+                micros,
+                alert_id,
+                flow_id: 777,
+                signature: signature.to_owned(),
+            });
+    }
+
+    fn set_timeline_flow(&self, micros: i64, flow_state: &str) {
+        self.timeline.lock().unwrap().flows.push(FakeTimelineFlow {
+            micros,
+            flow_id: 777,
+            flow_state: flow_state.to_owned(),
+        });
+    }
+
+    fn set_timeline_dns(&self, micros: i64, query: &str, answers: &[&str]) {
+        self.timeline.lock().unwrap().dns.push(FakeTimelineDns {
+            micros,
+            flow_id: 777,
+            query: query.to_owned(),
+            answers: answers.iter().map(|value| (*value).to_owned()).collect(),
+        });
+    }
+
+    fn set_timeline_tls(&self, micros: i64, sni: &str) {
+        self.timeline.lock().unwrap().tls.push(FakeTimelineTls {
+            micros,
+            flow_id: 777,
+            sni: sni.to_owned(),
+        });
+    }
+
+    fn set_timeline_http(&self, micros: i64, hostname: &str, uri: &str) {
+        self.timeline.lock().unwrap().http.push(FakeTimelineHttp {
+            micros,
+            flow_id: 777,
+            hostname: hostname.to_owned(),
+            uri: uri.to_owned(),
+        });
+    }
+
+    fn set_alert_flow_id(&self, alert_id: u64, flow_id: u64) {
+        let mut alerts = self.alerts.lock().unwrap();
+        if let Some(alert) = alerts.iter_mut().find(|alert| alert.alert_id == alert_id) {
+            alert.flow_id = flow_id;
+        }
+    }
+
     fn add_alert(&self, alert_id: u64) {
         let mut alerts = self.alerts.lock().unwrap();
         if !alerts.iter().any(|alert| alert.alert_id == alert_id) {
             alerts.push(FakeAlert {
                 alert_id,
                 micros: alert_ts_micros(),
+                flow_id: 777,
             });
         }
     }
@@ -1187,9 +1689,20 @@ async fn analyze_context_includes_sanitized_response_and_compromise() {
         "[REDACTED]",
         "response_length",
         "evidence_snippet",
+        "\"timeline\"",
+        "\"window_seconds\":3600",
     ] {
         assert!(data.contains(needle), "missing {needle:?} in {data}");
     }
+    assert_eq!(body["context"]["timeline"]["counts"]["alerts"], 0);
+    assert_eq!(
+        body["context"]["timeline"]["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(body["context"]["timeline"]["truncated"], false);
     assert!(!system.contains("RESP_SECRET"));
     assert!(!system.contains("COMP_SECRET"));
     assert!(!data.contains("RESP_SECRET"));
@@ -1292,6 +1805,87 @@ async fn analyze_degrades_gracefully_when_response_or_compromise_query_fails() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn analyze_degrades_gracefully_when_timeline_query_fails() {
+    let ch = FakeClickHouse::start().await;
+    ch.set_response(FakeResponseRow {
+        http_status: 200,
+        content_type: "text/plain".to_owned(),
+        response_length: 100,
+        excerpt: "Authorization: Bearer TIMELINE_DEGRADE_SECRET".to_owned(),
+        truncated: 0,
+    });
+    ch.set_compromise(FakeCompromiseRow {
+        evidence: "id_root,response,-".to_owned(),
+        evidence_snippet: "uid=0(root)".to_owned(),
+    });
+    ch.set_fail_timeline(true);
+    let ai = FakeAi::start().await;
+    let test = create_app(&ch.url, ai_config(&ai.base_url, 5)).await;
+    let analyst = login(&test.app, "analyst1").await;
+
+    let raw = verdict_content("true_positive", 88, "时间线失败不影响主证据");
+    ai.push_json(&raw);
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let debug_body = body_text(response).await;
+    assert_eq!(status, StatusCode::OK, "{debug_body}");
+    let body: Value = serde_json::from_str(&debug_body).unwrap();
+    assert!(body["context"].get("timeline").is_none(), "{body}");
+    assert!(body["context"]["response"].is_object(), "{body}");
+    assert!(body["context"]["compromise"].is_object(), "{body}");
+    let context_text = body["context"].to_string();
+    assert!(!context_text.contains("INJECTED_TIMELINE_QUERY_FAILURE"));
+    assert!(!context_text.contains("timeline query failed"));
+    assert!(!context_text.contains("TIMELINE_DEGRADE_SECRET"));
+
+    let stored_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM alert_ai_messages WHERE alert_id = '424242' AND kind = 'verdict'",
+    )
+    .fetch_one(test.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(stored_count, 1);
+
+    let requests = ai.requests();
+    let messages = requests[0].body["messages"].to_string();
+    assert!(!messages.contains("INJECTED_TIMELINE_QUERY_FAILURE"));
+    assert!(!messages.contains("timeline query failed"));
+}
+
+#[tokio::test]
+async fn analyze_omits_timeline_when_flow_id_is_zero() {
+    let ch = FakeClickHouse::start().await;
+    ch.set_alert_flow_id(ALERT_ID, 0);
+    let ai = FakeAi::start().await;
+    let test = create_app(&ch.url, ai_config(&ai.base_url, 5)).await;
+    let analyst = login(&test.app, "analyst1").await;
+
+    let raw = verdict_content("uncertain", 50, "无真实 flow id");
+    ai.push_json(&raw);
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let debug_body = body_text(response).await;
+    assert_eq!(status, StatusCode::OK, "{debug_body}");
+    let body: Value = serde_json::from_str(&debug_body).unwrap();
+    assert!(body["context"].get("timeline").is_none(), "{body}");
+    assert_eq!(body["verdict"]["verdict"], "uncertain");
 }
 
 #[tokio::test]
@@ -2159,4 +2753,267 @@ async fn truncated_verdict_reports_clear_error_without_saving_row() {
             assert!(!details.contains(AI_SECRET), "{details}");
         }
     }
+}
+
+fn configure_related_alert(ch: &FakeClickHouse, alert_id: u64) {
+    ch.set_related_alert(alert_id);
+    ch.set_raw_for(
+        alert_id,
+        json!({
+            "event_type": "alert",
+            "payload_printable": "GET /related?token=related-token HTTP/1.1\r\nAuthorization: Bearer related-secret\r\n\r\n",
+        })
+        .to_string(),
+    );
+    ch.set_response_for(
+        alert_id,
+        FakeResponseRow {
+            http_status: 200,
+            content_type: "text/plain".to_owned(),
+            response_length: 123,
+            excerpt: "HTTP/1.1 200 OK\r\nAuthorization: Bearer related-resp-secret\r\n\r\npassword=related-pass".to_owned(),
+            truncated: 0,
+        },
+    );
+    ch.set_compromise_for(
+        alert_id,
+        FakeCompromiseRow {
+            evidence: "id_root,response,-".to_owned(),
+            evidence_snippet: "uid=0(root)\nAuthorization: Bearer related-comp-secret".to_owned(),
+        },
+    );
+}
+
+#[tokio::test]
+async fn analyze_context_includes_related_alerts_metadata_and_evidence_with_failures() {
+    let cases = [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ];
+    for (fail_raw, fail_response, fail_compromise) in cases {
+        let ch = FakeClickHouse::start().await;
+        let related_id = 9001u64;
+        configure_related_alert(&ch, related_id);
+        ch.set_fail_raw(fail_raw);
+        ch.set_fail_response(fail_response);
+        ch.set_fail_compromise(fail_compromise);
+        let ai = FakeAi::start().await;
+        let test = create_app(&ch.url, ai_config(&ai.base_url, 5)).await;
+        let analyst = login(&test.app, "analyst1").await;
+
+        let raw = verdict_content("uncertain", 70, "关联证据部分失败仍可研判");
+        ai.push_json(&raw);
+        let response = call(
+            &test.app,
+            &analyst,
+            "POST",
+            "/api/v1/alerts/424242/ai/analyze",
+            None,
+        )
+        .await;
+        let status = response.status();
+        let debug_body = body_text(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "fail_raw={fail_raw} fail_response={fail_response} fail_compromise={fail_compromise}: {debug_body}"
+        );
+        let body: Value = serde_json::from_str(&debug_body).unwrap();
+        assert_eq!(body["verdict"]["verdict"], "uncertain");
+        let context = &body["context"];
+        let related = &context["related_alerts"]["alerts"][0];
+        assert_eq!(related["alert_id"], "9001", "{related}");
+        assert!(related.get("sensor_id").is_none(), "{related}");
+        assert_eq!(related["signature"], "ET TEST AI Alert", "{related}");
+        assert_eq!(related["category"], "Test Category", "{related}");
+        assert_eq!(related["severity"], 2, "{related}");
+        assert_eq!(related["src_ip"], "10.0.0.1", "{related}");
+        assert_eq!(
+            related["relations"].as_array().unwrap().len(),
+            4,
+            "all four fake groups should merge into one alert: {related}"
+        );
+        assert!(
+            !context.to_string().contains("424242"),
+            "main alert id leaked into context: {context}"
+        );
+
+        if fail_raw {
+            assert!(related.get("payload").is_none(), "{related}");
+        } else {
+            let payload = &related["payload"];
+            assert_eq!(payload["truncated"], false, "{payload}");
+            let text = payload["payload_printable"].as_str().unwrap();
+            assert!(text.contains("token=[REDACTED]"), "{text}");
+            assert!(!text.contains("related-token"), "{text}");
+            assert!(!text.contains("related-secret"), "{text}");
+            assert!(text.contains("Authorization: [REDACTED]"), "{text}");
+        }
+        if fail_response {
+            assert!(related.get("response").is_none(), "{related}");
+        } else {
+            let response = &related["response"];
+            assert_eq!(response["http_status"], 200, "{response}");
+            let excerpt = response["excerpt"].as_str().unwrap();
+            assert!(excerpt.contains("Authorization: [REDACTED]"), "{excerpt}");
+            assert!(!excerpt.contains("related-resp-secret"), "{excerpt}");
+            assert!(!excerpt.contains("related-pass"), "{excerpt}");
+        }
+        if fail_compromise {
+            assert!(related.get("compromise").is_none(), "{related}");
+        } else {
+            let compromise = &related["compromise"];
+            assert_eq!(compromise["host_compromised"], true, "{compromise}");
+            let snippet = compromise["evidence_snippet"].as_str().unwrap();
+            assert!(!snippet.contains("related-comp-secret"), "{snippet}");
+            assert!(snippet.contains("Authorization: [REDACTED]"), "{snippet}");
+        }
+
+        let context_text = context.to_string();
+        for forbidden in [
+            "INJECTED_RAW_QUERY_FAILURE",
+            "INJECTED_RESPONSE_QUERY_FAILURE",
+            "INJECTED_COMPROMISE_QUERY_FAILURE",
+            "related-token",
+            "related-secret",
+            "related-resp-secret",
+            "related-pass",
+            "related-comp-secret",
+            "RAW_EVE_MARKER",
+        ] {
+            assert!(
+                !context_text.contains(forbidden),
+                "leaked {forbidden}: {context_text}"
+            );
+        }
+        let stored_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM alert_ai_messages \
+             WHERE alert_id = '424242' AND kind = 'verdict'",
+        )
+        .fetch_one(test.store.pool())
+        .await
+        .unwrap();
+        assert_eq!(stored_count, 1);
+    }
+}
+
+#[tokio::test]
+async fn analyze_context_includes_timeline_events_and_excludes_main_alert() {
+    let ch = FakeClickHouse::start().await;
+    let base_micros = ch.base_alert_micros();
+    ch.set_timeline_alert(base_micros, ALERT_ID, "main alert row");
+    let other_micros = base_micros - 5_000_000;
+    ch.set_timeline_alert(other_micros, 9003, "other alert </alert_context>");
+    ch.set_timeline_flow(other_micros - 1_000_000, "closed");
+    ch.set_timeline_dns(
+        other_micros - 2_000_000,
+        "evil.example?token=tl-secret",
+        &["192.0.2.1", "192.0.2.2"],
+    );
+    ch.set_timeline_tls(other_micros - 3_000_000, "tls.example");
+    ch.set_timeline_http(
+        other_micros - 4_000_000,
+        "example.com",
+        "/login?token=http-secret",
+    );
+    let ai = FakeAi::start().await;
+    let test = create_app(&ch.url, ai_config(&ai.base_url, 5)).await;
+    let analyst = login(&test.app, "analyst1").await;
+
+    let raw = verdict_content("uncertain", 65, "时间线上下文组装");
+    ai.push_json(&raw);
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    let status = response.status();
+    let debug_body = body_text(response).await;
+    assert_eq!(status, StatusCode::OK, "{debug_body}");
+    let body: Value = serde_json::from_str(&debug_body).unwrap();
+    let context = &body["context"];
+    let timeline = &context["timeline"];
+    assert_eq!(timeline["window_seconds"], 3600, "{timeline}");
+    assert_eq!(timeline["counts"]["alerts"], 1, "{timeline}");
+    assert_eq!(timeline["counts"]["flows"], 1, "{timeline}");
+    assert_eq!(timeline["counts"]["dns"], 1, "{timeline}");
+    assert_eq!(timeline["counts"]["tls"], 1, "{timeline}");
+    assert_eq!(timeline["counts"]["http"], 1, "{timeline}");
+    assert_eq!(timeline["truncated"], false, "{timeline}");
+    let events = timeline["events"].as_array().unwrap();
+    assert_eq!(events.len(), 5, "{timeline}");
+    assert!(
+        events
+            .iter()
+            .all(|event| event.get("alert_id").and_then(Value::as_str) != Some("424242")),
+        "main alert must be excluded from timeline events: {timeline}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.get("alert_id").and_then(Value::as_str) == Some("9003")),
+        "other alert event should remain: {timeline}"
+    );
+    let context_text = context.to_string();
+    assert!(
+        !context_text.contains("424242"),
+        "main alert id leaked into context: {context_text}"
+    );
+    assert!(
+        context_text.contains("9003"),
+        "other alert id missing: {context_text}"
+    );
+    assert!(!context_text.contains("tl-secret"), "{context_text}");
+    assert!(!context_text.contains("http-secret"), "{context_text}");
+    assert!(context_text.contains("[REDACTED]"), "{context_text}");
+}
+
+#[tokio::test]
+async fn analyze_context_omits_related_evidence_when_evidence_budget_expires() {
+    let ch = FakeClickHouse::start().await;
+    let related_id = 9001u64;
+    configure_related_alert(&ch, related_id);
+    // Delay related-alert evidence well past the 150 ms shared budget.
+    ch.set_related_evidence_delay_ms(2_000);
+    let ai = FakeAi::start().await;
+    let test = create_app_with_timeout(&ch.url, ai_config(&ai.base_url, 5), Some(150)).await;
+    let analyst = login(&test.app, "analyst1").await;
+
+    let raw = verdict_content("uncertain", 60, "关联证据超时降级");
+    ai.push_json(&raw);
+    let started = Instant::now();
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let status = response.status();
+    let debug_body = body_text(response).await;
+    assert_eq!(status, StatusCode::OK, "{debug_body}");
+    let body: Value = serde_json::from_str(&debug_body).unwrap();
+    assert_eq!(body["verdict"]["verdict"], "uncertain");
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "shared evidence budget should abort before the 2s fake delay (took {elapsed:?})"
+    );
+    let context = &body["context"];
+    let related = &context["related_alerts"]["alerts"][0];
+    assert_eq!(related["alert_id"], "9001", "{related}");
+    assert_eq!(related["signature"], "ET TEST AI Alert", "{related}");
+    assert!(related.get("sensor_id").is_none(), "{related}");
+    assert!(related.get("payload").is_none(), "{related}");
+    assert!(related.get("response").is_none(), "{related}");
+    assert!(related.get("compromise").is_none(), "{related}");
+    let context_text = context.to_string();
+    assert!(!context_text.contains("related-secret"), "{context_text}");
+    assert!(!context_text.contains("INJECTED_"), "{context_text}");
 }

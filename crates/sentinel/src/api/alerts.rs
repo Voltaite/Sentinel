@@ -2505,7 +2505,7 @@ pub async fn alert_timeline(
     Ok(Json(response))
 }
 
-async fn build_timeline(
+pub(crate) async fn build_timeline(
     state: &AppState,
     base: &AlertRow,
     window: u32,
@@ -3771,8 +3771,19 @@ pub(crate) async fn fetch_alert_response(
     state: &AppState,
     base: &AlertRow,
 ) -> Result<Option<AlertResponseRow>, ApiError> {
-    let from = base.ts - ChronoDuration::hours(1);
-    let to = base.ts + ChronoDuration::hours(1);
+    fetch_alert_response_by_key(state, &base.sensor_id, base.ts, base.alert_id).await
+}
+
+/// Latest persisted response excerpt for one alert key. Used by the main
+/// context and per-related-alert context evidence lookups.
+pub(crate) async fn fetch_alert_response_by_key(
+    state: &AppState,
+    sensor_id: &str,
+    ts: DateTime<Utc>,
+    alert_id: u64,
+) -> Result<Option<AlertResponseRow>, ApiError> {
+    let from = ts - ChronoDuration::hours(1);
+    let to = ts + ChronoDuration::hours(1);
     let sql = "SELECT http_status, content_type, response_length, excerpt, truncated \
                FROM alert_responses \
                WHERE sensor_id = ? \
@@ -3781,10 +3792,10 @@ pub(crate) async fn fetch_alert_response(
                  AND alert_id = ? \
                ORDER BY detected_at DESC LIMIT 1";
     let binds = vec![
-        Bind::Text(base.sensor_id.clone()),
+        Bind::Text(sensor_id.to_owned()),
         Bind::Micros(from.timestamp_micros()),
         Bind::Micros(to.timestamp_micros()),
-        Bind::U64(base.alert_id),
+        Bind::U64(alert_id),
     ];
     let query = bind_all(state.store.client().query(sql), binds);
     let rows = timed(state, "failed to query the alert response", async move {
@@ -3795,6 +3806,17 @@ pub(crate) async fn fetch_alert_response(
 }
 
 pub(crate) async fn fetch_alert_raw(state: &AppState, base: &AlertRow) -> Result<String, ApiError> {
+    fetch_alert_raw_by_key(state, &base.sensor_id, base.ts, base.alert_id).await
+}
+
+/// Raw EVE row for one alert key; used by the main context and per-related
+/// alert payload extraction.
+pub(crate) async fn fetch_alert_raw_by_key(
+    state: &AppState,
+    sensor_id: &str,
+    ts: DateTime<Utc>,
+    alert_id: u64,
+) -> Result<String, ApiError> {
     #[derive(Debug, clickhouse::Row, Deserialize)]
     struct RawRow {
         raw: String,
@@ -3802,9 +3824,9 @@ pub(crate) async fn fetch_alert_raw(state: &AppState, base: &AlertRow) -> Result
     let sql = "SELECT raw FROM alerts WHERE alert_id = ? AND sensor_id = ? \
                AND ts = fromUnixTimestamp64Micro(?, 'UTC') LIMIT 1";
     let binds = vec![
-        Bind::U64(base.alert_id),
-        Bind::Text(base.sensor_id.clone()),
-        Bind::Micros(base.ts.timestamp_micros()),
+        Bind::U64(alert_id),
+        Bind::Text(sensor_id.to_owned()),
+        Bind::Micros(ts.timestamp_micros()),
     ];
     let query = bind_all(state.store.client().query(sql), binds);
     let rows = timed(state, "failed to query the alert raw row", async move {

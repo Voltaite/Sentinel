@@ -557,7 +557,7 @@ API（props）：
 
 ### 5.2 告警抽屉（`AlertDrawer.svelte`）
 
-保留：560px 宽度、右侧滑出、`role="dialog"`/`aria-modal="true"`/`aria-label="告警详情"`、所有按钮文案与既有可访问名称、`#alert-note`、`p[role="status"]`、状态操作（open/acknowledged/closed/false_positive）、抑制表单、PCAP 下载、快捷键行为、只读提示。
+保留：抽屉最大宽度 `min(94vw, 680px)`（桌面 680px，移动端保留 6vw 边距）、右侧滑出、`role="dialog"`/`aria-modal="true"`/`aria-label="告警详情"`、所有按钮文案与既有可访问名称、`#alert-note`、`p[role="status"]`、状态操作（open/acknowledged/closed/false_positive）、抑制表单、PCAP 下载、快捷键行为、只读提示。
 
 布局与交互（2026-12-28 抽屉重构为固定摘要 + 5 页签）：
 

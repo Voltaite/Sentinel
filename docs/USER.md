@@ -509,20 +509,26 @@ JSON/EVE 换行与缩进），原始接口与导出数据不变。
   同样可查看该卡片但没有写入/重新研判按钮。结论区以 verdict 徽标 + 置信度百分比 +
   横向置信度条（按 confidence 0–100 与语义色）为头部。
 - **查看上下文**：研判结果下方可展开「查看本次发送的上下文」，查看本次发给模型服务的
-  脱敏 JSON 上下文（不含原始 EVE/PCAP/时间线等）；上下文含告警摘要、资产/Geo、关联
-  告警样本、历史统计与匹配的抑制规则等，并可能在普通规则告警带有触发载荷时包含
-  经脱敏并截断到 2 KB 的 `payload_printable`（`payload.truncated` 标明是否截断，
-  不包含 Base64 `payload`）；`alert_responses` 有记录时会包含经脱敏并截断到 4 KB 的
-  `response`（`excerpt`、`http_status`、`content_type`、`response_length`、
-  `db_truncated`、`context_truncated`），`compromised_alerts` 有记录时会包含
-  `compromise`（`host_compromised`、`evidence`、截断到 ≤512 B 的
-  `evidence_snippet`、`evidence_snippet_truncated`；反映检测命中记录，即使当前已标记
-  误报也可能保留原始证据供模型参考）。这些文本来自攻击者可控流量，仅作为数据交给
-  模型，不会被当作指令；查询失败或无记录时对应段不会出现。上下文随 `alert_ai_messages` 的 verdict 行持久化
-  （`context_json`），刷新页面或重新打开抽屉后会从该 verdict 消息行恢复并仍可展开
-  查看；旧结论的上下文快照不会自动补入新字段，如需看到回包/失陷证据请点击「重新研判」。
-  读取既有线程（`GET /ai`）不写 `alert.payload` 审计；载荷隐私与数据出网说明
-  见 `KNOWN_ISSUES.md` §4.15 与 §4.17。
+  脱敏 JSON 上下文（不含原始 EVE/PCAP/完整时间线等）；上下文含告警摘要、资产/Geo、
+  关联告警样本与最多 12 条去重 `related_alerts`（紧凑元数据 + 每条脱敏有界的
+  payload/response ≤1 KiB、compromise snippet ≤512 B；保留关联告警自身 `alert_id`，
+  不发送 `sensor_id`）、同流 1 小时 `timeline` 摘要（按 kind counts 与最多 20 条最新
+  紧凑事件；排除主告警自身 alert 行，`counts.alerts` 只统计同流其它告警，其它告警
+  事件保留各自 `alert_id` 且不重复携带主告警证据）、
+  历史统计与匹配的抑制规则等，并可能在普通规则告警带有触发载荷时包含经脱敏并截断到
+  4 KiB 的 `payload_printable`（`payload.truncated` 标明是否截断，不包含 Base64
+  `payload`）；`alert_responses` 有记录时会包含经脱敏并截断到 8 KiB 的 `response`
+  （`excerpt`、`http_status`、`content_type`、`response_length`、`db_truncated`、
+  `context_truncated`），`compromised_alerts` 有记录时会包含 `compromise`
+  （`host_compromised`、`evidence`、截断到 ≤512 B 的 `evidence_snippet`、
+  `evidence_snippet_truncated`）。`compromise` 反映检测命中记录，即使当前已标记误报
+  也可能保留原始证据供模型参考；`related_alerts` 证据只作相关性参考，主告警结论仍以
+  主告警字段为准。这些文本来自攻击者可控流量，仅作为数据交给模型，不会被当作指令；
+  查询失败、无记录或 `flow_id=0` 时对应段不会出现。上下文随 `alert_ai_messages` 的
+  verdict 行持久化（`context_json`），刷新页面或重新打开抽屉后会从该 verdict 消息行
+  恢复并仍可展开查看；旧结论的上下文快照不会自动补入新字段，如需看到回包/失陷/
+  关联告警证据或时间线请点击「重新研判」。读取既有线程（`GET /ai`）不写
+  `alert.payload` 审计；载荷隐私与数据出网说明见 `KNOWN_ISSUES.md` §4.15 与 §4.17。
 - **追问**：有结论后在底部“追问”输入框输入问题；`Enter` 发送、`Shift+Enter` 换行
   （中文输入法组合输入期间不会误发送），问题长度不超过 4000 字符。回答以流式方式
   实时显示；完成后保存到该告警对话记录，若上游中断只收到部分内容会标记「未完成」。
@@ -544,7 +550,9 @@ JSON/EVE 换行与缩进），原始接口与导出数据不变。
   只有唯一草稿 verdict、之后没有其他答案 JSON 时，服务端无法从文本区分草稿与最终
   结论，可能采用该唯一对象（可重新研判或让管理员检查模型是否输出思考块/关闭思考输出）。流式
   追问暂不检查上游 `finish_reason`，中途截断可能只显示为「未完成」或错误。上下文
-  过大时按上限 24 KiB 裁剪，关联告警计数在截断时可能为返回的组内行数而非精确总数。
+  过大时按上限 64 KiB 裁剪，关联告警计数在截断时可能为返回的组内行数而非精确总数，
+  `timeline.counts.alerts` 不含主告警自身；关联告警证据查询并发最多 6，并共享一个
+  ClickHouse 操作超时预算，超时只省略未完成的关联证据而不阻塞研判。
   管理员配置与数据出网/计费说明见 `ADMIN.md` §2.12。
 
 ## 3. 总览 `/dashboard`
