@@ -91,6 +91,7 @@ async fn build_app(clickhouse: ClickHouseConfig) -> (Router, SqliteStore) {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     (app, store)
 }

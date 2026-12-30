@@ -5174,3 +5174,14 @@
 - **已知限制**：本机地址在进程启动时快照，接口变更需重启；NAT/漂移源地址不识别；
   仅依赖 `direction`，缺失方向的本机源告警一律丢弃；历史行不回溯清理；replay 摘要
   含被过滤事件，实际写入已过滤。
+
+## 优雅停止修复：活跃 SSE/AI 流与 HTTP 停机看门狗（2026-12-30）
+
+- **根因**：`crates/sentinel/src/server.rs` 的 `axum::serve(...).with_graceful_shutdown(shutdown_signal()).await` 没有等待上限；`/api/v1/stream/alerts` 的 SSE 长连接（`api/stream.rs` 的 `alerts_stream` 与进程级共享 poller）以及 AI 流式追问（`api/ai.rs` 的 `run_ask_stream`）不会因进程 shutdown 自行结束。axum 0.8.9 的 graceful shutdown 会一直等待所有连接结束，导致进程停在 `server.rs` HTTP 等待处，`server.rs` 后续 pipeline 停止流程（`stop_tx`、consumer、writer finalize/spool、PCAP extractor 等）从未执行。测试机日志只有 `received SIGTERM, shutting down`，随后 90 秒被 systemd SIGKILL；期间 Suricata EVE socket 断连，大量事件被丢弃。
+- **设计**：`AppState` 新增 `shutdown: Shutdown`（`Arc<watch::Sender<bool>>`，支持 `trigger()`、`is_triggered()`、`wait()`，重复 trigger 幂等，测试实例相互隔离）。`serve()` 创建该信号并注入 `AppState`。`serve_http()` 抽离 HTTP 服务循环：signal 到达后先 `shutdown.trigger()`，再等待 axum 优雅关闭；最多等待 `HTTP_SHUTDOWN_TIMEOUT = 5s`，超时输出 warn 后 `abort()` 外层 axum serve 任务并返回 `Ok(())`，继续原有 pipeline 停止流程（450 行之后的顺序与各任务超时不变）。SSE 订阅任务在初始 replay/lag 发送和 `select!` 主循环中监听 `Shutdown`，触发后结束任务并 drop `tx`，使响应体结束；共享 poller 的查询、事件循环和轮询间隔也监听同一信号并退出。AI 流在 `run_ask_stream` 的 `select!` 中加入 shutdown 分支，触发时取消上游流、提前 drop `tx`，随后按断连路径删除未完成 answer 行、保留 question 行并写 failure 审计。
+- **能力边界与已知限制**：
+  - `server.abort()` 只取消外层 `axum::serve` 任务，不会取消 axum 已经 spawn 的连接任务；超时的语义是「停止等待并继续 pipeline」，不是强制关闭所有连接。残留连接随进程退出结束。
+  - PCAP 长下载或其它慢连接在剩余停机窗口内仍可能继续，直到进程退出。
+  - `SHARED` 是进程级 `OnceLock` 静态 poller，绑定首个打开告警流的 `AppState` 的 `Shutdown`（生产只有一个进程级 AppState；测试通过局部 `Shared` 隔离）。
+  - AI shutdown 分支在 drop `tx` 后继续执行清理与审计；进程极快退出时这些清理任务可能来不及完成（本地 SQLite 操作，窗口很小）。
+- **验证（sentinel-dev，2026-12-30）**：`cargo fmt --check`、`cargo clippy -p sentinel --all-targets -- -D warnings` 通过；`cargo test -p sentinel --lib shutdown` 6 passed、`cargo test -p sentinel --lib api::stream::tests` 8 passed、`cargo test -p sentinel --test ai_analysis` 13 passed、`cargo test -p sentinel --test api_surface` 12 passed / 1 ignored。新增回归覆盖 HTTP 超时后返回且 pipeline 继续、正常路径快速返回、`Shutdown` 幂等/唤醒、SSE 响应与 poller 退出、AI 流已收到部分 delta 后 shutdown（响应结束、上游取消、answer 删除、question 保留、failure 审计仅一条且无正文）。未运行全量 `cargo test -p sentinel`。

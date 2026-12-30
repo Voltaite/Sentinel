@@ -327,6 +327,7 @@ async fn api_sensor_exposes_alerts_and_new_telemetry_fields() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let response = app
         .oneshot(
@@ -439,6 +440,7 @@ async fn api_sensor_reports_off_mode_without_pcap_runtime() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let response = app
         .oneshot(
@@ -1007,6 +1009,7 @@ async fn api_sensor_uses_applied_config_watermark() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let response = app
         .oneshot(
@@ -1204,6 +1207,7 @@ async fn clickhouse_status_queries_against_real_database() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let response = app
         .clone()

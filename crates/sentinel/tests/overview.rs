@@ -83,6 +83,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     })
 }
 
@@ -589,6 +590,7 @@ async fn overview_aggregates_empty_and_populated_windows() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let viewer = login(&app, "viewer1").await;
 
@@ -1254,6 +1256,7 @@ async fn overview_aggregates_empty_and_populated_windows() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     };
     let boundary = sentinel::api::overview::load_traffic_overview_window(
         &boundary_state,

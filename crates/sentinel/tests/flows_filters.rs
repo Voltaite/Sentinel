@@ -305,6 +305,7 @@ async fn flows_and_events_filters_and_keyset_pagination_work_against_clickhouse(
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let viewer = login(&app).await;
 

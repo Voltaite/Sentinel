@@ -181,6 +181,7 @@ async fn test_app(rules_dir: PathBuf) -> Router {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     })
 }
 
@@ -713,6 +714,7 @@ async fn test_app_with_sources(
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     })
 }
 
@@ -922,6 +924,7 @@ async fn version_manifest_urls_mask_active_secret_for_removed_source() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let viewer = login(&app).await;
     let (status, detail) =

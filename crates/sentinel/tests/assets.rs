@@ -92,6 +92,7 @@ async fn app_with_clickhouse(clickhouse: ClickHouseConfig) -> Router {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     })
 }
 
@@ -869,6 +870,7 @@ async fn asset_profile_aggregates_match_clickhouse_and_alerts_filter() {
         labels,
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let viewer = login(&app, "viewer1").await;
 
