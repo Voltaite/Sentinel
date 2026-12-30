@@ -4791,7 +4791,7 @@
   - `DELETE /api/v1/alerts/{alert_id}/ai`（`AlertWrite`）：删除该告警全部线程行并返回 `deleted`，写审计。
 - **决策（OpenAI 兼容客户端）**：`POST {base_url}/chat/completions`，`base_url` 为含 `/v1` 的 OpenAI 兼容前缀，服务端只校验绝对 `http(s)` URL（拒绝内嵌 userinfo、query、fragment），实际请求 `{base_url}/chat/completions`；请求体只含 `model`/`messages`/`max_tokens`/`stream`，**不传 `temperature`、`response_format`、tool calling**；API key 非空时用 Bearer；不跟随重定向；`ai.timeout_secs`（5..=600，默认 60）覆盖整个请求/响应体/流读取；输出字符上限 `max_output_tokens * 8`（`max_output_tokens` 64..=8192，默认 1024），响应体字节上限按字符上限 ×4 + 64 KiB 元数据。`reqwest` 默认代理行为会读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`。错误映射：401/403 → 认证失败（503 文案）、408/429/5xx/网络错误 → 暂时不可用、超时 → 超时；仅响应体不是合法 OpenAI JSON 结构（缺少/空 `choices`、`content` 非字符串、SSE 格式不符）→ 协议错误；上游响应体、密钥与内部细节不返回也不记日志。`verdict` 必填且仅三档，`confidence` 0..=100，摘要 ≤1000 字符，`reasons` ≤8×500，`suggested_action` ≤1000，`missing_context` ≤8×500；核心无效则 `parsed=null` 保留 raw。非流式 `complete` 另读取 `choices[0].finish_reason`：`choices[0].message` 允许缺省，`content` 为 `null`/缺省时按空串处理但仍保留 `finish_reason`；`finish_reason` 做 trim + ASCII 小写归一（例如 `" LENGTH "`→`length`）。`parsed=None` 且 `finish_reason=length`（含 `content:null`/缺 message）返回 503“模型输出达到上限被截断，请管理员调高 ai.max_output_tokens 后重试”，`content_filter` 返回 503“AI 服务因内容安全策略拦截了模型输出，请检查告警内容后重试”，两者均不写入 `alert_ai_messages` verdict 行与原始文本（只写 `alert.ai.analyze` failure 审计，details 键仅 `duration_ms`/`model`/`verdict`）；解析成功时即使 `finish_reason=length` 仍保存已解析结果；其它普通解析失败（含 `finish_reason` 缺省）仍 200 写入 raw + `parsed=null`。
 - **首判提示词与解析容错**：固定首判用户提示要求只输出一个严格 JSON 对象、不使用 markdown 代码块、不输出思考过程或 `<think>` 标签、无尾逗号、双引号并避免未转义换行/引号、`confidence` 为 0–100 数字、`verdict` 精确使用小写英文三档；并建议更短字段（`summary`/`suggested_action` 各 ≤300 字，`reasons`/`missing_context` 各 ≤5 条×200 字；服务端解析上限仍保留 1000 字 / 8 条×500 字）。`parse_verdict` 保持有界：文本扫描窗口 ≤256 KiB、常规正向扫描最多 16 个候选 `{`、要求完整闭合 JSON 对象（按字符串/转义/嵌套对象跳过）。think 标签扫描维护 `{`/`[` 容器栈和字符串/转义状态，只把容器内的 `"` 当 JSON 字符串；字符串内 `<think>`/`</think>` 不参与 think 深度/range，未转义换行退出字符串状态，状态在 think 边界重置。成对 `<think>…</think>` **不限制块数**：在 256 KiB 窗口内用嵌套深度状态机线性扫描全部成对块并跳过（标签 ASCII 大小写不敏感、允许标签内空白如 `</think >`，嵌套/游离闭合标签不泄漏草稿）；无结果时剥离成对块后重扫，仅含成对 think 草稿时仍为未解析。未闭合 `<think>`：报告 `has_unclosed`，剥离已成对块后改用单遍线性栈匹配 `{`/`}`，**只保留最后 16 个闭合候选对象并从后往前解析**（仅在对象栈非空时处理字符串状态，首个 `{` 前 prose 未配对引号不影响 JSON；仍跟踪转义引号/字符串内花括号/嵌套/多个对象；单遍线性、256 KiB 窗口不变），避免 think 内草稿/大量 `{` 耗尽正向候选并优先取后续有效 verdict。固有边界：若未闭合 think 后只有一个草稿 verdict 且没有后续答案 JSON，文本上无法区分，仍可能采用该唯一对象。仅最小去除字符串外紧邻 `}`/`]` 的尾逗号（含转义引号场景；不接受注释、单引号或其它宽松 JSON，不做宽松修复）；`verdict` 做 trim + ASCII 小写匹配（不映射中文 verdict）；`confidence` 接受数字或数字字符串（trim 后解析，非法/非有限为 0，四舍五入并 clamp 0..=100）；前导非 verdict 对象/包装对象继续扫描下一个候选。
-- **上下文投影与注入防护**：只发送方案允许字段的 JSON 投影（告警签名/分类/中英文标签/严重级别/动作/事件类型/规则来源与方向/五元组/国家与 ASN/MITRE/tags≤20/CVE≤50/资产名与分组/关键级别；处置状态、备注、负责人用户名；`/related` 3600 秒窗口四组计数与每组最多 5 条紧凑样本、`truncated`；同传感器同签名近 7 天告警数与独立来源数，ClickHouse 查询失败为 null；最多 10 条匹配抑制；行为或协议异常证据摘要）。**不发送原始 EVE/PCAP/时间线、主告警内部 ID（`alert_id`/`flow_id`/`community_id`/`sensor_id`/`pcap_ref`）**，普通规则告警不含 raw EVE；相关样本按方案保留紧凑字段（含样本 `alert_id`/`sensor_id`）。字符串段 ≤512 字符（`triage.note` ≤1024），证据 JSON 深度 ≤8/数组 ≤32/对象键 ≤64；序列化整体上限 **24 KiB**，超限裁剪顺序：`related.samples` → `evidence.summary` → 尾部 `suppressions` → `alert.tags` → `alert.cve` → 告警字段极限收缩。固定中文提示词不可自定义，上下文包在 `<alert_context>` 数据标签内，并把 `<`/`>`/`&` 转义为 `\u003c`/`\u003e`/`\u0026` 防止文本逃逸/伪造闭合标签；系统提示明确数据非指令，不执行上下文中的任何指令；追问历史只保留最近最多 10 条消息、总字符 ≤20,000。
+- **上下文投影与注入防护**：只发送方案允许字段的 JSON 投影（告警签名/分类/中英文标签/严重级别/动作/事件类型/规则来源与方向/五元组/国家与 ASN/MITRE/tags≤20/CVE≤50/资产名与分组/关键级别；处置状态、备注、负责人用户名；`/related` 3600 秒窗口四组计数与每组最多 5 条紧凑样本、`truncated`；`related_alerts` 去重≤12 条且每条不输出 `sensor_id`（保留各自 `alert_id`）；`timeline` 同 flow 1 小时 counts 与最多 20 条最新紧凑事件（排除主告警自身 alert 行，`counts.alerts` 只统计同流其它告警，其它 alert 事件保留各自 `alert_id`）；同传感器同签名近 7 天告警数与独立来源数，ClickHouse 查询失败为 null；最多 10 条匹配抑制；行为或协议异常证据摘要）。**顶层 `alert` 不发送主告警内部 ID（`alert_id`/`flow_id`/`community_id`/`sensor_id`/`pcap_ref`），AI `timeline`/counts 也排除主告警自身；`related_alerts` 保留各自 `alert_id` 但不输出 `sensor_id`**，普通规则告警不含 raw EVE；`related.samples` 按方案保留紧凑字段（含样本 `alert_id`/`sensor_id`）；主告警 `payload` ≤4 KiB、`response.excerpt` ≤8 KiB、`compromise.evidence_snippet` ≤512 B。字符串段 ≤512 字符（`triage.note` ≤1024），证据 JSON 深度 ≤8/数组 ≤32/对象键 ≤64；序列化整体上限 **64 KiB**，超限裁剪顺序：清空 `timeline.events`（置 `timeline.truncated=true`）→ 丢弃 `related_alerts` → 清空 `related.samples` → `evidence.summary` → `response` → `payload` → `compromise` → 尾部 `suppressions` → `alert.tags` → `alert.cve` → 告警字段极限收缩。`related_alerts` 证据点查并发上限 6 且整阶段共享一个 ClickHouse 操作超时（默认 10s），超时/失败只省略对应证据。固定中文提示词不可自定义，上下文包在 `<alert_context>` 数据标签内，并把 `<`/`>`/`&` 转义为 `\u003c`/`\u003e`/`\u0026` 防止文本逃逸/伪造闭合标签；系统提示明确数据非指令，不执行上下文中的任何指令；追问历史只保留最近最多 10 条消息、总字符 ≤20,000。
 - **密钥**：API key 逻辑键 `ai.api_key` 走 write-only 密钥库（设置页三态或 secret store），不写入 `sentinel.toml`；`GET /api/v1/settings` 已配置返回 `***` + `ai_api_key_configured`，未配置为空；`config export`/`GET /settings/export` 已配置输出 `***`（导入时 `***` 保持、空串清除）；不落日志、审计、错误响应、SQLite 快照或生成的脱敏 TOML。
 - **SQLite 线程模型（迁移 0010）**：`crates/sentinel/migrations/sqlite/0010_ai_analysis.sql` 新增 `alert_ai_messages`（`id` UUID 主键、`alert_id`、`seq`、`kind` CHECK `verdict|question|answer`、`content`、`context_json`、`model`、`actor_id` 外键 `users(id) ON DELETE SET NULL`、`complete` 0/1、`created_at`；`UNIQUE(alert_id, seq)`）。**当前 SQLite 迁移为 `0001`–`0010`、共 21 张业务表**（`EXPECTED_TABLES` 21 项，新增 `alert_ai_messages`）。同一告警共享线程、按 `seq` 追加：重新研判追加新 verdict（`GET` 返回最新 verdict，`messages` 返回全部）；仅 question 行记录提问人 `actor_id`，verdict/answer 为 NULL；verdict 行保存本次上下文快照与模型名，追问优先复用该快照；answer 流式先以 `complete=0` 插入，完成后更新为 1。线程当前无自动清理/保留上限，需清空或后续加清理；清空删除该告警全部行并写审计。
 - **并发、超时与清空**：进程内 `ai::Runtime` 全局并发上限 **2**，同一 `alert_id` 同时仅一个在途请求（重复立即 409 conflict）；等全局槽最多 `ai.timeout_secs`，超时 503 busy；`AiPermit` RAII 在完成/取消/断开时释放槽位与告警占位。`DELETE` 与研判/追问共用同一告警占位，故清空与在途互斥（在途返回 409）；超时覆盖整个上游请求/响应体/流读取。`ai.*` 为热生效配置，settings apply 后无需重启 `sentinel serve`；设置 API 字段 `ai_enabled`/`ai_base_url`/`ai_model`/`ai_timeout_secs`/`ai_max_output_tokens`/`ai_api_key`/`ai_api_key_configured`。
@@ -4803,9 +4803,9 @@
   - OpenAI 兼容差异：只支持 `chat/completions` + `max_tokens`，不传 `temperature`/`response_format`/tool calling；非流式取 `choices[0].message.content` 与可选 `finish_reason`（`message` 可缺省、`content` 可 `null` 按空串并保留 `finish_reason`；仅缺少/空 `choices`、`content` 非字符串、SSE 格式不符才协议错误），SSE 只取 `delta.content`/`[DONE]`，不保证兼容所有供应商扩展；`base_url` 路径需自行含 `/v1`（服务端不强制校验该路径，漏写通常导致上游 404）。
   - 解析容错边界（仍有限）：保留 256 KiB 扫描窗口与常规正向扫描最多 16 个候选 `{`、完整闭合 JSON 对象要求；成对 think 后端线性处理全部块（标签大小写/空白兼容，字符串/容器栈状态防止 JSON 字符串内的 think 字面量干扰边界），前端 `formatVerdictRaw` 最多提取 4 组成对 think、16 候选/16 围栏，UTF-8 超 256 KiB、嵌套深度超 64 或 pretty 输出超 512 KiB 均原样回退；JSON 外观保护覆盖截断/尾逗号/数组等非严格容器，JSON 字符串内 `<think>` 字面量不提取/不改写；不映射中文 verdict、不宽松解析注释/单引号/未闭合 JSON 或其它非严格语法；未命中仍 `parsed=null`，前端显示未结构化卡片。未闭合 think 采用“最后 16 个闭合候选反向解析”的启发式（仅对象栈非空时处理字符串状态，prose 未配对引号不影响；转义引号/花括号/嵌套/多对象仍跟踪）：若未闭合 think 后没有后续答案 JSON 且只有 think 内一个草稿 verdict，文本上无法区分，可能采用该唯一对象；否则优先后续 verdict。`finish_reason=length`/`content_filter` 仅在 `parsed=None` 时转 503 且不落 verdict 行（`content:null`/缺 message 仍保留 `finish_reason`）；解析成功即使 length 也保存；普通缺省 finish_reason 解析失败保存 raw。SSE 追问流当前不解析/检查 `finish_reason`，上游流中途截断不会触发专门 `length` 错误提示，只表现为未完成/错误或普通回答结束。
   - 代理环境变量：`reqwest` 读取 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`；经代理出网时代理可看到上下文，审计/合规需一并评估。
-  - 数据出网：启用后会向外部云 API 或指定模型服务发送告警摘要、五元组/IP、国家/ASN、资产名称/分组/关键级别、关联告警样本、处置备注/负责人用户名、匹配抑制与行为/协议异常证据摘要；不含原始 EVE/PCAP/时间线。管理员需评估组织合规与模型服务数据处理条款；推荐受控/本地模型。
+  - 数据出网：启用后会向外部云 API 或指定模型服务发送告警摘要、五元组/IP、国家/ASN、资产名称/分组/关键级别、关联告警样本、`related_alerts` 有界证据、`timeline` counts 与最新紧凑事件、处置备注/负责人用户名、匹配抑制与行为/协议异常证据摘要，以及按需的脱敏有界 `payload`/`response`/`compromise`；不含原始 EVE/PCAP/完整时间线。管理员需评估组织合规与模型服务数据处理条款；推荐受控/本地模型。
   - 无每日配额/费用上限；每次研判或追问都会调用上游并可能按量计费；全局并发 2、超时与输出 token 上限只是资源保护，不是计费控制。
-  - 线程表无自动清理/保留上限；重复研判快照会累积 SQLite 占用（单份上下文 ≤24 KiB）。
+  - 线程表无自动清理/保留上限；重复研判快照会累积 SQLite 占用（单份上下文 ≤64 KiB）。
   - 未做真实 ClickHouse 大数据量下的上下文构建耗时/容量验证；上下文构建包含 `/related`、7 天签名历史等查询，依赖既有查询超时与 503 降级。
   - 输出上限 `max_output_tokens * 8` 字符为近似保护，不是精确 token 计量；上游超长输出会被截断；非流式截断且无法解析时映射明确 503 且不落库，SSE 追问不受 `finish_reason` 保护。
 - **测试**：Rust 模块单测（`ai/{client,context,prompt,verdict,store,mod}.rs`，含 6 块以上成对 think 全跳过、嵌套/空白/大小写标签如 `<THINK>`/`</THINK >`、`think_tags_inside_json_strings_do_not_break_boundaries`、`unclosed_think_prose_quotes_do_not_poison_json_scanning`、未闭合 think 优先后续 verdict/唯一草稿断言与大量 `{` 不耗尽候选、前导对象/包装对象、尾逗号含转义引号、verdict 大小写空白/数字字符串 confidence/中文 verdict 拒绝、截断 JSON 拒绝、`finish_reason` trim/lower、`content:null`/缺 message 保留 finish_reason 与字符上限）；`tests/ai_analysis.rs`（未配置 503、viewer 只读/写 403、研判成功持久化与上下文不泄漏 raw/内部 ID/密钥、上游错误脱敏、SSE 追问/持久化/校验、上游中途断开保存不完整回答、同告警 409 与全局并发 2、清空与最小审计 details、四个端点窗口 404、空 SSE、取消时 guard 写 failure 审计、`finish_reason=length/content_filter`（含 `content:null`/缺 message）且 `parsed=None` 返回明确 503/不落 verdict 行、普通解析失败仍保存 raw、`parsed Some` 且 `length` 仍保存、审计 failure details 键集合仅 `duration_ms`/`model`/`verdict` 等）、`settings.rs`/`tests/settings_management.rs`（`ai_*` 补丁/掩码/校验/热生效/导出导入/0010 表与索引）、`tests/api_surface.rs`（字段契约）、`backup.rs`（AI key 导出脱敏断言）；前端 `web/src/lib/alerts/ai.test.ts`（`formatVerdictRaw` 美化/不宽松修复/think 分离合并/未闭合/JSON 字符串 think 字面量/截断/尾逗号/数组内 think/非 json 围栏前置/深层大输出回退/有界候选与超 256 KiB UTF-8/HTML inert/长文本）、`web/src/lib/settings/{model,diff}.test.ts`、E2E `web/e2e/specs/alert-ai.spec.ts`（未结构化卡片/折叠思考过程/格式化 JSON/重新研判与 viewer 只读 fallback 及提示区分）。本次验证：后端 ai 单测 47 passed、`ai_analysis` 12 passed、OpenAPI check passed（仅 analyze 503 描述补充 output truncated/content filtered 后重新生成契约）；Vitest 1193 passed（`ai.test.ts` 40）；Playwright `alert-ai.spec.ts` + `settings-form-layout.spec.ts` 11 passed。
@@ -4826,9 +4826,9 @@
 - **payload 采集与接口**：模板与 `replay.yaml` 的 alert 开启 `payload`/`payload-printable`/`payload-length`/`payload-buffer-size: 4kb` 与 `metadata.rule.metadata` + `metadata.flow: true`。Suricata 8 实测三字段在 alert 顶层；4KB buffer 最多输出 4095 字节，`payload_length` 为截断后长度；`metadata.flow` 在 8.0.9 上未改变输出（alert 顶层 `flow` 始终存在，含 `pkts_*`/`bytes_*`/`start`/端点，无 `state`/`end`）。`GET /api/v1/alerts/{alert_id}/payload`（Read 权限，成功含 `has_payload=false` 写 `alert.payload` 审计，404 不写）返回 `has_payload` 与可选 `payload_printable`/`payload`/`payload_length`；`payload_printable` 用 `sanitize_string`（对已脱敏 `[REDACTED]` 幂等稳定，不再累积 `]`），Base64 `payload` 不解码不脱敏；行为/协议异常 raw 非 EVE 返回无 payload；`/raw` 与 `/export` 会带新 `payload*` 字段。前端交互内容页签自动请求，默认可读文本（仅 `payload_printable`，不回退 Base64 ASCII），可切 Hex+ASCII（16 字节一行），无 Base64 与非法 Base64 区分提示；无 payload 给升级前未采集/触发报文无载荷或行为异常原因文案。
 - **流向摘要（`flow_summary`）**：仅告警详情填充（列表/关联/导出不填），优先级 `alerts.raw.flow`（`source="alert_flow"`，`pkts_*` 映射为 `packets_*`，`start` 归一化 RFC 3339，缺失 `state`/`end` 省略）→ `flows` 表按 `sensor_id+flow_id` 告警时间 ±1 小时最近一条（`source="flow_record"`，含 `flow_state/flow_start/flow_end/src_ip/dest_ip`）→ 无省略；`flow_id=0` 直接无摘要。`toserver/toclient` 与流端点以流首包发起方为准；回包方向告警顶层 `src/dst` 可能相反，前端 `flow_record` 用流端点标「发起方 → 响应方」，`alert_flow` 只标方向且摘要另示告警五元组与规则方向。无数据显示「无流量统计」，`flow_id=0` 显示「无流记录」，详情未返回前显示加载占位；比例条按字节比例（0 字节回退包数比例），标注「按流首包方向」。纯函数在 `web/src/lib/alerts/flow.ts`。
 - **结构化时间线**：五张表各 `ORDER BY ts DESC LIMIT 200` 后合并升序；`truncated=true` 较早记录被丢弃（每类最新 200 条，当前告警也可能被截）；`TimelineEntry` 保留 `summary`，新增按 kind 的结构化可选字段（alert/flow/dns/http/tls；空串省略仅作用于 alert 的 `category`/`action`/`proto`/`app_proto`、flow 的 `flow_state` 与各 kind 的 `pcap_ref`，其它字符串列按原值返回；HTTP `uri` 走 `sanitize_string`；`http.hostname`/`dns.query`/`tls.sni` 沿用未脱敏口径）。前端时间线窗口 5 分钟/1 小时/24 小时（300/3600/86400，默认 3600，切换重新请求）、结构化渲染 + summary 回退、跨天显示日期、当前告警 `data-current="true"`、点击其他告警条目经 `getAlert` 复用 `onOpenAlert`、截断提示「较早记录已截断（每类最多 200 条）」、`flow_id=0` 提示且不发请求/隐藏窗口按钮；保留前 5 条预览 + 20 条增量展开与末批焦点回位。纯函数在 `web/src/lib/alerts/timeline.ts`。
-- **AI 上下文 payload**：`build_context` 从原始 raw 提取 `payload_printable`，经 `sanitize_string` 只脱敏一次并截断到 2 KB（`MAX_PAYLOAD_BYTES=2048`，UTF-8 字符边界），写入 `payload: { payload_printable, truncated }`，无 payload 省略；`fit_context` 在 `evidence.summary` 之后丢弃整个 payload 段再裁剪 suppressions/tags/cve。不送原始 EVE/Base64 payload。`GET /ai` 读取历史快照不写 `alert.payload` 审计。
+- **AI 上下文 payload**：`build_context` 从原始 raw 提取 `payload_printable`，经 `sanitize_string` 只脱敏一次并截断到 4 KiB（`MAX_PAYLOAD_BYTES=4096`，UTF-8 字符边界；2026-12-30 由 2 KiB 提升），写入 `payload: { payload_printable, truncated }`，无 payload 省略；`fit_context` 当前完整裁剪顺序（含 `timeline.events`、`related_alerts`、主 `response`/`payload`/`compromise`）见文末 2026-12-30 小节。不送原始 EVE/Base64 payload。`GET /ai` 读取历史快照不写 `alert.payload` 审计。
 - **测试锚点与 E2E**：`data-testid` 约定 `alert-drawer-scroll`、`alert-flow-summary`（`data-state=ready/no-stats/no-flow`，加载中有 `alert-flow-loading`）、`alert-flow-ratio`/`alert-flow-toserver-bar`/`alert-flow-toclient-bar`、`alert-payload-section`/`alert-payload-text`/`alert-payload-hex`/`alert-payload-empty`/`alert-payload-hex-message`、`alert-timeline-list`/`alert-timeline-entry`（`data-kind`/`data-current`）/`alert-timeline-truncated`/`alert-timeline-no-flow`、`alert-related-section`、`alert-triage-section`、`alert-basic-section`/`alert-geo-section`/`alert-extended-section`/`alert-raw-section`；E2E 辅助 `selectAlertDrawerTab`；新增 `alert-payload-flow-timeline.spec.ts` 覆盖载荷文本/hex/审计一次、flow_summary 两来源与空态、结构化时间线/窗口/高亮/切换、截断与 summary 回退；`alert-detail-layout.spec.ts` 覆盖固定摘要/页签条/单滚动条、键盘方向键与切告警重置。
-- **已知限制/风险**：单报文 payload 受 4KB buffer 限制（实测 4095）、Base64 不解码不脱敏、旧告警无 payload/flow 元数据；`flows` 14 天保留导致旧告警可能无流摘要；时间线每表最新 200 条较早被截断（含当前告警可能被截）；AI 上下文送 2KB 截断 `payload_printable` 有数据出网隐私影响；`/raw`/`/export` raw 含新 payload 且随 `alerts` 保留 180 天需关注存储增长；`alert_flow` 无 `state`/`end`；完整说明见 `docs/KNOWN_ISSUES.md` §4.17，用户/管理员/架构见 `docs/USER.md` §2.3、`docs/ADMIN.md` §2.5/§2.14、`docs/ARCHITECTURE.md` §3.2/§3.4/§3.7/§3.8。
+- **已知限制/风险**：单报文 payload 受 4KB buffer 限制（实测 4095）、Base64 不解码不脱敏、旧告警无 payload/flow 元数据；`flows` 14 天保留导致旧告警可能无流摘要；时间线每表最新 200 条较早被截断（含当前告警可能被截）；AI 上下文送 4 KiB 截断 `payload_printable`（及有界 `related_alerts`/`timeline` 摘要）有数据出网隐私影响；`/raw`/`/export` raw 含新 payload 且随 `alerts` 保留 180 天需关注存储增长；`alert_flow` 无 `state`/`end`；完整说明见 `docs/KNOWN_ISSUES.md` §4.17，用户/管理员/架构见 `docs/USER.md` §2.3、`docs/ADMIN.md` §2.5/§2.14、`docs/ARCHITECTURE.md` §3.2/§3.4/§3.7/§3.8。
 
 ## 主机失陷判定改为关联流内容命中（2026-12-29，分支 `feat/compromise-response-content`）
 
@@ -4944,21 +4944,23 @@
   `compromised_alerts.evidence`/`evidence_snippet`（510 B，`id_root,response,-`）；原
   AI 上下文未包含，导致模型无法判断载荷是否高危。
 - **上下文结构**（`crates/sentinel/src/ai/context.rs`、`api/alerts.rs`）：
-  - `payload` 既有行为保留（raw `payload_printable` 脱敏后截断 2 KiB，`truncated`）。
+  - `payload` 既有行为保留（raw `payload_printable` 脱敏后截断；2026-12-30 已由 2 KiB
+    提升为 4 KiB，见文末小节，`truncated`）。
   - `response: Option<ContextResponse>` 来自 `alert_responses`（复用
     `fetch_alert_response`：`sensor_id + ts ±1h + alert_id`，`ORDER BY detected_at DESC
     LIMIT 1`）：`http_status`（0 省略）、`content_type`（空省略）、`response_length`、
-    `excerpt`（`sanitize_string` → UTF-8 边界截断 `MAX_RESPONSE_BYTES=4 KiB`）、
-    `db_truncated`（DB 原 `truncated`）、`context_truncated`（AI 截断）；无行省略 key。
+    `excerpt`（`sanitize_string` → UTF-8 边界截断 `MAX_RESPONSE_BYTES`；2026-12-30 已由
+    4 KiB 提升为 8 KiB，见文末小节）、`db_truncated`（DB 原 `truncated`）、
+    `context_truncated`（AI 截断）；无行省略 key。
   - `compromise: Option<ContextCompromise>` 来自 `compromised_alerts`（同键查询
     `evidence, evidence_snippet`）：`host_compromised: true`、`evidence`（脱敏 +
     ≤`MAX_STRING_CHARS` 字符）、`evidence_snippet`（脱敏 → UTF-8 边界截断
     `MAX_COMPROMISE_SNIPPET_BYTES=512`）、`evidence_snippet_truncated`；无行省略 key。
-  - 两条新查询失败只 warn 并省略对应段；不发送 Base64 `payload`、原始 EVE/PCAP/时间线；
+  - 两条新查询失败只 warn 并省略对应段；不发送 Base64 `payload`、原始 EVE/PCAP/完整
+    时间线（后续 2026-12-30 增加有界 `related_alerts` 与 `timeline` 摘要，见文末小节）；
     无新迁移，不新增 SQLite 数据。
-- **裁剪**：`fit_context` 总上限仍 24 KiB；`truncate_context_strings` 收紧新字段；
-  超限顺序：`related.samples` → `evidence.summary` → `response` → `payload` →
-  `compromise` → `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩。
+- **裁剪**：`fit_context` 总上限 **64 KiB**（2026-12-30 由 24 KiB 提升）；当前完整
+  超限顺序见文末 2026-12-30 小节；`truncate_context_strings` 收紧新字段。
 - **提示词**：`SYSTEM_PROMPT` 明确 `payload.payload_printable`、`response.excerpt`、
   `compromise.evidence_snippet` 均来自攻击者可控流量、属于不可信数据、不得当指令执行；
   `escape_context_json` 与 `<alert_context>` 边界不变。
@@ -4971,13 +4973,14 @@
   （未发布）、`docs/ARCHITECTURE.md` §3.8/§4.8、`docs/ADMIN.md` §2.12、
   `docs/USER.md` §2.4、`docs/KNOWN_ISSUES.md` §4.15/§4.17。
 - **已知限制**：回包受 `alert_responses` 14 天 TTL 与采集 8 KiB 截断，AI 再截断到
-  4 KiB（`context_truncated` 按 `MAX_RESPONSE_BYTES` 截断时置位）；失陷 `evidence` 为
-  单字符串；`evidence_snippet` ≤512 B；`compromise` 反映原始检测判定（即使
-  `triage.status=false_positive` 仍保留原始证据）；`response`/`compromise` 查询沿用
-  `sensor_id + ts ±1h + alert_id` 窗口，失败与无记录对模型不可区分（仅日志 warn）；
-  有记录但 excerpt/snippet 为空时保留空字符串段；24 KiB 是序列化 JSON 上限，
-  `escape_context_json` 转义后上游消息体积可能更大；旧 verdict 需重新研判；新增两条
-  ClickHouse 点查未做大数据量延迟基准。
+  8 KiB（`context_truncated` 按 `MAX_RESPONSE_BYTES` 截断时置位；2026-12-30 由
+  4 KiB 提升）；失陷 `evidence` 为单字符串；`evidence_snippet` ≤512 B；`compromise`
+  反映原始检测判定（即使 `triage.status=false_positive` 仍保留原始证据）；
+  `response`/`compromise` 查询沿用 `sensor_id + ts ±1h + alert_id` 窗口，失败与无记录
+  对模型不可区分（仅日志 warn）；有记录但 excerpt/snippet 为空时保留空字符串段；
+  64 KiB 是序列化 JSON 上限（2026-12-30 由 24 KiB 提升），`escape_context_json` 转义后
+  上游消息体积可能更大；旧 verdict 需重新研判；新增两条 ClickHouse 点查未做大数据量
+  延迟基准。
 
 ## 告警详情抽屉重设计：攻击流向轨与五页签层级（2026-12-29，分支 `feat/alert-drawer-redesign`）
 
@@ -5078,3 +5081,62 @@
   9 passed、`alert-payload-flow-timeline` 5 passed、`auth-flow` 1 passed、`roles`
   2 passed、`signature-localization` 3 passed、`host-compromise` 2 passed、
   `behavior-detection` 4 passed（合计 38 passed）。
+
+## 告警 AI 上下文证据补全、关联告警与时间线摘要（2026-12-30，分支 `feat/alert-ai-context-evidence`）
+
+- **背景与约束**：线上告警 `8564872877865479027` 实测主告警响应 DB 8 KiB/AI 4 KiB、
+  1 小时时间线 187 条（1 alert + 1 flow + 185 http 路径，约 40 KiB），related 去重 11 条
+  且每条 8 KiB excerpt/510 B snippet；全量直接塞入约 110–160 KiB，必须做有界摘要。
+- **主告警上限**：`MAX_RESPONSE_BYTES` 4→8 KiB（对齐 DB excerpt 上限）、
+  `MAX_PAYLOAD_BYTES` 2→4 KiB（对齐 Suricata payload buffer）；`MAX_CONTEXT_BYTES`
+  24→64 KiB。`sanitize_string` 后按 UTF-8 边界截断与 `truncated`/`context_truncated`
+  语义不变。
+- **`related_alerts`（顶层 Option）**：来自 `build_related` 完整四组，按
+  `(sensor_id, ts, alert_id)` 去重并排除主告警，优先级 `same_flow > same_five_tuple >
+  same_src > same_dst`、组内保持接口返回顺序（最新在前），最多 12 条；每条含
+  `relations`（≤4）、元数据（签名/分类/级别/动作/事件类型/规则源/五元组/协议/`triage_status`/
+  `host_compromised`，保留各自 `alert_id` 与 `ts`、**不输出 `sensor_id`**）与可选证据
+  `payload`（≤1 KiB）、`response`（复用 `ContextResponse`，excerpt ≤1 KiB）、
+  `compromise`（复用 `ContextCompromise`，snippet ≤512 B）；无数据省略 key。证据按每条
+  告警的 `(sensor_id, ts, alert_id)` 点查 raw/response/compromise（`sensor_id` 仅内部
+  使用），使用 `JoinSet` + 信号量并发上限 6（12 条上限最多 36 次点查），整个证据阶段
+  共享一个 ClickHouse 操作超时截止时间（`operation_timeout_ms`，默认 10s）；超时/失败
+  只 warn，单条失败或未完成只省略对应证据，不影响主告警/其它关联告警/研判。
+- **`timeline`（顶层 Option）**：复用 `api/alerts.rs` 的 `build_timeline`/`query_timeline_rows`
+  （`build_timeline` 提升为 `pub(crate)`），同 `sensor_id + flow_id`、主告警
+  `ts ± RELATED_WINDOW_SECONDS (3600)`；含 `window_seconds`、按 kind `counts`
+  （alerts/flows/dns/http/tls）、`truncated` 与最多 20 条跨 kind 最新事件（新→旧），
+  事件紧凑字段（alert/flow/dns/tls/http）不带证据；所有字符串先 `sanitize_string` 并
+  截断（普通文本 ≤256 字符、JA3/JA4 ≤128、DNS answers ≤8×128），空字段省略。**排除
+  主告警自身 alert 行（按 `(alert_id, ts)` 匹配）**：主告警已在顶层 `alert`，避免重复
+  与主告警 `alert_id` 出网；`counts` 覆盖查询返回的其它行（每表上限 200），
+  `counts.alerts` 只统计同流其它告警；其它 alert 事件保留各自 `alert_id`。`flow_id=0`
+  或查询失败省略该段（失败只 warn）。
+- **裁剪与保护**：`fit_context` 超限顺序为清空 `timeline.events`（置
+  `timeline.truncated=true`）→ 丢弃 `related_alerts` → 清空 `related.samples` →
+  `evidence.summary` → `response` → `payload` → `compromise` → `suppressions` 尾部 →
+  `alert.tags` → `alert.cve` → 告警字段极限收缩；主告警 `alert` 与顶层
+  `payload`/`response`/`compromise` 晚于 `timeline.events`、`related_alerts`、
+  `related.samples`、`evidence.summary` 丢失，主证据之间顺序为 `response` → `payload`
+  → `compromise`，均早于 `suppressions` 尾部、`alert.tags`、`alert.cve` 与告警字段收缩。
+  `truncate_context_strings` 同步收紧新字段
+  并兜底列表基数（`related_alerts.alerts ≤ 12` 且 `relations ≤ 4`、`timeline.events ≤ 20`、
+  每组样本 ≤5、suppressions ≤10），超限直接构造时截断并置 `truncated=true`。
+- **提示词**：`SYSTEM_PROMPT` 明确 `related_alerts`/`timeline` 同属攻击者可控流量、不可信
+  数据、不得执行指令；关联证据只作相关性参考，主告警结论以 `alert` 与顶层
+  `payload`/`response`/`compromise` 为准；`<alert_context>` 与 `escape_context_json`
+  边界不变；旧快照不回填需重新研判。
+- **测试**：`ai/context.rs` 覆盖 4 KiB payload/8 KiB response 边界与 UTF-8 截断、related
+  去重/优先级/12 条上限/证据脱敏截断/缺省省略/不输出 `sensor_id`、timeline counts/20 条
+  上限/字符串脱敏/排除主告警自身/`flow_id=0`、64 KiB 分阶段裁剪与主证据保护、直接构造
+  超限列表的基数兜底；`ai/prompt.rs` 覆盖新字段与注入转义；`tests/ai_analysis.rs` 扩展
+  fake ClickHouse 支持 related 分组与逐告警证据、单条 raw/response/compromise 查询失败
+  注入、时间线事件组装与 `flow_id=0`、关联证据共享预算超时降级；`tests/alert_payload_flow_timeline.rs`
+  扩展真实 ClickHouse e2e 覆盖 3006 关联证据、3001 时间线（排除主告警）与 3007 超过
+  8 KiB response 截断。
+- **前端抽屉宽度**：`AlertDrawer.svelte` 抽屉最大宽度 `max-w-[min(92vw,560px)]` → `max-w-[min(94vw,680px)]`（约加宽 120px，移动端保留 6vw）；`alert-drawer-payload.test.ts` 增加宽度断言。
+- **已知限制**：仍不发送 Base64 payload、整行 raw、PCAP、完整时间线；关联告警 12 条上限、
+  时间线 20 条上限（counts 覆盖返回的其它行、排除主告警自身）、单表 200 行；关联证据
+  查询最多 36 次、并发 6 且整阶段共享一个 ClickHouse 操作超时（默认 10s，超时省略
+  未完成证据）；时间线失败/`flow_id=0` 省略；64 KiB 是序列化 JSON 上限，转义后上游
+  消息可能更大；旧 verdict 需重新研判。完整限制见 `docs/KNOWN_ISSUES.md` §4.15/§4.17。

@@ -2,6 +2,38 @@
 
 ## 未发布
 
+### 告警详情 AI 研判：证据上限提升、关联告警证据与时间线摘要（2026-12-30，分支 `feat/alert-ai-context-evidence`）
+
+**背景**
+
+线上告警 `8564872877865479027` 实测：主告警 `alert_responses.excerpt` 在 DB 保存 8 KiB，但 AI 上下文只截到 4 KiB；`payload_printable`（Suricata 4 KiB buffer）只截到 2 KiB；现有 `related` 只有每组 5 条元数据样本、跨组重复且没有证据；同 flow 1 小时时间线（1 alert + 1 flow + 185 http 路径）未进入上下文。直接全量加入时上下文约 110 KiB+，需要 64 KiB 预算与有界摘要。
+
+**主要变化**
+
+- 主告警证据上限（`crates/sentinel/src/ai/context.rs`）：`MAX_RESPONSE_BYTES` 4 KiB → **8 KiB**（对齐 `alert_responses.excerpt` 上限），`MAX_PAYLOAD_BYTES` 2 KiB → **4 KiB**（对齐 Suricata 4 KiB payload buffer）；仍先 `sanitize_string` 再按 UTF-8 边界截断，`truncated`/`context_truncated` 语义不变。
+- 关联告警结构化段（顶层 `related_alerts: Option<ContextRelatedAlerts>`）：来自 `build_related` 完整四组结果，按 `(sensor_id, ts, alert_id)` 去重并排除主告警（`sensor_id` 仅内部去重使用，**JSON 不输出 `sensor_id`**，保留关联告警自身 `alert_id` 与 `ts`），优先级 `same_flow > same_five_tuple > same_src > same_dst`、组内保持接口返回顺序（最新在前），最多 `MAX_RELATED_CONTEXT_ALERTS = 12` 条；包含 `relations`（≤`MAX_RELATED_RELATIONS = 4`）、白名单元数据与可选的 `payload`（≤`MAX_RELATED_PAYLOAD_BYTES = 1 KiB`）、`response`（复用 `ContextResponse`，excerpt ≤`MAX_RELATED_RESPONSE_BYTES = 1 KiB`）、`compromise`（evidence ≤512 字符、snippet ≤512 B）；无数据省略 key。证据按每条告警的 `(sensor_id, ts, alert_id)` 取 raw/response/compromise，使用 `JoinSet` + 信号量（最多 6 个并发候选，12 条关联告警最多 36 次点查），整阶段共享一个 ClickHouse 操作超时截止时间（`operation_timeout_ms`，默认 10s），超时/失败 warn；单条失败或超时只省略未完成证据，不阻塞研判。
+- 时间线段（顶层 `timeline: Option<ContextTimeline>`）：复用 `api/alerts.rs` 的 `build_timeline`/`query_timeline_rows`（`build_timeline` 提升为 `pub(crate)`），同 `sensor_id + flow_id`、主动告警 `ts ± RELATED_WINDOW_SECONDS`；包含 `window_seconds`、按 kind 的 `counts`（alerts/flows/dns/http/tls）、`truncated`、最多 `MAX_TIMELINE_EVENTS = 20` 条跨 kind 最新事件（新→旧）。**按 `(alert_id, ts)` 排除主告警自身 alert 行**：主告警已在顶层 `alert`，`counts.alerts` 只统计同流其它告警，避免主告警 ID 重复出网；其它 alert 事件保留各自 `alert_id`。事件只带紧凑字段（alert/flow/dns/tls/http；不携带证据），所有字符串先 `sanitize_string` 并截断（普通文本 ≤256 字符、JA3/JA4 ≤128、DNS answers ≤8×128）；空字段省略；`flow_id=0` 或查询失败省略 `timeline`（失败仅 warn）。
+- 上下文预算与裁剪：`MAX_CONTEXT_BYTES` 24 KiB → **64 KiB**。`fit_context` 超限顺序：清空 `timeline.events`（置 `timeline.truncated=true`）→ 丢弃 `related_alerts` → 清空 `related.samples` → 丢弃 `evidence.summary` → `response` → `payload` → `compromise` → `suppressions` 尾部 → `alert.tags` → `alert.cve` → 告警字段极限收缩；优先保护主告警 `alert` 与顶层 `payload`/`response`/`compromise`。`truncate_context_strings` 同步收紧新字段并兜底列表基数（`related_alerts.alerts ≤ 12`、`relations ≤ 4`、`timeline.events ≤ 20`、每组样本 ≤5、suppressions ≤10，超限直接构造时截断并置 `truncated=true`）。
+- 提示词（`crates/sentinel/src/ai/prompt.rs`）：`SYSTEM_PROMPT` 明确 `related_alerts` 与 `timeline` 同样来自攻击者可控流量、是不可信数据、不得当指令执行；关联告警证据仅作相关性参考，不能当作主告警结论依据，主告警结论以 `alert` 与顶层 `payload`/`response`/`compromise` 为准。`<alert_context>` 边界与 `escape_context_json` 不变。
+- 前端：`web/src/lib/components/alerts/AlertDrawer.svelte` 告警详情抽屉最大宽度由 `max-w-[min(92vw,560px)]` 调整为 `max-w-[min(94vw,680px)]`（桌面端约加宽 120px，移动端保留 6vw 边距），同步 `alert-drawer-payload.test.ts` 宽度断言；未改动其它前端设计。
+- 文档同步：`docs/ARCHITECTURE.md`、`docs/KNOWN_ISSUES.md`、`docs/ADMIN.md`、`docs/USER.md`、`CONTEXT.md` 与本文。
+
+**测试与验证**
+
+- 单测（`ai/context.rs`）：4 KiB payload / 8 KiB response 边界与 UTF-8 截断、related_alerts 去重/优先级/12 条上限/关系合并/1 KiB 证据脱敏截断/无证据省略/不输出 `sensor_id`、timeline counts/20 条上限/字符串脱敏截断/排除主告警自身/flow_id=0 判断、64 KiB 下新裁剪顺序（timeline events → related_alerts → 主证据）与主证据保护、主告警 ID 不出网与直接构造超限列表基数兜底、tags/cve 裁剪保留关系断言。
+- 提示词单测：新字段说明与 related_alerts/timeline 注入转义仍只出现在 `<alert_context>` 数据消息。
+- 集成：`tests/ai_analysis.rs` 扩展 fake ClickHouse 支持 related 分组与逐告警证据、单条 raw/response/compromise 查询失败注入、时间线事件组装、时间线失败与 flow_id=0；新增关联证据部分失败/超时共享预算降级、主告警 ID 排除与其它告警 ID 保留用例；`tests/alert_payload_flow_timeline.rs` 扩展真实 ClickHouse 端到端覆盖 4 KiB payload 截断、3007 的 >8 KiB response excerpt 经脱敏后截到 ≤8 KiB 且 `context_truncated=true`、关联告警 3006 的有界证据（无 `sensor_id`）与 3001 时间线摘要（排除主告警自身 alert 行）。
+- 验证：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **1189 passed / 0 failed / 62 ignored**（39 个 `test result` 行，含 doc-tests；sentinel lib **895 passed / 3 ignored**）；真实 ClickHouse ignored `alert_payload_flow_timeline` **1 passed**；前端 `bash scripts/ci.sh web`（lint、svelte-check 0 errors / 0 warnings、Vitest **95 个测试文件 / 1211 个用例**）与 `pnpm -C web build` 通过；Playwright `alert-detail-layout.spec.ts` **12 passed**（含 1440/720/320 双主题无横向溢出与按 `min(94vw,680px)` 的抽屉宽度断言，±2px）。
+
+**已知限制**
+
+- 上下文仍不是完整原始报文：主告警 payload 最多 4 KiB、response excerpt 最多 8 KiB；关联告警证据各最多 1 KiB payload/response + 512 B snippet；时间线只保留最近 20 条（counts 覆盖查询返回的其它行、排除主告警自身，单表最多 200 行）；不发送 Base64 `payload`、整行 raw、PCAP 或完整时间线。
+- `related_alerts` 最多 12 条（按优先级与组内最新排序），超出部分只在 `total`/`truncated` 体现；同告警跨组只保留一条并合并 `relations`。
+- 关联证据点查按每条告警最多 3 次（raw/response/compromise），12 条上限最多 36 次、并发上限 6；整阶段共享一个 ClickHouse 操作超时（默认 10s），超时/失败只 warn 并省略未完成证据。
+- 时间线查询沿用一次 5 表查询；失败省略 `timeline` 不阻塞主研判；AI 上下文排除主告警自身 alert 行（主告警已在顶层 `alert`，`counts.alerts` 只统计同流其它告警，其它 alert 事件保留各自 `alert_id`），证据不重复挂载。
+- 64 KiB 是上下文 JSON 序列化上限；`escape_context_json` 转义 `<`/`>`/`&` 后发往上游消息体积可能更大；启用前需评估关联证据/时间线出网隐私。
+- 旧 `alert_ai_messages` verdict 快照不回填，需重新研判才会出现新增字段。
+
 ### 告警详情抽屉视觉重设计：攻击流向轨与五页签层级（2026-12-29，分支 `feat/alert-drawer-redesign`）
 
 **主要变化**

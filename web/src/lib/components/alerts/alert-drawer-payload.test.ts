@@ -28,6 +28,11 @@ const triage = readWebFile('src/lib/components/alerts/AlertTriageAiTab.svelte');
 const aiPanel = readWebFile('src/lib/components/alerts/AlertAiPanel.svelte');
 
 describe('AlertDrawer layout and tabs', () => {
+	it('uses the wider bounded drawer width', () => {
+		expect(drawer).toContain('max-w-[min(94vw,680px)]');
+		expect(drawer).not.toContain('max-w-[min(92vw,560px)]');
+	});
+
 	it('renders five fixed tabs with interaction content as the default', () => {
 		for (const label of ['交互内容', '时间线', '关联', '处置与 AI', '详情']) {
 			expect(drawer, label).toContain(label);

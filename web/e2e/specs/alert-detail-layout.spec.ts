@@ -815,6 +815,19 @@ test('drawer fits 1440, 720 and 320 widths in both themes without horizontal ove
 				metrics.scrollerScrollWidth,
 				`${theme} ${viewport.width}: drawer content horizontal overflow`
 			).toBeLessThanOrEqual(metrics.scrollerClientWidth + 1);
+			// Drawer max-width is `max-w-[min(94vw,680px)]`: 680px at 1440,
+			// 0.94 * 720 = 676.8px at 720 and 0.94 * 320 = 300.8px at 320.
+			// Allow ±2px for subpixel rounding/scrollbar differences so the
+			// old 560px cap would fail here.
+			const expectedDialogWidth = Math.min(680, viewport.width * 0.94);
+			expect(
+				metrics.dialogWidth,
+				`${theme} ${viewport.width}: drawer width`
+			).toBeGreaterThanOrEqual(expectedDialogWidth - 2);
+			expect(
+				metrics.dialogWidth,
+				`${theme} ${viewport.width}: drawer width`
+			).toBeLessThanOrEqual(expectedDialogWidth + 2);
 
 			for (const name of ['导出 JSON', '关闭']) {
 				const box = await drawer.getByRole('button', { name, exact: true }).boundingBox();

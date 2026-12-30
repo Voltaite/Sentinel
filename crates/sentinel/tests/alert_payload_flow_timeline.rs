@@ -312,12 +312,23 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
         }
     })
     .to_string();
-    let long_printable = format!("GET /?token=secret&x={}", "中".repeat(1000));
+    let long_printable = format!("GET /?token=secret&x={}", "中".repeat(2000));
     let raw_3005 = serde_json::json!({
         "event_type": "alert",
         "payload": "eA==",
-        "payload_length": 3000,
+        "payload_length": 6000,
         "payload_printable": long_printable,
+    })
+    .to_string();
+    let related_printable = format!(
+        "POST /upload?token=related-secret HTTP/1.1\r\nAuthorization: Bearer related-header\r\n\r\n{}",
+        "中".repeat(600)
+    );
+    let raw_3006 = serde_json::json!({
+        "event_type": "alert",
+        "payload": "eA==",
+        "payload_length": 1900,
+        "payload_printable": related_printable,
     })
     .to_string();
 
@@ -345,6 +356,14 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
             r#"{"event_type":"behavior","behavior":{"model":"beacon"}}"#,
         ),
         alert_row(ts, 3005, 7005, "ET TEST long", &raw_3005),
+        alert_row(ts, 3006, 7006, "ET TEST related", &raw_3006),
+        alert_row(
+            ts,
+            3007,
+            7007,
+            "ET TEST big response",
+            r#"{"event_type":"alert"}"#,
+        ),
     ];
     rows[0].pcap_ref = "cap-3001.pcap.zst".to_owned();
     rows[1].category = "test".to_owned();
@@ -354,6 +373,29 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
     rows[3].event_type = "other".to_owned();
     rows[3].proto = "ip".to_owned();
     rows[3].app_proto = String::new();
+    // Keep other rows out of 3001's related groups; 3006 relates to 3001 by
+    // same src/dst address without sharing the full five-tuple.
+    rows[1].src_port = 1111;
+    rows[1].dest_port = 2222;
+    rows[1].src_ip = ipv4(10, 0, 0, 11);
+    rows[1].dest_ip = ipv4(10, 0, 0, 12);
+    rows[2].src_port = 1112;
+    rows[2].dest_port = 2223;
+    rows[2].src_ip = ipv4(10, 0, 0, 13);
+    rows[2].dest_ip = ipv4(10, 0, 0, 14);
+    rows[3].src_port = 0;
+    rows[3].dest_port = 0;
+    rows[3].src_ip = ipv4(10, 0, 0, 15);
+    rows[3].dest_ip = ipv4(10, 0, 0, 16);
+    rows[4].src_port = 1115;
+    rows[4].dest_port = 2226;
+    rows[4].src_ip = ipv4(10, 0, 0, 17);
+    rows[4].dest_ip = ipv4(10, 0, 0, 18);
+    rows[5].dest_port = 8443;
+    rows[6].src_port = 1121;
+    rows[6].dest_port = 2227;
+    rows[6].src_ip = ipv4(10, 0, 0, 21);
+    rows[6].dest_ip = ipv4(10, 0, 0, 22);
     {
         let mut insert = store.client().insert::<AlertRow>("alerts").await.unwrap();
         for row in &rows {
@@ -392,6 +434,63 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
         )
         .bind(ts.timestamp_micros())
         .bind("uid=0(root)\nAuthorization: Bearer compsecret")
+        .execute()
+        .await
+        .unwrap();
+
+    // Alert 3007 has a response excerpt larger than the 8 KiB AI context cap,
+    // proving the context truncates and flags `context_truncated=true`.
+    let big_response_excerpt = format!(
+        "HTTP/1.1 200 OK\r\nAuthorization: Bearer bigrespsecret\r\n\r\n{}",
+        "中".repeat(3000)
+    );
+    assert!(big_response_excerpt.len() > 8192);
+    store
+        .client()
+        .query(
+            "INSERT INTO alert_responses \
+             (ts, sensor_id, alert_id, flow_id, http_status, content_type, \
+              response_length, excerpt, truncated) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-a', 3007, 7007, \
+                     200, 'text/plain', ?, ?, 1)",
+        )
+        .bind(ts.timestamp_micros())
+        .bind(big_response_excerpt.len() as u32)
+        .bind(&big_response_excerpt)
+        .execute()
+        .await
+        .unwrap();
+
+    // Related alert 3006 has its own bounded evidence (different flow).
+    let related_response_excerpt = format!(
+        "Authorization: Bearer related-response-secret\r\npassword=relatedpass\r\n{}",
+        "中".repeat(600)
+    );
+    store
+        .client()
+        .query(
+            "INSERT INTO alert_responses \
+             (ts, sensor_id, alert_id, flow_id, http_status, content_type, \
+              response_length, excerpt, truncated) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-a', 3006, 7006, \
+                     200, 'text/plain', 555, ?, 1)",
+        )
+        .bind(ts.timestamp_micros())
+        .bind(related_response_excerpt)
+        .execute()
+        .await
+        .unwrap();
+    store
+        .client()
+        .query(
+            "INSERT INTO compromised_alerts \
+             (ts, sensor_id, alert_id, flow_id, flow_state, src_asset, dst_asset, \
+              evidence, evidence_snippet) \
+             VALUES (fromUnixTimestamp64Micro(?, 'UTC'), 'sensor-a', 3006, 7006, \
+                     'closed', '', '', 'id_root,response,-', ?)",
+        )
+        .bind(ts.timestamp_micros())
+        .bind("uid=0(root)\nAuthorization: Bearer related-comp-secret")
         .execute()
         .await
         .unwrap();
@@ -807,6 +906,81 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
         compromise["evidence_snippet_truncated"], false,
         "{compromise}"
     );
+    let primary_context_json = context_json.clone();
+    assert!(
+        !primary_context_json.contains("\"3001\""),
+        "main alert id must not appear in the AI context: {primary_context_json}"
+    );
+    let related_alerts = &context["related_alerts"];
+    assert_eq!(related_alerts["total"], 1, "{related_alerts}");
+    assert_eq!(related_alerts["truncated"], false, "{related_alerts}");
+    let related = &related_alerts["alerts"][0];
+    assert_eq!(related["alert_id"], "3006", "{related}");
+    assert!(related.get("sensor_id").is_none(), "{related}");
+    assert_eq!(
+        related["relations"],
+        serde_json::json!(["same_src", "same_dst"]),
+        "{related}"
+    );
+    assert_eq!(related["host_compromised"], true, "{related}");
+    let related_payload = &related["payload"];
+    assert_eq!(related_payload["truncated"], true, "{related_payload}");
+    assert!(
+        related_payload["payload_printable"].as_str().unwrap().len()
+            <= sentinel::ai::context::MAX_RELATED_PAYLOAD_BYTES
+    );
+    let related_response = &related["response"];
+    assert_eq!(related_response["db_truncated"], true, "{related_response}");
+    assert_eq!(
+        related_response["context_truncated"], true,
+        "{related_response}"
+    );
+    assert!(
+        related_response["excerpt"].as_str().unwrap().len()
+            <= sentinel::ai::context::MAX_RELATED_RESPONSE_BYTES
+    );
+    let related_compromise = &related["compromise"];
+    assert_eq!(
+        related_compromise["host_compromised"], true,
+        "{related_compromise}"
+    );
+    let related_json = related.to_string();
+    assert!(!related_json.contains("related-secret"), "{related_json}");
+    assert!(!related_json.contains("related-header"), "{related_json}");
+    assert!(
+        !related_json.contains("related-response-secret"),
+        "{related_json}"
+    );
+    assert!(!related_json.contains("relatedpass"), "{related_json}");
+    assert!(
+        !related_json.contains("related-comp-secret"),
+        "{related_json}"
+    );
+    assert!(related_json.contains("[REDACTED]"), "{related_json}");
+
+    let timeline = &context["timeline"];
+    assert_eq!(timeline["window_seconds"], 3600, "{timeline}");
+    assert_eq!(timeline["truncated"], false, "{timeline}");
+    // The main alert's own alert row is excluded from AI timeline counts and
+    // events; only the flow/DNS/TLS/HTTP rows remain.
+    assert_eq!(timeline["counts"]["alerts"], 0, "{timeline}");
+    assert_eq!(timeline["counts"]["flows"], 1, "{timeline}");
+    assert_eq!(timeline["counts"]["dns"], 1, "{timeline}");
+    assert_eq!(timeline["counts"]["tls"], 1, "{timeline}");
+    assert_eq!(timeline["counts"]["http"], 1, "{timeline}");
+    assert_eq!(
+        timeline["events"].as_array().unwrap().len(),
+        4,
+        "{timeline}"
+    );
+    assert!(
+        timeline["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["kind"] != "alert"),
+        "{timeline}"
+    );
 
     let context_json =
         sentinel::ai::context::build_context_json(&state, 3005, Some("sensor-a"), None, None)
@@ -815,14 +989,37 @@ async fn alert_payload_flow_summary_timeline_and_ai_context_end_to_end() {
     let context: serde_json::Value = serde_json::from_str(&context_json).unwrap();
     assert_eq!(context["payload"]["truncated"], true, "{context}");
     let context_payload = context["payload"]["payload_printable"].as_str().unwrap();
+    let prefix = "GET /?token=[REDACTED]&x=";
+    let chars = (sentinel::ai::context::MAX_PAYLOAD_BYTES - prefix.len()) / 3;
     assert_eq!(
         context_payload,
-        format!("GET /?token=[REDACTED]&x={}", "中".repeat(674)),
+        format!("{prefix}{}", "中".repeat(chars)),
         "{context_payload}"
     );
-    assert_eq!(context_payload.len(), 2047);
+    assert_eq!(context_payload.len(), prefix.len() + chars * 3);
+    assert!(context_payload.len() <= sentinel::ai::context::MAX_PAYLOAD_BYTES);
     assert!(!context_payload.contains("]]"), "{context_payload}");
     assert!(!context_payload.contains("secret"));
+
+    // Alert 3007: persisted excerpt > 8 KiB is sanitized and cut to the
+    // 8 KiB AI response limit, with `context_truncated=true`.
+    let context_json =
+        sentinel::ai::context::build_context_json(&state, 3007, Some("sensor-a"), None, None)
+            .await
+            .unwrap();
+    let context: serde_json::Value = serde_json::from_str(&context_json).unwrap();
+    let response = &context["response"];
+    assert_eq!(response["context_truncated"], true, "{response}");
+    assert_eq!(response["db_truncated"], true, "{response}");
+    let excerpt = response["excerpt"].as_str().unwrap();
+    assert!(
+        excerpt.len() <= sentinel::ai::context::MAX_RESPONSE_BYTES,
+        "len={}",
+        excerpt.len()
+    );
+    assert!(excerpt.len() > sentinel::ai::context::MAX_RESPONSE_BYTES - 3);
+    assert!(!excerpt.contains("bigrespsecret"), "{excerpt}");
+    assert!(excerpt.contains("Authorization: [REDACTED]"), "{excerpt}");
 
     for (alert_id, rule_source_behavior) in [(3002u64, false), (3004, true)] {
         let context_json = sentinel::ai::context::build_context_json(
