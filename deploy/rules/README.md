@@ -90,6 +90,61 @@ Suricata 规则。来源名记为 `local`，进入同一个候选集，因此同
 `suricata -T`、reload 和失败回滚。本地规则 SID 必须 >= 1,000,000，建议用
 9,000,000-9,999,999，避开 ET 的 2,000,000-2,799,999。
 
+源码仓库提供一份**可选**的本地规则文件 `deploy/rules/local/sentinel-local.rules`
+（SID `9001001-9001014`，统一 `SENTINEL LOCAL ` 前缀；**仅存在于源码仓库，不随
+发布包分发，也不被安装/打包脚本默认安装**），覆盖常见 HTTP DoS 工具
+（Slowloris、Slowhttptest、Hulk、GoldenEye、极简 HTTP/1.0 GET flood）、
+FTP 530 登录失败突发、通用登录表单暴破、XSS/SQLi URI 签名、Paramiko SSH
+客户端频繁连接和 Ares-2017 风格 botnet HTTP API 指纹。按需启用：
+
+```sh
+sudo install -d /etc/sentinel/rules/overrides
+sudo install -m 0644 deploy/rules/local/sentinel-local.rules \
+  /etc/sentinel/rules/overrides/sentinel-local.rules
+sudo -u sentinel sentinel rules update   # 以实际运行用户执行
+```
+
+启用后该文件以 source=`local` 与下载源合并，走相同的严格解析、`suricata -T`、
+reload 和回滚流程。停用或回滚时删除
+`/etc/sentinel/rules/overrides/sentinel-local.rules` 后再次执行
+`sentinel rules update`，或把对应 SID 写进 `disable.conf`。
+
+规则性质与已知重叠/限制（启用前请评估）：
+
+- 不写死 CIC 数据集的 IP、主机名或 `/dv/` 应用路径，但含工具/家族指纹与部分
+  样本风格路径：`9001002` 使用 Slowhttptest 默认 Referer 标记；`9001009`-
+  `9001011` 匹配 Ares-2017/CICIDS 样本风格的 `/api/pop`、`/api/upload`、
+  `/api/report` + `python-requests` UA，**不是通用 botnet 检测**，普通 Python
+  API 客户端可能误报。
+- `9001007`/`9001008` 只覆盖 URL 规范化后的 `'`+`union select` 与
+  `'`+`+and+`+`=` 形式；`9001006` 在收窄 HOME_NET 下与 ET 2009714 可能重叠；
+  `9001013` 与 ET 2019348 载荷相同、作用域放宽；`9001014` 使用 ET 2002383 的
+  `530` 响应模式并放宽作用域（响应方向 `track by_dst` 跟踪攻击客户端，与
+  ET 2002383 一致），默认 HOME_NET 下可命中，收窄 HOME_NET 下与 ET 2002383
+  重叠。
+- 洪泛/高频规则使用 `threshold:type limit` 或 `threshold` 控制告警量；
+  `threshold:type threshold,count N,seconds S` 的语义是约每 N 次匹配发 1 条
+  告警（不是每窗口最多 1 条）；被抑制的匹配仍计入规则条件级覆盖率。阈值会
+  压低告警级流召回，验证报告需区分告警级与条件级数字。
+- 规则不含 `$EXTERNAL_NET`，作用域用 `any`/`$HOME_NET`/`$HTTP_SERVERS`，在
+  默认 HOME_NET 与收窄 HOME_NET 两种评测口径下均可工作。
+
+SID 规划注意：
+
+- 必须 >= 1,000,000；团队约定可用独立的 `9001000-9001999` 段放这类本地规则；
+  文件名和 SID 段在文件头注释中说明。
+- 避开 Sentinel 内部保留段：行为检测 `9100001-9100011`、协议异常
+  `9200001-9200099`；也避开 IPsum 源段 `908000000-908999999`、上游 ET 段
+  `2,000,000-2,799,999` 以及上游情报/证书源区间：固定快照中 `sslbl-cert`
+  当前位于 `903200000-903210956`，URLhaus/ThreatFox 等也有各自高位段。
+  SID 在同一候选集中重复/冲突会在更新时被拒绝（同源重复为 warning，跨源
+  冲突为 fatal）。
+- 规则作用域建议用 `any`/`$HOME_NET`、`$HTTP_SERVERS` 组合，避免只依赖
+  `$EXTERNAL_NET -> $HOME_NET`；`msg` 使用统一前缀（不要以 `ET INFO ` 开头），
+  `classtype` 使用当前 `classification.config` 中存在的类别。
+- 本地规则文件仍需自行控制阈值/告警量（例如 `threshold:type limit` 按源限速），
+  并明确其工具/家族指纹适用范围，不要当作通用检测承诺。
+
 ## 目录布局与回滚
 
 ```text

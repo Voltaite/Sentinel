@@ -1,0 +1,136 @@
+# Sentinel local custom Suricata rules (optional evaluation / local deployment).
+#
+# Purpose
+#   Optional protocol/behaviour signatures and tool/family fingerprints for
+#   common HTTP DoS tools, FTP login failure bursts, login-form brute force,
+#   XSS/SQLi URI patterns, Paramiko SSH client bursts and Ares-2017-style
+#   botnet HTTP API traffic. The rules complement the upstream feeds without
+#   hard-coding CIC dataset IP addresses, hostnames or `/dv/` application
+#   paths, but some rules intentionally carry tool/family-specific markers or
+#   dataset-shaped paths:
+#   - 9001002 matches the Slowhttptest default Referer marker.
+#   - 9001007/9001008 cover URL-normalized `'` + `union select` and `'` +
+#     `+and+` + `=` SQLi forms only (not every SQLi encoding).
+#   - 9001009-9001011 match Ares-2017/CICIDS-sample API paths `/api/pop`,
+#     `/api/upload`, `/api/report` with a `python-requests` User-Agent; they
+#     are family/sample-style fingerprints, not generic botnet detection, and
+#     need review before production use.
+#   - 9001006 overlaps ET 2009714 for decoded `<script`/`</script>` URIs;
+#     9001013 uses the same oversize/terse payload as ET 2019348 with a broader
+#     source scope; 9001014 uses the ET 2002383 `530` response pattern with a
+#     broader scope (overlapping it when HOME_NET is narrowed).
+#
+# SID range
+#   9001001-9001014 are used by this file inside the 9001000-9001999 block.
+#   Every SID is unique and >= 1,000,000 (Sentinel local rule range). Reserved
+#   ranges to avoid: 9100001-9100011 (behaviour) and 9200001-9200099
+#   (protocol anomaly), IPsum 908000000-908999999, ET Open 2,000,000-2,799,999,
+#   and the upstream intelligence/certificate ranges such as the pinned
+#   sslbl-cert rules currently at 903200000-903210956.
+#
+# Distribution
+#   This file is kept in the source repository only. It is not installed by
+#   the install/package scripts and is not shipped in release packages.
+#
+# Usage
+#   Copy it into the configured rules.overrides_dir (default
+#   /etc/sentinel/rules/overrides/) with a `.rules` extension, for example:
+#
+#     sudo install -m 0644 deploy/rules/local/sentinel-local.rules \
+#       /etc/sentinel/rules/overrides/sentinel-local.rules
+#     sentinel rules update
+#
+#   Local `*.rules` files are parsed strictly, merged into the snapshot with
+#   source=local, and pass through the same `suricata -T`, reload and rollback
+#   path as downloaded feeds. Remove the file (or disable its SIDs in
+#   disable.conf) and run `sentinel rules update` to roll back.
+#
+# Scope
+#   Rule headers use `any`/`$HOME_NET` and `$HTTP_SERVERS` so the rules work
+#   with the default HOME_NET and with a narrowed evaluation HOME_NET. They do
+#   not depend on `$EXTERNAL_NET -> $HOME_NET`.
+#
+# Messages use the `SENTINEL LOCAL ` prefix. All rules use a production
+# classification.config classtype.
+
+# Slowloris-style slow HTTP header attack. In the attack pcap each request was
+# GET / with Host, User-Agent and Content-Length, incomplete headers, and no
+# Accept/Accept-Encoding/Connection header. Tightened against ordinary GETs
+# carrying Content-Length: require Host + User-Agent, exclude zero-length
+# Content-Length, and require Accept/Accept-Encoding/Connection to be absent.
+alert tcp any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL Slow HTTP GET with Content-Length and minimal headers"; flow:established,to_server; content:"GET "; depth:4; content:" HTTP/1."; within:64; content:"Content-Length|3a|"; nocase; content:"Host|3a|"; nocase; content:"User-Agent|3a|"; nocase; content:!"Content-Length|3a 20|0|0d 0a|"; nocase; content:!"Accept|3a|"; nocase; content:!"Accept-Encoding|3a|"; nocase; content:!"Connection|3a|"; nocase; threshold:type limit, track by_src, count 1, seconds 2; classtype:attempted-dos; sid:9001001; rev:2;)
+
+# Slowhttptest: the tool's default Referer points at its GitHub project.
+# Match the tool marker in the Referer header on any HTTP server in HOME_NET;
+# 2 alerts/second per source bounds volume while keeping the bursty pattern.
+alert tcp any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL Slowhttptest tool Referer observed"; flow:established,to_server; content:"Referer|3a|"; nocase; content:"/slowhttptest/"; nocase; threshold:type limit, track by_src, count 2, seconds 1; classtype:attempted-dos; sid:9001002; rev:1;)
+
+# DoS Hulk-style HTTP flood: GET / with a random query string, an
+# Accept-Charset header, no Accept header, Cache-Control: no-cache, and the
+# contradictory pair Connection: close + Keep-Alive. One alert per second per
+# source bounds the alert rate; the no-threshold condition level is measured
+# separately in validation, not used as the default.
+alert http any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL HTTP flood GET root query with close and Keep-Alive"; flow:established,to_server; http.method; content:"GET"; http.uri; content:"/?"; startswith; http.header_names; content:"|0d 0a|Keep-Alive|0d 0a|"; nocase; content:"|0d 0a|Accept-Charset|0d 0a|"; nocase; content:!"|0d 0a|Accept|0d 0a|"; nocase; http.header; content:"Connection|3a| close"; nocase; content:"Cache-Control|3a| no-cache"; nocase; threshold:type limit, track by_src, count 1, seconds 1; classtype:attempted-dos; sid:9001003; rev:1;)
+
+# GoldenEye-style HTTP flood: GET / with a random query string and Keep-Alive
+# + Cache-Control headers, no Accept / Accept-Language header, and no
+# Content-Type requirement (GoldenEye randomises headers). One alert per
+# second per source bounds the alert volume.
+alert http any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL HTTP flood GET root query with no Accept header"; flow:established,to_server; http.method; content:"GET"; http.uri; content:"/?"; startswith; http.header_names; content:"|0d 0a|Keep-Alive|0d 0a|"; nocase; content:"|0d 0a|Cache-Control|0d 0a|"; nocase; content:!"|0d 0a|Accept|0d 0a|"; nocase; content:!"|0d 0a|Accept-Language|0d 0a|"; nocase; http.header; content:"Connection|3a| keep-alive"; nocase; threshold:type limit, track by_src, count 1, seconds 1; classtype:attempted-dos; sid:9001004; rev:1;)
+
+# Generic web login brute force: repeated POST requests whose form body
+# carries username= and password=. Threshold semantics: `type threshold`
+# alerts once for every fifth matching request per source within the rolling
+# 60-second window (approximately one alert per 5 matches, not once per
+# window); suppressed matches still count at the rule-condition level.
+alert http any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL Repeated HTTP login form POST (credential brute force)"; flow:established,to_server; http.method; content:"POST"; http.request_body; content:"username="; nocase; content:"password="; nocase; threshold:type threshold, track by_src, count 5, seconds 60; classtype:attempted-admin; sid:9001005; rev:1;)
+
+# XSS: a script tag in the request URI. Suricata normalises the http.uri
+# detection buffer, so this also catches percent-encoded payloads (e.g.
+# %3Cscript...%2Fscript%3E). Overlaps ET 2009714 under narrowed HOME_NET when
+# the closing tag is present; matching the opening tag adds coverage for
+# payloads without a literal closing tag. Five alerts per second per source
+# cap duplicate bursts while keeping distinct-flow coverage.
+alert http any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL Script tag in HTTP URI (XSS attempt)"; flow:established,to_server; http.uri; content:"<script"; nocase; threshold:type limit, track by_src, count 5, seconds 1; classtype:web-application-attack; sid:9001006; rev:2;)
+
+# SQL injection: only URL-normalized `'` (|27|) + UNION SELECT and `'` +
+# `+and+` + `=` forms are covered. Other encodings/operators are intentionally
+# out of scope for this optional local rule set.
+alert http any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL SQL injection UNION SELECT in HTTP URI"; flow:established,to_server; http.uri; content:"|27|"; content:"union"; nocase; content:"select"; nocase; classtype:web-application-attack; sid:9001007; rev:1;)
+
+alert http any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL SQL injection boolean expression in HTTP URI"; flow:established,to_server; http.uri; content:"|27|"; content:"+and+"; nocase; content:"="; classtype:web-application-attack; sid:9001008; rev:1;)
+
+# Ares-2017/CICIDS-sample-style botnet HTTP C2 fingerprints: Python-requests
+# UA used with /api/pop?botid=..., /api/upload (multipart botid) and
+# /api/report (output=). These are family/sample-style fingerprints, not a
+# generic botnet detector; enabling them in production can alert on ordinary
+# Python API clients using similar paths/UA. No fixed C2 IP/Host is matched.
+alert http $HOME_NET any -> any any (msg:"SENTINEL LOCAL Ares-style botnet poll beacon (python-requests UA)"; flow:established,to_server; http.method; content:"GET"; http.uri; content:"/api/pop"; nocase; content:"botid="; nocase; http.user_agent; content:"python-requests"; nocase; threshold:type limit, track by_src, count 1, seconds 5; classtype:trojan-activity; sid:9001009; rev:1;)
+
+alert http $HOME_NET any -> any any (msg:"SENTINEL LOCAL Ares-style botnet upload exfiltration (python-requests UA)"; flow:established,to_server; http.method; content:"POST"; http.uri; content:"/api/upload"; nocase; http.request_body; content:"botid"; nocase; http.user_agent; content:"python-requests"; nocase; threshold:type limit, track by_src, count 1, seconds 5; classtype:trojan-activity; sid:9001010; rev:1;)
+
+alert http $HOME_NET any -> any any (msg:"SENTINEL LOCAL Ares-style botnet command output report (python-requests UA)"; flow:established,to_server; http.method; content:"POST"; http.uri; content:"/api/report"; nocase; http.request_body; content:"output="; nocase; http.user_agent; content:"python-requests"; nocase; threshold:type limit, track by_src, count 1, seconds 5; classtype:trojan-activity; sid:9001011; rev:1;)
+
+# SSH brute force with the Paramiko Python SSH client. Paramiko is common in
+# automation, so cap at one alert per source per second (limit semantics:
+# alert up to one matching banner per 1-second interval) instead of alerting on
+# every banner; this keeps alert volume bounded while recovering more flows.
+alert ssh any any -> any 22 (msg:"SENTINEL LOCAL Paramiko SSH client frequent connections (brute force)"; flow:established,to_server; content:"SSH-2.0-paramiko"; nocase; threshold:type limit, track by_src, count 1, seconds 1; classtype:attempted-admin; sid:9001012; rev:2;)
+
+# DDoS tool: terse 20-byte HTTP/1.0 request with three CRLF terminators. The
+# payload is the same as ET 2019348 but the scope is broadened to any source
+# hitting $HTTP_SERVERS so it works under the default HOME_NET as well as a
+# narrowed HOME_NET. A 1-per-2s per-destination limit prevents a flood from
+# generating unbounded alerts at the cost of alert-level recall.
+alert tcp any any -> $HTTP_SERVERS any (msg:"SENTINEL LOCAL Terse HTTP/1.0 GET flood (DDoS tool)"; flow:established,to_server; dsize:20; content:"GET / HTTP/1.0|0d 0a 0d 0a 0d 0a|"; threshold:type limit, track by_dst, count 1, seconds 2; classtype:attempted-dos; sid:9001013; rev:1;)
+
+# FTP-Patator-style failed login responses: server port 21 sends a small 530
+# response matching the ET 2002383 pattern ("530 Login/User/Failed/Not").
+# Scope starts at $HOME_NET 21 -> any so both default and narrowed HOME_NET
+# work; in the response direction the server is the source, so `track by_dst`
+# follows the attacking client (same semantics as ET 2002383). With
+# `type threshold, count 5, seconds 300`, one alert is emitted per five
+# matching failure responses per client within the 5-minute window (matching
+# ET 2002383's alert rate per destination). Overlaps ET 2002383 when HOME_NET
+# is narrowed; in the default HOME_NET ET 2002383 does not match.
+alert tcp $HOME_NET 21 -> any any (msg:"SENTINEL LOCAL FTP 530 login failure response (brute force indicator)"; flow:established,to_client; dsize:<100; content:"530 "; depth:4; pcre:"/530\s+(?:Login|User|Failed|Not)/smi"; threshold:type threshold, track by_dst, count 5, seconds 300; classtype:unsuccessful-user; sid:9001014; rev:1;)

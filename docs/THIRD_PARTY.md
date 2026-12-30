@@ -91,7 +91,7 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
 | abuse.ch URLhaus（`abuse.ch/urlhaus`，<https://urlhaus.abuse.ch/>） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21 更新；**不是 CC0-1.0**）：§3 为公平使用/非商业原则，§4.1 规定商业或营利使用可能需要付费订阅（由 Spamhaus 管理）；社区主机导出（urlhaus-api）有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分下载） | 运行时通过 v2 URL 路径 Auth-Key 下载（URL 模板 `{auth_key}`）；仓库不包含规则内容。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与许可摘要；真实上游来源与许可见本页。后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；需注明来源（abuse.ch/Spamhaus 署名；具体署名文案与商业使用是否需 Spamhaus 付费订阅待法务确认），未经许可不得用数据训练 AI 模型；商业部署按 abuse.ch 条款自行确认订阅要求。 |
 | abuse.ch Feodo Tracker（`abuse.ch/feodotracker`，历史/自定义源，**默认不启用**；<https://feodotracker.abuse.ch/>） | 历史许可注记 CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>）；**当前适用条款待法务确认** | 仓库规则源定义 `rules::source::license_for` 仍映射为 `CC0-1.0`；因数据集为空（CSV 头 2026-03-04 仅 5 条）已从默认列表移除，仅作为自定义源兼容保留（`feodo-csv` 格式解析器保留），仓库不包含规则内容。 |
 | IPsum（`ipsum`，可选示例源，**默认不启用**；<https://github.com/stamparm/ipsum>） | **The Unlicense**（公共领域，<https://unlicense.org/>） | 仅在部署方显式配置 `format = "ip-list"` 并启用后运行时下载（示例 `levels/3.txt`）；仓库不包含规则内容。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与许可摘要；真实上游来源与许可见本页。后端 `license_for` 映射为 `Unlicense`，ClickHouse `rule_sources.license = "Unlicense"`；含大量扫描器，噪声偏高。 |
-| 本地自定义规则（`local`） | 由部署方自行确定 | 放在 `rules.overrides_dir` 的 `*.rules`；仓库只含占位 `deploy/suricata/rules/sentinel.rules`（Apache-2.0）。 |
+| 本地自定义规则（`local`） | 由部署方自行确定；仓库内可选本地规则文件按 Apache-2.0 提供 | 放在 `rules.overrides_dir` 的 `*.rules`；仓库含占位 `deploy/suricata/rules/sentinel.rules` 和可选评估规则 `deploy/rules/local/sentinel-local.rules`（SID 9001001–9001014，Apache-2.0）。可选规则文件仅在源码仓库，不随安装包/发布包分发、不被默认安装；内容含 HTTP/FTP/SSH/Web 工具或 Ares-2017/CICIDS 样本风格指纹（如 `/api/pop`、`/api/upload`、`/api/report` + `python-requests` UA），启用后由部署方自行评估误报与许可责任。 |
 | Suricata（外部进程） | GPLv2+（<https://suricata.io/>） | Sentinel 不链接也不内嵌 Suricata，通过 EVE socket / command socket 与其交互；仓库不含 Suricata 源码或二进制。若交付介质同时打包 Suricata，需按 GPLv2 附带许可证与源码获取方式（PLAN.md §15 风险表；随发行形态附带时的 GPLv2+ 分发义务待法务确认）。`deploy/suricata/*.yaml.tmpl` 与 `deploy/systemd/*` 为 Sentinel 配置模板，随 Sentinel 以 Apache-2.0 发布。 |
 | ClickHouse 服务端（独立服务，外部部署） | Apache-2.0（<https://github.com/ClickHouse/ClickHouse>） | Sentinel 通过 HTTP 接口连接外部 ClickHouse，不链接也不内嵌其代码；仓库不包含 ClickHouse 源码或二进制。若以镜像/二进制形式随发行介质附带，其分发声明与附带义务待法务确认。 |
 | Debian `trixie-slim` 基础镜像（可选 Docker 镜像） | 许可/归属待法务确认（镜像内各组件的许可与署名义务需按最终镜像逐项核对） | `packaging/Dockerfile` 的 builder 与最终阶段均使用 digest 固定的 `debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0`；仅用于可选的 Sentinel 容器镜像构建，主交付路径仍为 systemd + `scripts/install.sh`。镜像随交付介质分发时的许可/署名/源码提供义务待法务确认。 |
@@ -158,6 +158,10 @@ Sentinel 的处理：
 6. 若随交付介质附带 ClickHouse 服务端镜像/二进制或基于 `debian:trixie-slim`
    的 Sentinel 容器镜像：对应许可/归属声明与分发义务说明，具体声明待法务确认。
 
+> `deploy/rules/local/sentinel-local.rules` 是可选评估用本地规则，仅存在于源码
+> 仓库，不随安装包/发布包分发；若部署方自行复制到目标机，其许可与误报责任由
+> 部署方确定（仓库内文件按 Apache-2.0 提供）。
+
 ## 7. 已核对记录
 
 - 2026-12-16：核对 `Cargo.toml`（`license = "Apache-2.0"`）、
@@ -200,3 +204,9 @@ Sentinel 的处理：
   附带时的 GPLv2+ 分发义务；ThreatFox/URLhaus（abuse.ch Terms of Use §4.1）
   商业使用是否需 Spamhaus 付费订阅与署名文案；历史 `abuse.ch/feodotracker`
   源的当前适用条款。
+- 2026-12-29：新增可选本地评估规则文件 `deploy/rules/local/sentinel-local.rules`
+  （SID `9001001-9001014`，Apache-2.0），仅存在于源码仓库，不随安装包/发布包
+  分发、不被默认安装；内容含 HTTP/FTP/SSH/Web 工具或 Ares-2017/CICIDS 样本风格
+  指纹，部署方复制到 `rules.overrides_dir` 后自行承担许可与误报评估责任。同步
+  `deploy/rules/LICENSES.md` 与 `deploy/rules/README.md`；固定快照中
+  `sslbl-cert` 实际 SID 区间为 `903200000-903210956`，本地规则段避开该区间。
