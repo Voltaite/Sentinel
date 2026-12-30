@@ -5,6 +5,7 @@
 //! demand. The one test that talks to a real server is marked `#[ignore]`.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -185,6 +186,37 @@ fn fixture_rows(file: &str) -> Vec<TableRow> {
 
 fn alert_rows() -> Vec<TableRow> {
     fixture_rows("alert.jsonl")
+}
+
+fn custom_alert_row(
+    alert_id: u64,
+    src_ip: IpAddr,
+    direction: Option<&str>,
+    raw_override: Option<&str>,
+) -> AlertRow {
+    let Some(TableRow::Alert(row)) = alert_rows().into_iter().next() else {
+        panic!("fixture must contain an alert");
+    };
+    let mut row = *row;
+    row.alert_id = alert_id;
+    row.src_ip = crate::ingest::ip_bytes(Some(src_ip));
+    if let Some(raw) = raw_override {
+        row.raw = raw.to_owned();
+    } else {
+        let mut value: serde_json::Value = serde_json::from_str(&row.raw).unwrap();
+        match direction {
+            Some(direction) => {
+                value["direction"] = serde_json::Value::String(direction.to_owned());
+            }
+            None => {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("direction");
+                }
+            }
+        }
+        row.raw = value.to_string();
+    }
+    row
 }
 
 fn flow_rows() -> Vec<TableRow> {
@@ -653,4 +685,278 @@ async fn replay_dedupe_skips_an_alert_that_is_already_stored() {
         .await
         .unwrap();
     assert_eq!(count, 1, "replay must not duplicate an existing alert");
+}
+
+#[tokio::test]
+async fn self_generated_alerts_are_dropped_before_insert_and_forward() {
+    let dir = temp_dir("self-filter-live");
+    let sink = Arc::new(FakeSink::default());
+    let telemetry = Arc::new(Telemetry::new(16));
+    let forwarder = Arc::new(RecordingForwarder::default());
+    let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let external = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    let filter = SelfAlertFilter::from_ips([local]);
+    let mut writer = Writer::new(&config(dir.clone()), sink.clone(), telemetry)
+        .with_alert_forwarder(Some(forwarder.clone()))
+        .with_self_alert_filter(filter);
+    writer.flush_interval = Duration::from_millis(20);
+
+    let (tx, stop_tx, handle) = spawn_writer(writer, 16);
+    let mut behavior = custom_alert_row(
+        2,
+        local,
+        None,
+        Some(r#"{"event_type":"behavior","behavior":{"model":"beacon"}}"#),
+    );
+    // Behavior rows carry rule_direction=to_server even though their raw EVE
+    // line has no `direction`; the filter must use the raw direction, not this
+    // synthetic column.
+    behavior.rule_direction = "to_server".to_owned();
+    let rows = [
+        TableRow::Alert(Box::new(custom_alert_row(
+            1,
+            local,
+            Some("to_client"),
+            None,
+        ))),
+        TableRow::Alert(Box::new(behavior)),
+        TableRow::Alert(Box::new(custom_alert_row(
+            3,
+            local,
+            Some("to_server"),
+            None,
+        ))),
+        TableRow::Alert(Box::new(custom_alert_row(
+            4,
+            external,
+            Some("to_client"),
+            None,
+        ))),
+    ];
+    for row in rows {
+        tx.send(row).await.unwrap();
+    }
+    wait_until(
+        || forwarder.ids().len() == 2,
+        "two non-self alerts forwarded",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut stored = sink.alert_ids();
+    stored.sort_unstable();
+    let mut forwarded = forwarder.ids();
+    forwarded.sort_unstable();
+    assert_eq!(stored, vec![3, 4], "only local to_server and external kept");
+    assert_eq!(
+        forwarded,
+        vec![3, 4],
+        "filtered alerts must not be forwarded"
+    );
+    assert_eq!(sink.row_count(), 2);
+
+    stop(tx, stop_tx, handle).await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn spool_replay_drops_self_generated_alerts() {
+    let dir = temp_dir("self-filter-spool");
+    let sink = Arc::new(FakeSink::default());
+    let telemetry = Arc::new(Telemetry::new(16));
+    let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let external = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    let filter = SelfAlertFilter::from_ips([local]);
+    let mut writer =
+        Writer::new(&config(dir.clone()), sink.clone(), telemetry).with_self_alert_filter(filter);
+    fast_retries(&mut writer);
+
+    let rows = vec![
+        TableRow::Alert(Box::new(custom_alert_row(
+            11,
+            local,
+            Some("to_client"),
+            None,
+        ))),
+        TableRow::Alert(Box::new(custom_alert_row(
+            12,
+            external,
+            Some("to_client"),
+            None,
+        ))),
+        TableRow::Alert(Box::new(custom_alert_row(
+            13,
+            local,
+            Some("to_server"),
+            None,
+        ))),
+        TableRow::Alert(Box::new(custom_alert_row(
+            14,
+            local,
+            None,
+            Some(r#"{"event_type":"anomaly","anomaly":{"type":"applayer"}}"#),
+        ))),
+    ];
+    writer.spool.write_batch(&rows).unwrap();
+
+    let (_tx, mut rx) = mpsc::channel(1);
+    assert!(writer.replay_spool(&mut rx).await);
+    let mut ids = sink.alert_ids();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![12, 13],
+        "spool replay drops local non-to_server alerts"
+    );
+    assert!(
+        !dir.read_dir().unwrap().any(|entry| entry
+            .ok()
+            .map(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
+            .unwrap_or(false)),
+        "replayed spool file must be drained"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn self_generated_alerts_never_enter_the_spool() {
+    let dir = temp_dir("self-filter-spool-write");
+    let sink = Arc::new(FakeSink::default());
+    let telemetry = Arc::new(Telemetry::new(16));
+    let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let external = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    let filter = SelfAlertFilter::from_ips([local]);
+    let mut writer =
+        Writer::new(&config(dir.clone()), sink, telemetry).with_self_alert_filter(filter);
+    // Simulate an unhealthy sink: persist() must go straight to try_spool.
+    writer.healthy = false;
+
+    let mut buffers = Buffers::from_rows(vec![
+        TableRow::Alert(Box::new(custom_alert_row(
+            21,
+            local,
+            Some("to_client"),
+            None,
+        ))),
+        TableRow::Alert(Box::new(custom_alert_row(
+            22,
+            external,
+            Some("to_client"),
+            None,
+        ))),
+        TableRow::Alert(Box::new(custom_alert_row(
+            23,
+            local,
+            Some("to_server"),
+            None,
+        ))),
+    ]);
+    writer.persist(&mut buffers).await;
+    assert!(buffers.is_empty(), "spooled rows are drained from memory");
+
+    let files = writer.spool.list().unwrap();
+    assert_eq!(files.len(), 1, "external/to_server alerts are spooled");
+    let (_, entries) = writer.spool.read(&files[0]).unwrap();
+    let (spooled, errors) = crate::spool::rows_from_entries(&entries, "s");
+    assert_eq!(errors, 0);
+    let mut ids: Vec<u64> = spooled
+        .iter()
+        .filter_map(|row| match row {
+            TableRow::Alert(alert) => Some(alert.alert_id),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![22, 23],
+        "local to_client must not enter the spool; external and to_server kept"
+    );
+
+    // Shutdown/finalize uses the same filtered spool path.
+    let mut tail = Buffers::from_rows(vec![TableRow::Alert(Box::new(custom_alert_row(
+        24,
+        local,
+        Some("to_client"),
+        None,
+    )))]);
+    writer.finalize(&mut tail).await;
+    assert!(tail.is_empty());
+    assert_eq!(
+        writer.spool.list().unwrap().len(),
+        1,
+        "a self-only shutdown tail must not create a spool file"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_v1_raw_spool_replay_drops_self_generated_alerts() {
+    let dir = temp_dir("self-filter-spool-v1");
+    let sink = Arc::new(FakeSink::default());
+    let telemetry = Arc::new(Telemetry::new(16));
+    let cfg = config(dir.clone());
+    let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    let external = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+
+    let fixture = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/eve/alert.jsonl"),
+    )
+    .unwrap();
+    let base: serde_json::Value = serde_json::from_str(fixture.lines().next().unwrap()).unwrap();
+    let line_for = |src: IpAddr, direction: &str, flow_id: u64| {
+        let mut value = base.clone();
+        value["src_ip"] = serde_json::json!(src.to_string());
+        value["direction"] = serde_json::json!(direction);
+        // Distinct flow ids keep alert_id unique so dedupe does not collapse
+        // the two rows before the self-alert filter runs.
+        value["flow_id"] = serde_json::json!(flow_id);
+        value.to_string()
+    };
+    let local_line = serde_json::to_string(&line_for(local, "to_client", 900_000_001)).unwrap();
+    let external_line =
+        serde_json::to_string(&line_for(external, "to_client", 900_000_002)).unwrap();
+    let v1_path = dir.join("spool-legacy-v1.jsonl");
+    std::fs::write(
+        &v1_path,
+        format!(
+            "{{\"format\":\"{}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"note\":\"\"}}\n\
+             {{\"table\":\"alerts\",\"line\":{local_line}}}\n\
+             {{\"table\":\"alerts\",\"line\":{external_line}}}\n",
+            crate::spool::SPOOL_FORMAT_V1
+        ),
+    )
+    .unwrap();
+
+    // Compute the external row's alert id with the same v1 re-parse path the
+    // writer uses, so the assertion proves which row survived the filter.
+    let spool = Spool::new(dir.clone(), SpoolLimits::default());
+    let (_, entries) = spool.read(&v1_path).unwrap();
+    let (rows, errors) = crate::spool::rows_from_entries(&entries, &cfg.sensor.id);
+    assert_eq!(errors, 0);
+    let external_src = crate::ingest::ip_bytes(Some(external));
+    let external_id = rows
+        .iter()
+        .find_map(|row| match row {
+            TableRow::Alert(alert) if alert.src_ip == external_src => Some(alert.alert_id),
+            _ => None,
+        })
+        .expect("external v1 alert id");
+
+    let mut writer = Writer::new(&cfg, sink.clone(), telemetry)
+        .with_self_alert_filter(SelfAlertFilter::from_ips([local]));
+    let (_tx, mut rx) = mpsc::channel(1);
+    assert!(writer.replay_spool(&mut rx).await);
+    assert_eq!(
+        sink.alert_ids(),
+        vec![external_id],
+        "v1 raw replay drops local non-to_server alerts"
+    );
+    assert!(
+        writer.spool.list().unwrap().is_empty(),
+        "replayed v1 spool file must be drained"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

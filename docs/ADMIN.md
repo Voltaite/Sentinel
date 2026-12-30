@@ -500,6 +500,17 @@ sudo sentinel --config /etc/sentinel/sentinel.toml capture render
 `match_value`/时间窗行会被安全跳过，不会阻止服务启动；被抑制的告警不入 syslog
 队列也不计 `syslog_dropped`。
 
+**另有内置不可配置的自身告警过滤**（`crates/sentinel/src/self_alerts.rs`）：
+在 consumer、ClickHouse writer（含 behavior/spool replay）与 `sentinel pcap replay`
+的 Sink 中，源 IP 为本机接口地址（启动时由 `getifaddrs` 枚举，含 loopback/链路本地，
+并加入 `server.bind` 的明确单播 IP；枚举失败时 warn 并回退 loopback + bind IP）且
+EVE `direction` 不为显式 `to_server` 的告警会在入库/转发/告警指标计数前丢弃
+（`events_total`/`eve_events` 仍按解析事件计入）；方向字段缺失的本机源协议异常/行为
+告警也丢弃。本机主动外连 `to_server` 告警与所有外部源（含发往
+本机的入站攻击）保留。该规则无配置键/环境变量/API/UI，过滤后的告警不写 ClickHouse、
+不入 syslog、不计告警指标；历史已入库告警不删除；与上面的 SQLite `suppressions`
+相互独立，`suppressions` 仍只影响 syslog。
+
 - **匹配类型（9 种）**：原有 `category`、`tag`、`mitre_tactic`、`signature` 行为
   不变；新增 `src_ip`/`dst_ip`（匹配告警源/目标 IP，IPv4-mapped IPv6 折叠为
   IPv4、IPv6 压缩小写）；`cidr`（告警源 IP **或**目标 IP 落入网段即命中，主机位
@@ -1400,12 +1411,14 @@ ignore_events = [
 Replay 行为差异：
 
 - `sentinel pcap replay`（EVE / Suricata 模式）把 anomaly 事件按同一映射写入
-  `alerts`，但不套实时 `[anomaly]` 开关/默认忽略列表/去重/限速，保留输入中的全部
-  anomaly；`--mode suricata` 使用的内嵌配置
+  `alerts`，但不套实时 `[anomaly]` 开关/默认忽略列表/去重/限速；CLI Sink 仍应用
+  内置自身告警过滤（见 §2.5），输入中的 anomaly 除本机源且非 `to_server` 被过滤
+  丢弃外均保留。`--mode suricata` 使用的内嵌配置
   `crates/sentinel/assets/replay.yaml` 仍显式开启 `anomaly` 的 `decode`/
   `stream`/`applayer` 三类（与在线模板一致），EVE 与 Suricata 两种模式都会入库
-  anomaly。摘要行新增 `anomaly=<n>` 字段，`skipped` 只统计 `stats` 与 `unknown`
-  （anomaly 不再计入 `skipped`；`alerts=` 仍只计 `alert` 事件数）；`--dry-run` 同样
+  未被内置自身告警过滤丢弃的 anomaly。摘要行新增 `anomaly=<n>` 字段，`skipped` 只
+  统计 `stats` 与 `unknown`（anomaly 不再计入 `skipped`；`alerts=` 仍只计 `alert`
+  事件数）；`--dry-run` 同样
   统计 anomaly。`scripts/replay-smoke.sh` 增加 `fixtures/eve/anomaly.jsonl` 与
   `fixtures/eve/anomaly-suricata8.jsonl` 的 dry-run 断言；`scripts/ci.sh` 的
   ClickHouse 阶段纳入 `cargo test -p sentinel --test protocol_anomaly -- --ignored`。

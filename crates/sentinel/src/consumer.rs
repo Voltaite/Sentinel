@@ -35,6 +35,16 @@
 //! retried. A background refresh loop re-reads the SQLite tables and the GeoIP
 //! directory, so an operator's edit reaches a running sensor without a restart.
 //!
+//! Alerts whose source is a local interface address are filtered by the
+//! built-in, non-configurable [`crate::self_alerts`] predicate before enrichment,
+//! mapping, alert-metric accounting, or queueing. An explicit
+//! `direction = to_server` from a local source is kept (host-initiated outbound
+//! traffic), while local-source `to_client` and direction-less events
+//! (including anomalies) are dropped. External sources, including inbound
+//! attacks against the local host, pass through unchanged. Parsed-event
+//! counters (`events_total`/`eve_events`) still include filtered events; only
+//! alert metrics (`alerts_total`/`anomaly_alerts_total`) exclude them.
+//!
 //! `anomaly` events are mapped to `protocol_anomaly` alerts through
 //! [`crate::anomaly::alert_row`] after passing [`crate::anomaly::AnomalyGate`]
 //! (`[anomaly]` switches, ignore list, dedupe window and per-minute cap). The
@@ -60,6 +70,7 @@ use crate::anomaly::{AnomalyDecision, AnomalyGate};
 use crate::config::Config;
 use crate::enrich::{self, Enricher, GeoIpStore};
 use crate::ingest::{self, TableRow};
+use crate::self_alerts::{SelfAlertFilter, raw_direction};
 use crate::telemetry::{CaptureCounters, Telemetry};
 
 /// Delay between attempts to bind or rebind the EVE socket.
@@ -90,6 +101,8 @@ pub async fn run(
     // Kept outside the accept loop so dedupe/rate state survives Suricata
     // reconnects.
     let mut anomaly_gate = AnomalyGate::from_config(&config.anomaly);
+    // Built-in, non-configurable filter for alerts caused by local interfaces.
+    let self_alerts = SelfAlertFilter::from_config(&config);
     // Only a process that actually bound the socket may unlink it on exit.
     // Without this, a second Sentinel that failed to bind could delete the
     // live instance's socket when it stops.
@@ -231,6 +244,9 @@ pub async fn run(
                         }
                     };
 
+                    // Parsed events count before the self-alert filter:
+                    // events_total/eve_events still include filtered events,
+                    // while alerts_total/anomaly_alerts_total exclude them.
                     telemetry.record_event();
                     events_since_stats += 1;
 
@@ -263,6 +279,20 @@ pub async fn run(
                     }
 
                     if let Event::Anomaly(anomaly) = &event {
+                        // Parse an explicit direction from the raw anomaly line
+                        // (missing -> None), matching the AlertRow predicate. A
+                        // local source without `to_server` is dropped before
+                        // the gate, without consuming gate quota or incrementing
+                        // alert metrics (`events_total` still counts the parsed
+                        // event).
+                        if self_alerts.is_local_source(anomaly.common.src_ip)
+                            && self_alerts.is_self_generated(
+                                anomaly.common.src_ip,
+                                raw_direction(event.raw()).as_deref(),
+                            )
+                        {
+                            continue;
+                        }
                         match anomaly_gate.check(&config.sensor.id, anomaly, Instant::now()) {
                             AnomalyDecision::Admit => {
                                 let enrichment = enricher
@@ -285,6 +315,19 @@ pub async fn run(
                                 telemetry.record_anomaly_rate_limited();
                             }
                         }
+                        continue;
+                    }
+
+                    // Built-in self-alert filtering happens before enrichment,
+                    // mapping, alert-metric accounting, queueing, and forwarding.
+                    // Only an explicit `to_server` direction from a local source
+                    // is kept; external sources and inbound attacks are untouched.
+                    // Parsed-event counters (events_total/eve_events) still
+                    // include filtered events.
+                    if let Event::Alert(alert) = &event
+                        && self_alerts
+                            .is_self_generated(alert.common.src_ip, alert.direction.as_deref())
+                    {
                         continue;
                     }
 

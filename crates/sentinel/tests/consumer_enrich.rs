@@ -308,3 +308,194 @@ async fn the_consumer_reconnects_after_the_eve_connection_closes() {
     drop(second);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn alert_line_for(src_ip: &str, dest_ip: Option<&str>, direction: Option<&str>) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(&fixture_alert_line()).unwrap();
+    value["src_ip"] = serde_json::json!(src_ip);
+    if let Some(dest_ip) = dest_ip {
+        value["dest_ip"] = serde_json::json!(dest_ip);
+    }
+    match direction {
+        Some(direction) => {
+            value["direction"] = serde_json::json!(direction);
+        }
+        None => {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("direction");
+            }
+        }
+    }
+    timestamp_now(&value.to_string())
+}
+
+fn anomaly_line_for(
+    src_ip: &str,
+    dest_ip: Option<&str>,
+    direction: Option<&str>,
+    flow_id: u64,
+) -> String {
+    let mut value: serde_json::Value =
+        serde_json::from_str(&fixture_line("anomaly.jsonl")).unwrap();
+    value["src_ip"] = serde_json::json!(src_ip);
+    value["flow_id"] = serde_json::json!(flow_id);
+    if let Some(dest_ip) = dest_ip {
+        value["dest_ip"] = serde_json::json!(dest_ip);
+    }
+    match direction {
+        Some(direction) => {
+            value["direction"] = serde_json::json!(direction);
+        }
+        None => {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("direction");
+            }
+        }
+    }
+    timestamp_now(&value.to_string())
+}
+
+#[tokio::test]
+async fn the_consumer_drops_self_generated_alerts_and_anomalies_before_queueing() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let dir = temp_dir("self-filter");
+    let mut config = config(&dir);
+    // Let the fixture applayer anomaly pass the gate so the external anomaly
+    // can prove that external sources are still queued.
+    config.anomaly.ignore_events.clear();
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    drop(store);
+
+    let (sender, mut receiver) = mpsc::channel(16);
+    let telemetry = Arc::new(Telemetry::new(16));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let geoip = sentinel::enrich::GeoIpStore::load(None, &config.geoip).await;
+    let consumer = tokio::spawn(consumer::run(
+        Arc::new(config.clone()),
+        sender,
+        Arc::clone(&telemetry),
+        geoip,
+        stop_rx,
+    ));
+    wait_for_socket(&config.suricata.eve_socket).await;
+
+    let mut stream = connect_with_retry(&config.suricata.eve_socket).await;
+    wait_for_eve_connected(&telemetry, true).await;
+    let lines = [
+        // Local source, response direction: drop.
+        alert_line_for("127.0.0.1", None, Some("to_client")),
+        // Local source anomaly (no direction): drop before the gate.
+        anomaly_line_for("127.0.0.1", None, None, 7_000_000_001),
+        // Local source anomaly with explicit outbound direction: keep.
+        anomaly_line_for("127.0.0.1", None, Some("to_server"), 7_000_000_002),
+        // External source anomaly: keep.
+        anomaly_line_for("192.0.2.66", Some("127.0.0.1"), None, 7_000_000_003),
+        // Local source, explicit outbound direction: keep.
+        alert_line_for("127.0.0.1", None, Some("to_server")),
+        // External source, response direction: keep.
+        alert_line_for("192.0.2.10", Some("127.0.0.1"), Some("to_client")),
+        // Inbound alert to the local host from an external source: keep.
+        alert_line_for("192.0.2.20", Some("127.0.0.1"), Some("to_client")),
+        // Inbound anomaly to the local host from an external source: keep.
+        anomaly_line_for("192.0.2.21", Some("127.0.0.1"), None, 7_000_000_004),
+    ];
+    for line in lines {
+        stream
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut rows = Vec::new();
+    for _ in 0..6 {
+        let row = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("kept row must be queued")
+            .expect("queue is open");
+        rows.push(row);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        receiver.try_recv().is_err(),
+        "self-generated rows must not be queued"
+    );
+
+    let local_v4 = sentinel::ingest::ip_bytes(Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+    let external_v4 = sentinel::ingest::ip_bytes(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+    let anomaly_v4 = sentinel::ingest::ip_bytes(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 66))));
+    let inbound_alert_v4 =
+        sentinel::ingest::ip_bytes(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20))));
+    let inbound_anomaly_v4 =
+        sentinel::ingest::ip_bytes(Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21))));
+    let mut kinds = Vec::new();
+    for row in rows {
+        let TableRow::Alert(row) = row else {
+            panic!("only alert rows are queued");
+        };
+        kinds.push((row.event_type.clone(), row.src_ip, row.dest_ip));
+    }
+    assert_eq!(kinds.len(), 6);
+    assert!(
+        kinds
+            .iter()
+            .any(|(kind, src, _)| kind == "protocol_anomaly" && *src == anomaly_v4),
+        "external anomaly must be queued: {kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(kind, src, _)| kind == "protocol_anomaly" && *src == local_v4),
+        "local anomaly with explicit to_server must be queued: {kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(kind, src, _)| kind == "network_attack" && *src == local_v4),
+        "local to_server alert must be queued: {kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(kind, src, _)| kind == "network_attack" && *src == external_v4),
+        "external to_client alert must be queued: {kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(kind, src, dest)| kind == "network_attack"
+                && *src == inbound_alert_v4
+                && *dest == local_v4),
+        "inbound alert targeting the local host must be queued: {kinds:?}"
+    );
+    assert!(
+        kinds
+            .iter()
+            .any(|(kind, src, dest)| kind == "protocol_anomaly"
+                && *src == inbound_anomaly_v4
+                && *dest == local_v4),
+        "inbound anomaly targeting the local host must be queued: {kinds:?}"
+    );
+
+    let snapshot = telemetry.snapshot().await;
+    assert_eq!(snapshot.alerts_total, 6, "dropped alerts must not count");
+    assert_eq!(
+        snapshot.anomaly_alerts_total, 3,
+        "only kept anomalies count"
+    );
+    assert_eq!(
+        snapshot.events_total, 8,
+        "parsed-event counter still includes filtered events"
+    );
+
+    let _ = stop_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), consumer)
+        .await
+        .expect("the consumer stops")
+        .expect("the consumer task did not panic");
+    drop(stream);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

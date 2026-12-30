@@ -34,7 +34,7 @@ fastrand = "2" # 每日更新抖动
 futures = "0.3" # P2 预留
 hex = "0.4"
 maxminddb = "0.32" # P2 预留
-nix = { version = "0.32", features = ["fs", "socket", "user"] } # EVE socket 属组与 SO_PEERCRED
+nix = { version = "0.32", features = ["fs", "net", "socket", "user"] } # EVE socket 属组、本机地址枚举与 SO_PEERCRED
 pcap-parser = "0.17" # P2 预留
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [

@@ -2,6 +2,69 @@
 
 ## 未发布
 
+### 内置不可配置的自身告警过滤（2026-12-30，分支 `feat/self-alert-filter`）
+
+**背景**
+
+本机部署的 Suricata 与 Sentinel 共用主机，外置采集会看到 Sentinel 自身服务响应
+（例如 API 响应中携带历史告警 payload/证据文本，或本机 HTTP/SSH 响应产生协议异常），
+这些本机源告警与外部攻击混杂在一起，需要从源码内置过滤，且不允许通过配置关闭或
+调整。
+
+**主要变化**
+
+- 新增 `crates/sentinel/src/self_alerts.rs`（`lib.rs` 声明）：内置不可配置的自身告警
+  过滤。启动时通过 `nix::ifaddrs::getifaddrs` 枚举全部本机接口 IPv4/IPv6（含
+  loopback/链路本地），并加入 `config.server.bind` 的明确单播 IP（忽略 `0.0.0.0`/`::`）；
+  IPv4-mapped IPv6 规范化为 IPv4；枚举失败记 warn 并保留 loopback + bind IP。
+- 判定谓词：`src_ip` 属于本机地址集合且 EVE `direction` 不是显式 `to_server`
+  （大小写/空白稳健）→丢弃；本机源 `to_server`（本机主动外连）保留；外部源（含
+  发往本机的入站攻击）一律保留。方向缺失/空值/非 JSON raw 视为非 `to_server`。
+  提供 `AlertRow` 版本谓词：从 16 字节源地址还原 canonical IP，并从 `raw` JSON 解析
+  顶层 `direction`。
+- 调用点：`consumer.rs` 在 `Event::Alert` 富化/映射/告警指标计数/入队前过滤，在
+  `Event::Anomaly` 从 raw 顶层解析 `direction`（缺失→None）后进入 `AnomalyGate` 前
+  过滤本机源非 `to_server` 事件；解析事件计数 `events_total`/`eve_events` 仍计入被
+  过滤事件，只有 `alerts_total`/`anomaly_alerts_total` 不计。`clickhouse_writer.rs`
+  在 `alerts` 去重后过滤，覆盖 live、behavior 与 spool v1/v2 重放；spool 写入前
+  （`try_spool`，含 ClickHouse 不健康与关机路径）同样过滤，被过滤告警不写
+  ClickHouse、不投递 PCAP 提取、不转发 syslog、不进入 spool；全批被过滤时不调用
+  insert。`AlertRow` 谓词先判本机源再解析 raw，外部源不解析 raw。`replay.rs` 的
+  CLI Sink 用同一谓词过滤 alert 写入；replay 摘要始终按解析事件计数（含被过滤事
+  件），实际写入按过滤后执行。不新增配置键、环境变量、API、UI 或 SQLite/ClickHouse
+  迁移。
+- 依赖：workspace `nix` 增加 `net` feature（使用安全的 `getifaddrs`，不写 unsafe，不
+  新增 crate）。
+- 文档同步：`docs/ARCHITECTURE.md`、`docs/USER.md`、`docs/ADMIN.md`、
+  `docs/KNOWN_ISSUES.md`、`CONTEXT.md` 与本文；明确 SQLite `suppressions` 仍只影响
+  syslog、历史已入库告警不回溯删除。
+
+**测试与验证**
+
+- `self_alerts.rs` 单测：本机 + `to_client`/None 丢弃、本机 + `to_server` 保留、外部源
+  与入站（外部源到本机）保留、IPv4-mapped 16 字节还原、raw `direction` 有/无/非
+  JSON/null/非字符串、外部源非法/超大 raw 不解析、`127.0.0.0/8` loopback 兜底、
+  canonical IPv4/IPv6/loopback、bind 单播/未指定/广播/多播地址、枚举失败
+  fallback（loopback + bind 单播 IP）。
+- `tests/consumer_enrich.rs` 真实 UNIX socket 集成：本机源 `to_client` 告警与本机源
+  无 direction anomaly 不入队且不计告警指标（`events_total` 仍计入）；外部源
+  anomaly、外部源到本机的入站 alert/anomaly、本机源显式 `to_server` alert/anomaly
+  与外部源 `to_client` 告警正常入队。
+- `store/clickhouse_writer/tests.rs`：live 本机 `to_client`/无 direction（behavior，
+  显式 `rule_direction="to_server"`）告警不落库不转发；外部源与本机 `to_server`
+  保留；spool 写入路径（不健康 persist / finalize）、v2 与 v1 raw spool 重放同样
+  过滤，且 spool 文件中不含自身告警。
+- `replay.rs`：Sink 自身告警过滤测试；既有 anomaly/replay 测试不回归。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；`cargo test --workspace` **1203 passed / 0 failed / 62 ignored**（39 个 `test result` 行，含 doc-tests；sentinel lib **908 passed / 3 ignored**）。后续新增 spool v1 raw 回归测试 1 个，定向 `cargo test -p sentinel --lib store::clickhouse_writer` **16 passed / 1 ignored**（未重跑全量）。
+
+**已知限制**
+
+- 历史已入库的自身告警不删除；规则仅对升级后的新告警生效。
+- 本机地址集合在进程启动时计算，运行中接口地址变更需重启服务；源地址为未绑在本机
+  接口上的 NAT/漂移地址时不会被识别为自身；仅依赖 EVE `direction`，缺失方向的
+  本机源告警一律丢弃（包括无方向的本机外连合成事件）；replay 摘要始终按解析事件
+  计数（含被过滤事件），实际写入按过滤后执行。
+
 ### 告警详情 AI 研判：证据上限提升、关联告警证据与时间线摘要（2026-12-30，分支 `feat/alert-ai-context-evidence`）
 
 **背景**
@@ -1426,7 +1489,10 @@ Sentinel 44.160 真实镜像流量启用 #47 `protocol_anomaly` 后，applayer-o
   `anomaly_rate_limited_total`、`anomaly_pressure_dropped_total`；`alerts_total`
   也计入协议异常告警（含压力丢弃）。
 - Replay：`sentinel pcap replay`（EVE/Suricata 模式）把 anomaly 事件写入 `alerts`，
-  不套实时 gate/过滤/去重/限速，保留全部输入 anomaly；`--mode suricata` 使用的
+  不套实时 gate/过滤/去重/限速，保留全部输入 anomaly（2026-12-30 注：
+  `feat/self-alert-filter` 接入内置自身告警过滤后，本机源且非 `to_server` 的 anomaly
+  会在 CLI Sink 写入前丢弃，实际入库为未被过滤的 anomaly；摘要仍按解析事件计数）；
+  `--mode suricata` 使用的
   内嵌配置 `crates/sentinel/assets/replay.yaml` 也显式开启 `anomaly` 的 `decode`/
   `stream`/`applayer` 三类（与在线模板一致）。摘要行新增 `anomaly=<n>`，
   `skipped` 仅统计 `stats` + `unknown`（`alerts=` 仍只计 `alert` 事件）；

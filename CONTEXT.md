@@ -4674,7 +4674,7 @@
 - **配置与设置页**：`[anomaly]` 7 项（全部重启生效）：`enabled=true`、`decode_enabled=true`、`stream_enabled=true`、`applayer_enabled=true`、`ignore_events=[]`（最多 256 项，每项 trim 后 1..=128 字符、禁控制字符；匹配大小写不敏感，原始名或归一化名任一命中）、`dedupe_window_secs=300`（0..86400，0 关闭）、`max_alerts_per_minute=60`（0..100000，0 不限）。`Config::validate` 与 `config check`/`serve`/`PATCH /settings` 共用校验，错误回填 `anomaly_*` 字段；`settings.rs` 将 7 个键全部标记 `needs_restart`（不进 `applied_runtime`）；设置页「协议异常」分组 7 字段（布尔开关 + 文本列表/数字控件，help 均含“修改后需重启 Sentinel 服务”）；`config/sentinel.example.toml` 带注释示例。`SettingsResponse`/`SettingsPatch` 新增 7 个 `anomaly_*` 字段。
 - **降噪/限速与体积**：`AnomalyGate`（`crates/sentinel/src/anomaly.rs`，纯 Rust、注入 `Instant`）在 consumer accept 循环外创建，Suricata 重连保留状态。顺序：总开关 → 类型开关（`unknown` 类型不受三个类型开关过滤）→ `ignore_events` → 固定窗口去重（默认 300s；key 优先非 0 `flow_id`，否则任一五元组字段，否则仅事件身份；身份含 `sensor_id`+作用域+`type`/`event`/`layer`/`app_proto`/`code`；内存表上限 50,000 条，每次检查清理过期、满时淘汰最旧，重启清空）→ 60 秒固定窗口限速（默认 60 条/分钟，0 不限；被限速事件不写去重表；窗口从首条通过开始）。通过后才计入限速并写去重表；被过滤/去重/限速/丢弃只计数不合并。最坏体积估算：60 条/分钟=86,400 条/天，按平均 `raw` ~0.4–0.8KB 约 35–70MB/天未压缩，ClickHouse 压缩后通常数 MB–十余 MB/天，180 天 TTL 最坏约 1–3GB 量级（估算，依赖实际流量；正常小网络经 300s 去重通常远低于上限）；可调低上限、忽略高频事件、关闭 decode/stream。
 - **实时链路与优先级**：consumer 收到 `Event::Anomaly` 后 gate 通过 → `enrich_pair` 富化资产/GeoIP（`rule_source` 强制 `protocol_anomaly`、`rule_direction` 清空）→ `ingest::map_event_with` 映射 `TableRow::Alert` → `submit_anomaly` `try_send`；队列满丢弃并计 `anomaly_pressure_dropped_total`，不阻塞规则告警（规则告警仍阻塞 `await` 不丢）。`alerts_total` 与 `anomaly_alerts_total` 在尝试入队时计数（含随后压力丢弃的）。telemetry/API：`GET /api/v1/sensor`（`IngestStatus`，实现在 `api/system.rs`）`ingest` 块新增 `anomaly_alerts_total`、`anomaly_filtered_total`、`anomaly_deduped_total`、`anomaly_rate_limited_total`、`anomaly_pressure_dropped_total` 五个计数（进程启动后累计）。
-- **Replay**：`sentinel pcap replay`（EVE/Suricata 模式）现把 anomaly 写入 `alerts`，不套实时 `[anomaly]` 开关/ignore/去重/限速，保留输入全部 anomaly；`--mode suricata` 的内嵌配置 `crates/sentinel/assets/replay.yaml` 已显式开启 `anomaly` 的 `decode`/`stream`/`applayer` 三类（与在线模板一致），两种模式都会入库 anomaly。摘要行新增 `anomaly=<n>` 字段，`skipped` 仅含 `stats`+`unknown`（`alerts=` 仍只计 `alert` 事件）；`--dry-run` 同样统计。`scripts/replay-smoke.sh` 增加 `fixtures/eve/anomaly.jsonl` 与 `fixtures/eve/anomaly-suricata8.jsonl` 的 dry-run 断言；`scripts/ci.sh` ClickHouse 阶段纳入 `cargo test -p sentinel --test protocol_anomaly -- --ignored`。
+- **Replay**：`sentinel pcap replay`（EVE/Suricata 模式）现把 anomaly 写入 `alerts`，不套实时 `[anomaly]` 开关/ignore/去重/限速，保留输入全部 anomaly（2026-12-30 内置自身告警过滤接入后例外：本机源且非 `to_server` 的 anomaly 在 CLI Sink 写入前丢弃，实际入库以过滤后为准；摘要按解析事件计数，含被过滤事件）；`--mode suricata` 的内嵌配置 `crates/sentinel/assets/replay.yaml` 已显式开启 `anomaly` 的 `decode`/`stream`/`applayer` 三类（与在线模板一致），两种模式都会入库未被内置自身告警过滤丢弃的 anomaly。摘要行新增 `anomaly=<n>` 字段，`skipped` 仅含 `stats`+`unknown`（`alerts=` 仍只计 `alert` 事件）；`--dry-run` 同样统计。`scripts/replay-smoke.sh` 增加 `fixtures/eve/anomaly.jsonl` 与 `fixtures/eve/anomaly-suricata8.jsonl` 的 dry-run 断言；`scripts/ci.sh` ClickHouse 阶段纳入 `cargo test -p sentinel --test protocol_anomaly -- --ignored`。
 - **前端**：`alerts/format.ts` 的 `EVENT_TYPE_LABELS` 新增 `protocol_anomaly: '协议异常'`（`event_type` 筛选 datalist 自动包含），并新增未指定地址 helper 与端点格式化（`isUnspecifiedAddress`/`formatEndpointPair`/`formatAlertEndpoints`/`formatGroupEndpoints`），用于 `/alerts` 分组行、原始告警行、抽屉头部/基本信息与 Geo 区块（Geo 未指定侧显示「—」+「无可用地理信息」、不渲染 IP 画像链接）；`alerts/group.ts`/`api/client.ts` 保留空 `proto` 组键并显式发送 `proto=`；`rules/format.ts` 的 `sourceDisplayName`/`sourceDescription` 与 `alerts/group.ts` 的 `GROUP_RULE_SOURCE_KEYS` 支持 `protocol_anomaly` →「协议异常检测」；`AlertDrawer.svelte` 通过共享 `needsRawEvidence` 对 `behavior`/`protocol_anomaly` 自动加载 `/raw`，在「基本信息」与「地理信息」间展示「协议异常证据」区块（`alerts/anomaly.ts` 纯函数解析 `raw.anomaly`：异常类型缺失显示「未知」、事件标识缺失显示「—」、触发层级/应用协议/错误码/描述缺失时省略；层级/事件标识/应用协议/描述超过 256 字符截断加「…」，错误码不截断，完整内容在原始告警记录；清洗控制/双向控制与零宽格式字符并移除上游品牌变体；加载中/失败重试/空态；原始记录仍可查看且含 `anomaly` 字段）；`settings/model.ts`/`labels.ts` 新增 `anomaly` 分组与 7 字段中文标签/帮助/`list` 控件（逗号/空格分隔，≤256 项、单项 ≤128 字符、禁控制字符）及 `anomaly_*` 配置键中文名（含索引键如 `anomaly.ignore_events[0]` 解析），并补齐控制字符/空值/条目上限/区间等后端校验错误中文翻译；`SettingsForm.svelte` 支持 `list` 控件。
 - **Suricata 模板发现**：Suricata 8 的 EVE `anomaly` 默认只启用 `applayer`（源码 `ANOMALY_DEFAULTS`），原模板裸 `- anomaly` 收不到 decode/stream 异常。仓库两个模板（`deploy/suricata/suricata-af-packet.yaml.tmpl`、`suricata-af-xdp.yaml.tmpl`）已改为显式 `enabled: yes` + `types: decode/stream/applayer: yes`；`deploy/suricata/README.md` 已更新（现场可在 `anomaly.types` 关闭某类；Sentinel 侧开关在 `[anomaly]`，修改需重启）。本切片未改生产主机配置，部署会话需按模板/`sentinel capture render` 同步并用 `suricata --dump-config` 核对。
 - **数据模型**：无新 ClickHouse 表/列、无新 SQLite 迁移（该切片当时 SQLite 迁移仍到 0009、20 张业务表；现为 0010/21 张，见文末告警 AI 研判）；告警写既有 `alerts` 表；`AnomalyGate` 去重/限速状态只在进程内存，不持久化。`api/system.rs` 的 `IngestStatus` 为新增计数所在结构（对外路径为 `GET /api/v1/sensor`）。
@@ -5140,3 +5140,37 @@
   查询最多 36 次、并发 6 且整阶段共享一个 ClickHouse 操作超时（默认 10s，超时省略
   未完成证据）；时间线失败/`flow_id=0` 省略；64 KiB 是序列化 JSON 上限，转义后上游
   消息可能更大；旧 verdict 需重新研判。完整限制见 `docs/KNOWN_ISSUES.md` §4.15/§4.17。
+
+## 内置自身告警过滤（2026-12-30，分支 `feat/self-alert-filter`）
+
+- **目标与约束**：源码内置不可配置的自身告警过滤（无配置键/环境变量/API/UI/迁移）；
+  本机源且非 `to_server` 的告警不入库/不转发/不计告警指标，保留本机主动外连
+  `to_server` 与所有外部源告警（含发往本机的入站攻击）；历史已入库数据不删除。
+- **实现（`crates/sentinel/src/self_alerts.rs`）**：`SelfAlertFilter::from_config` 在
+  启动时用 `nix::ifaddrs::getifaddrs`（workspace `nix` 增加 `net` feature）枚举全部
+  本机接口 IPv4/IPv6（含 loopback/链路本地），并加入 `server.bind` 的明确单播 IP；
+  枚举失败 warn 并保留 loopback + bind IP；IP 统一 canonical（IPv4-mapped → IPv4）。
+  谓词 `is_self_generated(local_ips, src_ip, direction)`：源在本机集合且 direction
+  非显式 `to_server`（`trim().eq_ignore_ascii_case("to_server")`）→丢弃；`to_client`、
+  None、空值、其它值/非 JSON raw 均丢弃；`AlertRow` 版本从 16 字节源地址还原 canonical
+  IP 并从 `raw` JSON 顶层解析 `direction`。
+- **调用点**：`consumer.rs` 的 `Event::Alert` 在富化/映射/告警指标计数/入队前过滤
+  （解析事件计数 `events_total`/`eve_events` 仍计入）；`Event::Anomaly` 从 raw 顶层
+  解析 `direction`（缺失→None），本机源且非 `to_server` 时于 `AnomalyGate` 前丢弃
+  （不占 gate 配额/告警指标）。`clickhouse_writer.rs` 的 `flush` 在 `dedupe_alerts` 后
+  过滤（覆盖 live、behavior、spool v1/v2 重放；全批过滤时不调用 insert、不写库/不
+  提取 PCAP/不转发 syslog），`try_spool` 在 persist/finalize 写 spool 前也过滤，过滤
+  告警不会进入 spool；`AlertRow` 谓词先判本机源再解析 raw，外部源不解析 raw。
+  `replay.rs` CLI Sink 在写入前过滤 alert 行；replay 摘要始终按解析事件计数（含被
+  过滤事件），实际写入按过滤后执行。SQLite `suppressions` 仍只影响 syslog，二者独立。
+- **测试**：`self_alerts.rs` 覆盖本机 `to_client`/None 丢弃、`to_server` 保留、外部源/
+  入站保留、IPv4-mapped、raw direction 有/无/非 JSON、外部源非法/超大 raw 不解析、
+  `127.0.0.2` loopback 兜底、IPv4/IPv6/loopback、bind 单播/未指定/广播/多播与枚举
+  失败 fallback；`tests/consumer_enrich.rs` 用真实 UNIX socket 验证本机源告警与无
+  direction anomaly 不入队且不计告警指标（`events_total` 仍计入），外部源/入站/本机
+  显式 `to_server`（alert 与 anomaly）保留；writer 测试覆盖 live 过滤（含显式
+  `rule_direction="to_server"` 的无 direction behavior）、spool 写入路径（不健康
+  persist/finalize）与 spool 重放过滤/不转发；`replay.rs` 测试 Sink 过滤。
+- **已知限制**：本机地址在进程启动时快照，接口变更需重启；NAT/漂移源地址不识别；
+  仅依赖 `direction`，缺失方向的本机源告警一律丢弃；历史行不回溯清理；replay 摘要
+  含被过滤事件，实际写入已过滤。
