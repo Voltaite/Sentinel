@@ -6,6 +6,12 @@
 
 **主要变化**
 
+- 攻击流向端口一致性（2026-12-30，分支 `fix/alert-flow-port`）：威胁来源与受害目标
+  统一为内联 `IP:端口`（源端新增 `alert-flow-src-port`，与 `alert-flow-dst-port` 同
+  样式 `text-[13px] font-medium text-ink-2`；端口缺失/为 0 只显示 IP 不带冒号，未指定
+  地址仍显示 `—`）；`flowRailView` 新增 `sourcePort`，`sourceMeta` 去掉「端口 N」只
+  保留 `国家 · AS`。同步 `flow.test.ts`、抽屉源码断言、`alert-payload-flow-timeline`
+  与 `alert-detail-layout` E2E、`DESIGN_SCIFI.md` / `CONTEXT.md` / `USER.md`。
 - 头部：`AlertDrawerHeader` 中以 `AlertFlowRail.svelte` 替换旧五元组一行文本 + 6px 比例条。
   流向轨三栏（威胁来源 → 事件类型 → 受害目标）使用总览 Sankey 同一套
   `--color-sankey-source/event/target/group` 语义 token（浅/深主题分别对齐

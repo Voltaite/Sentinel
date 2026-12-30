@@ -133,7 +133,8 @@ describe('flow rail presentation', () => {
 			})
 		);
 		expect(view.sourceIp).toBe('10.0.0.5');
-		expect(view.sourceMeta).toBe('端口 40000 · US · AS64500');
+		expect(view.sourcePort).toBe('40000');
+		expect(view.sourceMeta).toBe('US · AS64500');
 		expect(view.targetIp).toBe('10.0.0.10');
 		expect(view.targetPort).toBe('443');
 		expect(view.targetAssetLine).toBe('资产 web-01 · 资产组 core');
@@ -170,6 +171,7 @@ describe('flow rail presentation', () => {
 			})
 		);
 		expect(sparse.sourceIp).toBe('—');
+		expect(sparse.sourcePort).toBe('');
 		expect(sparse.sourceMeta).toBe('');
 		expect(sparse.targetIp).toBe('—');
 		expect(sparse.targetPort).toBe('');
@@ -179,6 +181,27 @@ describe('flow rail presentation', () => {
 		expect(sparse.flowState).toBe('no-flow');
 		expect(sparse.flowSummaryText).toBe('无流记录');
 		expect(sparse.provenanceText).toBe('');
+	});
+
+	it('omits source ports when missing, zero or unspecified', () => {
+		const zeroPort = flowRailView(makeAlert({ src_port: 0 }));
+		expect(zeroPort.sourceIp).toBe('10.0.0.5');
+		expect(zeroPort.sourcePort).toBe('');
+		expect(zeroPort.sourceMeta).toBe('US · AS64500');
+
+		const missingPort = flowRailView({
+			...makeAlert(),
+			src_port: undefined
+		} as unknown as AlertItem);
+		expect(missingPort.sourceIp).toBe('10.0.0.5');
+		expect(missingPort.sourcePort).toBe('');
+
+		const unspecified = flowRailView(
+			makeAlert({ src_ip: '0.0.0.0', src_port: 8080 })
+		);
+		expect(unspecified.sourceIp).toBe('—');
+		expect(unspecified.sourcePort).toBe('');
+		expect(unspecified.sourceMeta).toBe('');
 	});
 
 	it('omits empty asset fields and reports the no-stats branch without provenance', () => {

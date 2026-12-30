@@ -496,7 +496,9 @@ test('geo section sits between basic info and related alerts with country and AS
 	await expect(drawer.getByTestId('alert-geo-dst-ip')).toHaveText('223.5.5.5');
 	await expect(drawer.getByTestId('alert-geo-dst-country')).toHaveText('中国（CN）');
 	await expect(drawer.getByTestId('alert-geo-dst-asn')).toHaveText('AS37963');
+	await expect(drawer.getByTestId('alert-flow-src-port')).toHaveText(':40000');
 	await expect(drawer.getByTestId('alert-flow-src-meta')).toContainText('US · AS64500');
+	await expect(drawer.getByTestId('alert-flow-src-meta')).not.toContainText('端口');
 	await expect(drawer.getByTestId('alert-flow-dst-location')).toContainText('CN · AS37963');
 	await expect(drawer.getByTestId('alert-flow-dst-asset')).toContainText('资产 db-1 · 资产组 core');
 
