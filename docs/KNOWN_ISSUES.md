@@ -1420,11 +1420,13 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     时丢弃并计 `anomaly_pressure_dropped_total`，不落 spool。`alerts_total` 与
     `anomaly_alerts_total` 在尝试入队时已计数，因此包含随后被压力丢弃的告警。
   - **Replay 不受 `[anomaly]` 约束**：`sentinel pcap replay` 不套实时开关、忽略
-    列表、去重与限速，保留输入中的全部 anomaly；`--mode suricata` 的内嵌配置
-    `crates/sentinel/assets/replay.yaml` 已显式开启 `anomaly` 的 `decode`/
-    `stream`/`applayer`，EVE 与 Suricata 模式都会入库 anomaly。摘要 `alerts=` 仍只
-    统计 `alert` 事件（anomaly 单独在 `anomaly=<n>`，`skipped` 仅含 `stats` 与
-    `unknown`）；离线回放与实时入库的告警数量/去重结果可能不同。
+    列表、去重与限速，但仍应用内置自身告警过滤（本机源且非 `to_server` 的 anomaly
+    在 CLI Sink 写入前丢弃），输入中的其余 anomaly 均保留；`--mode suricata` 的内嵌
+    配置 `crates/sentinel/assets/replay.yaml` 已显式开启 `anomaly` 的 `decode`/
+    `stream`/`applayer`，EVE 与 Suricata 模式都会入库未被内置自身告警过滤丢弃的
+    anomaly。摘要 `alerts=` 仍只统计 `alert` 事件（anomaly 单独在 `anomaly=<n>`，
+    `skipped` 仅含 `stats` 与 `unknown`；摘要按解析事件计数，含被过滤事件）；离线
+    回放与实时入库的告警数量/去重结果可能不同。
   - **事件名映射需随 Suricata 版本维护**：内置 87 条已知事件映射表；未收录事件只能
     以中文前缀 + 清洗后原始事件名（如 `协议异常：解码未归类事件（<事件名>）`、
     `协议异常：应用层解析异常（<事件名>）`、`协议异常：未知异常事件（<事件名>）`，
@@ -1825,6 +1827,38 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   参数）。告警页筛选只在 `true` 时写入 URL/查询参数，`false` 与缺省等价（不加过滤）。
 - **规避**：需要精确命中清单时刷新列表/分组并以服务端结果为准；误报较多时注意
   5000 条截断；跨天查询缩小时间窗以降低子查询扫描量。
+
+### 4.19 内置自身告警过滤（内置规则/限制）
+
+- **行为**：源码内置不可配置的自身告警过滤（`crates/sentinel/src/self_alerts.rs`，
+  无配置键/环境变量/API/UI）。启动时枚举本机全部接口 IPv4/IPv6（含 loopback/链路
+  本地；`nix::ifaddrs::getifaddrs`，并加入 `server.bind` 的明确单播 IP；枚举失败
+  记 warn 并保留 loopback + bind IP），IPv4-mapped IPv6 规范化为 IPv4。告警源 IP
+  在本机地址集合且 EVE `direction` 不是显式 `to_server`（去空白、大小写不敏感）时
+  丢弃：`to_client`、缺失/空方向、非 JSON 或其它值都算非 `to_server`。本机源显式
+  `to_server`（本机主动外连）保留；所有外部源告警（包括 `dest_ip` 为本机的真实
+  入站扫描/攻击）保留。
+- **生效位置**：`consumer` 对 `Event::Alert` 在富化/映射/告警指标计数/入队前过滤；
+  `Event::Anomaly` 从 raw 顶层解析 `direction`（缺失→None），本机源且非 `to_server`
+  时于 `AnomalyGate` 之前丢弃（不占 gate 配额/告警指标）；解析事件计数
+  `events_total`/`eve_events` 仍计入上述被过滤事件。`clickhouse_writer` 在 `alerts`
+  批内去重后按 `AlertRow` 化谓词（16 字节源 IP + raw JSON `direction`，先判本机源
+  再解析 raw）再过滤，覆盖 behavior、直接入 writer 与 spool v1/v2 重放；spool 写入
+  前（`try_spool`，含 ClickHouse 不健康与关机路径）同样过滤。`sentinel pcap replay`
+  的 CLI Sink 同样过滤 alert 行；replay 摘要始终按解析事件计数（含被过滤事件），
+  实际写入按过滤后执行。被丢弃告警不写 ClickHouse、不投递 PCAP 提取、不转发
+  syslog、不计告警指标（`alerts_total`/`anomaly_alerts_total`），全批被过滤时不
+  调用 insert。
+- **与既有机制/历史数据的关系**：SQLite `suppressions` 仍只作用于 syslog 外发；
+  内置过滤是独立前置规则。历史已入库的自身告警不回溯删除，也不改变既有查询/导出
+  语义；升级后新告警才应用过滤。
+- **限制/边界**：本机地址集合在进程启动时计算，运行中新增/变更接口地址需重启
+  `sentinel serve`（或 `pcap replay` 重新运行）；若流量源地址是未配置在本机接口
+  上的 NAT/漂移地址，则不会被识别为自身；仅依据 EVE `direction`，缺少方向的
+  本机源告警一律丢弃（本机主动外连但 raw 无 `direction` 的合成事件也会被丢弃）；
+  被过滤告警不计告警指标（`alerts_total`/`anomaly_alerts_total`），`events_total`/
+  `eve_events` 仍按解析事件计数，没有独立的过滤计数；replay 摘要始终按解析事件
+  计数（含被过滤事件），实际写入按过滤后执行。
 
 ### 4.8 `api_surface` 既有环境失败复现与隔离说明
 

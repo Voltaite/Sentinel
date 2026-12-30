@@ -26,7 +26,11 @@
 //!
 //! `anomaly` events are stored as `protocol_anomaly` alerts like any other row.
 //! Replay does not apply the live `[anomaly]` gate (switches, dedupe and
-//! rate limit), so an offline capture keeps every anomaly event.
+//! rate limit); the built-in self-alert filter still applies, so local-source
+//! anomalies without an explicit `to_server` direction are not written.
+//!
+//! The replay summary always counts parsed events, including alerts dropped by
+//! the self-alert filter; only the ClickHouse writes are filtered.
 //!
 //! `--dry-run` parses and counts only: no ClickHouse client is built and no
 //! SQLite overrides are read. In `suricata` mode the pcap still has to run
@@ -46,6 +50,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::ingest::{self, AlertRow, DnsRow, FlowRow, HttpRow, StatsRow, TableRow, TlsRow};
+use crate::self_alerts::SelfAlertFilter;
 use crate::store::{ClickHouseStore, SqliteStore};
 
 /// Suricata configuration for pcap replay, embedded so the replay does not
@@ -386,6 +391,7 @@ fn eve_sources(input: &Path) -> Result<Vec<PathBuf>> {
 struct Sink {
     client: Option<clickhouse::Client>,
     max_rows: usize,
+    self_alerts: SelfAlertFilter,
     alerts: Vec<AlertRow>,
     flows: Vec<FlowRow>,
     dns: Vec<DnsRow>,
@@ -395,11 +401,16 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(client: Option<clickhouse::Client>, max_rows: u64) -> Self {
+    fn new(
+        client: Option<clickhouse::Client>,
+        max_rows: u64,
+        self_alerts: SelfAlertFilter,
+    ) -> Self {
         let max_rows = usize::try_from(max_rows).unwrap_or(usize::MAX).max(1);
         Self {
             client,
             max_rows,
+            self_alerts,
             alerts: Vec::new(),
             flows: Vec::new(),
             dns: Vec::new(),
@@ -412,6 +423,12 @@ impl Sink {
     async fn write(&mut self, row: TableRow) -> Result<()> {
         match row {
             TableRow::Alert(row) => {
+                // Replay uses the same built-in non-configurable self-alert
+                // predicate as the live writer; filtered alerts are not written
+                // to ClickHouse (the summary still counts the parsed event).
+                if self.self_alerts.is_self_generated_row(&row) {
+                    return Ok(());
+                }
                 self.alerts.push(*row);
                 if self.alerts.len() >= self.max_rows {
                     flush_rows(self.client.as_ref(), "alerts", &mut self.alerts).await?;
@@ -501,8 +518,9 @@ where
 /// Build the sink; unless `dry_run`, migrate the ClickHouse schema first so a
 /// fresh install works without a separate migration step.
 async fn open_sink(config: &Config, dry_run: bool) -> Result<Sink> {
+    let self_alerts = SelfAlertFilter::from_config(config);
     if dry_run {
-        return Ok(Sink::new(None, 1));
+        return Ok(Sink::new(None, 1, self_alerts));
     }
 
     let store = ClickHouseStore::connect(&config.storage.clickhouse)
@@ -525,6 +543,7 @@ async fn open_sink(config: &Config, dry_run: bool) -> Result<Sink> {
     Ok(Sink::new(
         Some(store.client().clone()),
         config.storage.clickhouse.flush_max_rows,
+        self_alerts,
     ))
 }
 
@@ -1017,5 +1036,69 @@ mod tests {
         );
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+    #[tokio::test]
+    async fn replay_sink_filters_self_generated_alerts() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let text = fs::read_to_string(fixtures().join("eve/alert.jsonl")).unwrap();
+        let line = text.lines().next().unwrap();
+        let event = Event::parse_line(line).unwrap();
+        let Some(ingest::TableRow::Alert(base)) = ingest::map_event(
+            &event,
+            "s",
+            sentinel_eve::EventType::Other,
+            Duration::zero(),
+        ) else {
+            panic!("fixture alert maps to AlertRow");
+        };
+
+        let make = |alert_id: u64, src: IpAddr, direction: Option<&str>| {
+            let mut row = (*base).clone();
+            row.alert_id = alert_id;
+            row.src_ip = crate::ingest::ip_bytes(Some(src));
+            let mut value: serde_json::Value = serde_json::from_str(&row.raw).unwrap();
+            match direction {
+                Some(direction) => {
+                    value["direction"] = serde_json::Value::String(direction.to_owned());
+                }
+                None => {
+                    if let Some(object) = value.as_object_mut() {
+                        object.remove("direction");
+                    }
+                }
+            }
+            row.raw = value.to_string();
+            row
+        };
+
+        let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let external = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+        let mut sink = Sink::new(None, 10, SelfAlertFilter::from_ips([local]));
+        // Local to_client and local missing-direction are dropped; external
+        // to_client and local explicit to_server are retained.
+        sink.write(TableRow::Alert(Box::new(make(1, local, Some("to_client")))))
+            .await
+            .unwrap();
+        sink.write(TableRow::Alert(Box::new(make(2, local, Some("to_server")))))
+            .await
+            .unwrap();
+        sink.write(TableRow::Alert(Box::new(make(3, local, None))))
+            .await
+            .unwrap();
+        sink.write(TableRow::Alert(Box::new(make(
+            4,
+            external,
+            Some("to_client"),
+        ))))
+        .await
+        .unwrap();
+
+        let ids: Vec<u64> = sink.alerts.iter().map(|row| row.alert_id).collect();
+        assert_eq!(
+            ids,
+            vec![2, 4],
+            "replay sink must drop self-generated alerts"
+        );
     }
 }

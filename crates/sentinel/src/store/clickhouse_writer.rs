@@ -26,6 +26,15 @@
 //!   schedules a retry; the buffer is bounded and drops non-alerts first when
 //!   it overflows.
 //!
+//! Built-in self-alert filtering:
+//!
+//! - Every alert batch is passed through [`crate::self_alerts`] after in-memory
+//!   de-duplication: alerts whose source is a local host address and whose raw
+//!   EVE `direction` is not `to_server` are dropped before ClickHouse insert,
+//!   PCAP extraction, syslog forwarding, and spooling. This covers alerts
+//!   entering through the consumer, behavior findings, and spool replay (both
+//!   mapped v2 entries and re-parsed v1 entries).
+//!
 //! Alert de-duplication:
 //!
 //! - A batch that has never been attempted is inserted as `AlertsLive`; it is
@@ -64,6 +73,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::ingest::{AlertRow, DnsRow, FlowRow, HttpRow, StatsRow, TableRow, TlsRow};
+use crate::self_alerts::SelfAlertFilter;
 use crate::spool::{self, Spool, SpoolError, SpoolLimits, SpoolStats};
 use crate::store::ClickHouseStore;
 use crate::syslog::AlertForwarder;
@@ -339,6 +349,8 @@ pub struct Writer<S: BatchSink> {
     extract: Option<crate::pcap::ExtractQueue>,
     /// Optional syslog forwarding for newly inserted alerts, wired by `serve`.
     forward: Option<Arc<dyn AlertForwarder>>,
+    /// Built-in non-configurable filter for local-source self alerts.
+    self_alerts: SelfAlertFilter,
     // Runtime state, owned by the single writer task.
     healthy: bool,
     held: bool,
@@ -374,6 +386,7 @@ impl<S: BatchSink> Writer<S> {
             telemetry,
             extract: None,
             forward: None,
+            self_alerts: SelfAlertFilter::from_config(config),
             healthy: true,
             held: false,
             backoff: BACKOFF_INITIAL,
@@ -429,6 +442,14 @@ impl<S: BatchSink> Writer<S> {
     #[must_use]
     pub fn with_alert_forwarder(mut self, forward: Option<Arc<dyn AlertForwarder>>) -> Self {
         self.forward = forward;
+        self
+    }
+
+    /// Deterministic local-address set for writer unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_self_alert_filter(mut self, filter: SelfAlertFilter) -> Self {
+        self.self_alerts = filter;
         self
     }
 
@@ -567,25 +588,31 @@ impl<S: BatchSink> Writer<S> {
     async fn flush(&self, buffers: &mut Buffers, mode: FlushMode) -> Result<()> {
         let mut alerts = std::mem::take(&mut buffers.alerts);
         alerts = dedupe_alerts(alerts);
-        let batch = match mode {
-            FlushMode::Live => Batch::AlertsLive(&alerts),
-            FlushMode::Replay => Batch::AlertsReplay {
-                sensor_id: &self.sensor_id,
-                rows: &alerts,
-            },
-        };
-        if let Err(err) = self.call(batch).await {
-            buffers.alerts = alerts;
-            return Err(err);
-        }
-        // The alert rows are in ClickHouse; extraction is best-effort and
-        // never blocks this insert path.
-        self.submit_extractions(&alerts);
-        // Only the live path forwards to syslog. A replay may contain spooled
-        // history or a batch that was already committed before the response
-        // was lost; forwarding either would duplicate messages.
-        if mode == FlushMode::Live {
-            self.forward_alerts(&alerts);
+        // Built-in, non-configurable self-alert filter: local-source alerts
+        // without explicit `to_server` direction are dropped before insert,
+        // extraction, forwarding, or spooling.
+        self.self_alerts.retain_external_and_outbound(&mut alerts);
+        if !alerts.is_empty() {
+            let batch = match mode {
+                FlushMode::Live => Batch::AlertsLive(&alerts),
+                FlushMode::Replay => Batch::AlertsReplay {
+                    sensor_id: &self.sensor_id,
+                    rows: &alerts,
+                },
+            };
+            if let Err(err) = self.call(batch).await {
+                buffers.alerts = alerts;
+                return Err(err);
+            }
+            // The alert rows are in ClickHouse; extraction is best-effort and
+            // never blocks this insert path.
+            self.submit_extractions(&alerts);
+            // Only the live path forwards to syslog. A replay may contain spooled
+            // history or a batch that was already committed before the response
+            // was lost; forwarding either would duplicate messages.
+            if mode == FlushMode::Live {
+                self.forward_alerts(&alerts);
+            }
         }
 
         let flows = std::mem::take(&mut buffers.flows);
@@ -740,6 +767,11 @@ impl<S: BatchSink> Writer<S> {
 
     /// Write the buffered rows to the spool.
     fn try_spool(&mut self, buffers: &mut Buffers) -> SpoolOutcome {
+        // The built-in self-alert filter also runs on the spool path so a
+        // ClickHouse outage or shutdown never stores self-generated alerts on
+        // disk. Filtering here covers both `persist` and `finalize`.
+        self.self_alerts
+            .retain_external_and_outbound(&mut buffers.alerts);
         if buffers.is_empty() {
             return SpoolOutcome::Empty;
         }

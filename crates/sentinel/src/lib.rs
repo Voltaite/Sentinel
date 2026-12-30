@@ -10,6 +10,7 @@
 //!   `openapi`).
 //! - [`doctor`]: preflight checks against the local host.
 //! - [`ingest`]: EVE event to ClickHouse row mapping.
+//! - [`self_alerts`]: built-in non-configurable filter for local-host alerts.
 //! - [`anomaly`]: Suricata protocol anomaly alerts, filtering and rate limits.
 //! - [`enrich`]: asset, GeoIP and rule-metadata lookups for alert rows.
 //! - [`labels`]: SQLite-backed Chinese signature labels with a hot-refresh cache.
@@ -53,6 +54,7 @@ pub mod pcap;
 pub mod py;
 pub mod replay;
 pub mod rules;
+mod self_alerts;
 pub mod server;
 pub mod service_control;
 pub mod settings;
