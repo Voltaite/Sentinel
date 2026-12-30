@@ -118,6 +118,7 @@ async fn app_for(
         labels,
         control: sentinel::service_control::ServiceControl::default(),
         geoip,
+        shutdown: Default::default(),
     })
 }
 

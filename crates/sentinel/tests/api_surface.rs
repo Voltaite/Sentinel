@@ -55,6 +55,7 @@ async fn state(store: SqliteStore) -> AppState {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     }
 }
 
@@ -1136,6 +1137,7 @@ async fn old_alert_window_cursor_and_timeline_truncation() {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let admin = login(&app, "admin1").await;
 

@@ -305,6 +305,7 @@ async fn test_app_with_config_timings(
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control,
         geoip: None,
+        shutdown: Default::default(),
     });
     TestApp {
         app,

@@ -51,7 +51,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::auth::{AuthVia, Principal};
 use crate::labels::SignatureLabels;
-use crate::server::AppState;
+use crate::server::{AppState, Shutdown};
 use crate::store::ClickHouseStore;
 
 use super::alerts::{ALERT_COLUMNS, AlertItem, AlertRow};
@@ -99,6 +99,8 @@ fn shared(state: &AppState) -> Arc<Shared> {
                 super::query_timeout(state),
                 Arc::clone(&shared),
                 Arc::clone(&state.labels),
+                POLL_INTERVAL,
+                state.shutdown.clone(),
             ));
             shared
         })
@@ -123,6 +125,8 @@ async fn poll(
     timeout: Duration,
     shared: Arc<Shared>,
     labels: Arc<SignatureLabels>,
+    interval: Duration,
+    shutdown: Shutdown,
 ) {
     // Start one grace window in the past so delayed/replayed alerts that
     // landed just before the stream started are not lost. Existing alerts
@@ -138,6 +142,9 @@ async fn poll(
     let mut seen: HashSet<(i64, String, u64)> = HashSet::new();
 
     loop {
+        if shutdown.is_triggered() {
+            return;
+        }
         let scan_from = watermark.saturating_sub(grace);
         // First cursor of a scan is just before `scan_from`, so rows whose ts
         // equals the boundary are included.
@@ -152,24 +159,31 @@ async fn poll(
                     Bind::Text(cursor.2.clone()),
                 ],
             );
-            let rows = match tokio::time::timeout(timeout, query.fetch_all::<AlertRow>()).await {
-                Ok(Ok(rows)) => rows,
-                Ok(Err(err)) => {
-                    tracing::debug!(target: "sentinel::api", "alert stream poll failed: {err}");
-                    Vec::new()
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        target: "sentinel::api",
-                        "alert stream poll timed out after {} ms",
-                        timeout.as_millis()
-                    );
-                    Vec::new()
+            let rows = tokio::select! {
+                biased;
+                () = shutdown.wait() => return,
+                result = tokio::time::timeout(timeout, query.fetch_all::<AlertRow>()) => match result {
+                    Ok(Ok(rows)) => rows,
+                    Ok(Err(err)) => {
+                        tracing::debug!(target: "sentinel::api", "alert stream poll failed: {err}");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            target: "sentinel::api",
+                            "alert stream poll timed out after {} ms",
+                            timeout.as_millis()
+                        );
+                        Vec::new()
+                    }
                 }
             };
 
             let full_batch = rows.len() as u64 == POLL_BATCH;
             for row in rows {
+                if shutdown.is_triggered() {
+                    return;
+                }
                 let micros = row.ts.timestamp_micros();
                 let sensor_id = row.sensor_id.clone();
                 let key = (micros, sensor_id.clone(), row.alert_id);
@@ -195,7 +209,11 @@ async fn poll(
         // Keys older than the next scan window can never be returned again.
         seen.retain(|key| key.0 >= scan_from);
 
-        tokio::time::sleep(POLL_INTERVAL).await;
+        tokio::select! {
+            biased;
+            () = shutdown.wait() => return,
+            () = tokio::time::sleep(interval) => {}
+        }
     }
 }
 
@@ -285,13 +303,35 @@ pub async fn alerts_stream(
         .and_then(|value| value.trim().parse::<u64>().ok());
 
     let shared = shared(&state);
-    let mut receiver = shared.sender.subscribe();
+    let receiver = shared.sender.subscribe();
+    stream_response(
+        shared,
+        receiver,
+        state.auth.pool().clone(),
+        principal,
+        last_event_id,
+        state.shutdown.clone(),
+    )
+}
+
+/// Build the SSE response for one subscriber and spawn its forwarding task.
+///
+/// The task exits on shutdown too, dropping `tx` so axum sees the response
+/// body end instead of holding graceful shutdown open until the watchdog
+/// aborts the server.
+fn stream_response(
+    shared: Arc<Shared>,
+    mut receiver: broadcast::Receiver<StreamItem>,
+    pool: SqlitePool,
+    principal: Principal,
+    last_event_id: Option<u64>,
+    shutdown: Shutdown,
+) -> Response {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let Replay {
         lag,
         items: pending,
     } = replay(&shared, last_event_id);
-    let pool = state.auth.pool().clone();
 
     tokio::spawn(async move {
         let mut last_sent: Option<(i64, String, u64)> = None;
@@ -308,7 +348,7 @@ pub async fn alerts_stream(
             let lag_event = Event::default()
                 .event("lag")
                 .data(format!("{{\"skipped\":{skipped}}}"));
-            if tx.send(Ok(lag_event)).await.is_err() {
+            if !send_stream_event(&tx, lag_event, &shutdown).await {
                 return;
             }
         }
@@ -317,7 +357,7 @@ pub async fn alerts_stream(
             let Some(event) = emit(item, &mut last_sent) else {
                 continue;
             };
-            if tx.send(Ok(event)).await.is_err() {
+            if !send_stream_event(&tx, event, &shutdown).await {
                 return;
             }
         }
@@ -328,8 +368,12 @@ pub async fn alerts_stream(
         // request middleware.
         recheck.tick().await;
 
+        let shutdown_wait = shutdown.wait();
+        tokio::pin!(shutdown_wait);
         loop {
             tokio::select! {
+                biased;
+                () = &mut shutdown_wait => return,
                 _ = recheck.tick() => {
                     if !principal_still_valid(&pool, &principal).await {
                         return;
@@ -341,7 +385,7 @@ pub async fn alerts_stream(
                             let Some(event) = emit(item, &mut last_sent) else {
                                 continue;
                             };
-                            if tx.send(Ok(event)).await.is_err() {
+                            if !send_stream_event(&tx, event, &shutdown).await {
                                 return;
                             }
                         }
@@ -349,7 +393,7 @@ pub async fn alerts_stream(
                             let lag = Event::default()
                                 .event("lag")
                                 .data(format!("{{\"skipped\":{skipped}}}"));
-                            if tx.send(Ok(lag)).await.is_err() {
+                            if !send_stream_event(&tx, lag, &shutdown).await {
                                 return;
                             }
                         }
@@ -369,6 +413,19 @@ pub async fn alerts_stream(
         axum::http::HeaderValue::from_static("no"),
     );
     response
+}
+
+/// Send one SSE event unless shutdown is triggered or the client went away.
+async fn send_stream_event(
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+    event: Event,
+    shutdown: &Shutdown,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.wait() => false,
+        sent = tx.send(Ok(event)) => sent.is_ok(),
+    }
 }
 
 /// Re-check a stream's credential against SQLite.
@@ -530,6 +587,65 @@ mod tests {
         assert_ne!(stream_key(&a), stream_key(&b));
         assert_eq!(stream_key(&a).0, 1000);
         assert_eq!(stream_key(&a).2, 7);
+    }
+
+    #[tokio::test]
+    async fn alert_stream_response_ends_when_shutdown_is_triggered() {
+        let store = crate::store::SqliteStore::connect_in_memory()
+            .await
+            .unwrap();
+        let shared = Arc::new(buffer(&[]));
+        let receiver = shared.sender.subscribe();
+        let shutdown = Shutdown::new();
+        let response = stream_response(
+            shared,
+            receiver,
+            store.pool().clone(),
+            Principal::anonymous(),
+            None,
+            shutdown.clone(),
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            shutdown.trigger();
+        });
+        let body = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("SSE response did not end after shutdown")
+        .unwrap();
+        assert!(body.is_empty(), "no events were expected before shutdown");
+    }
+
+    #[tokio::test]
+    async fn poller_exits_when_shutdown_is_triggered() {
+        let cfg = crate::config::ClickHouseConfig {
+            url: "http://127.0.0.1:1".to_owned(),
+            ..Default::default()
+        };
+        let store = Arc::new(ClickHouseStore::connect(&cfg).await.unwrap());
+        let shared = Arc::new(buffer(&[]));
+        let shutdown = Shutdown::new();
+        let trigger = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger.trigger();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            poll(
+                store,
+                Duration::from_millis(100),
+                shared,
+                SignatureLabels::empty_shared(),
+                Duration::from_secs(30),
+                shutdown,
+            ),
+        )
+        .await
+        .expect("poller did not stop after shutdown");
     }
 
     #[tokio::test]

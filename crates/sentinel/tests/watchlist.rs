@@ -74,6 +74,7 @@ async fn router_for_store(store: SqliteStore) -> Router {
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     };
     router(state)
 }

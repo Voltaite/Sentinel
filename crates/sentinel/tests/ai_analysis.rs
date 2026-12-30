@@ -15,7 +15,7 @@ use axum::http::{Request, StatusCode, header};
 use chrono::{Duration as ChronoDuration, Utc};
 use sentinel::auth::{self, AuthState, Role};
 use sentinel::config::{AiConfig, Config};
-use sentinel::server::{AppState, WebSource, router};
+use sentinel::server::{AppState, Shutdown, WebSource, router};
 use sentinel::settings::SettingsRuntime;
 use sentinel::store::{ClickHouseStore, SqliteStore};
 use sentinel::telemetry::Telemetry;
@@ -35,6 +35,7 @@ const TEST_WAIT_DEADLINE: Duration = Duration::from_secs(10);
 struct TestApp {
     app: Router,
     store: SqliteStore,
+    shutdown: Shutdown,
 }
 
 fn ai_config(base_url: &str, timeout_secs: u64) -> AiConfig {
@@ -90,6 +91,7 @@ async fn create_app_with_timeout(
             .unwrap(),
     );
     let settings = Arc::new(SettingsRuntime::new(config.clone()));
+    let shutdown = Shutdown::new();
     let app = router(AppState {
         auth: AuthState::new(store.clone(), config.auth.clone()),
         config: Arc::new(config),
@@ -101,8 +103,13 @@ async fn create_app_with_timeout(
         labels: sentinel::labels::SignatureLabels::empty_shared(),
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: shutdown.clone(),
     });
-    TestApp { app, store }
+    TestApp {
+        app,
+        store,
+        shutdown,
+    }
 }
 
 // --- fake ClickHouse -------------------------------------------------------
@@ -1083,6 +1090,9 @@ enum AiScript {
         /// after writing `parts`, simulating an upstream mid-stream disconnect.
         broken_content_length: bool,
     },
+    /// Sends one SSE event and holds the stream open until the client closes
+    /// the connection (used to observe cancellation on shutdown).
+    SseHold { first: String },
 }
 
 #[derive(Debug, Clone)]
@@ -1096,6 +1106,8 @@ struct AiRequest {
 struct FakeAiState {
     scripts: VecDeque<AiScript>,
     requests: Vec<AiRequest>,
+    cancelled_streams: usize,
+    cancel_notify: Arc<tokio::sync::Notify>,
 }
 
 struct FakeAi {
@@ -1202,6 +1214,34 @@ impl FakeAi {
                             }
                             let _ = stream.shutdown().await;
                         }
+                        AiScript::SseHold { first } => {
+                            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                            if stream.write_all(header.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            if stream.write_all(first.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            if stream.flush().await.is_err() {
+                                return;
+                            }
+                            // Wait for the client to drop the response stream;
+                            // reqwest closes the connection, so read returns 0.
+                            let mut buf = [0u8; 64];
+                            loop {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) | Err(_) => {
+                                        {
+                                            let mut guard = state.lock().unwrap();
+                                            guard.cancelled_streams += 1;
+                                            guard.cancel_notify.notify_one();
+                                        }
+                                        return;
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                        }
                     }
                 });
             }
@@ -1274,6 +1314,32 @@ impl FakeAi {
                 .collect(),
             broken_content_length: true,
         });
+    }
+
+    async fn wait_for_cancelled_stream(&self, wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let (cancelled, notify) = {
+                let guard = self.state.lock().unwrap();
+                (
+                    guard.cancelled_streams > 0,
+                    Arc::clone(&guard.cancel_notify),
+                )
+            };
+            if cancelled {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notify.notified())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
     }
 
     fn requests(&self) -> Vec<AiRequest> {
@@ -2107,6 +2173,135 @@ async fn follow_up_streams_sse_persists_and_validates_question() {
     assert!(prompt_text.contains("ET TEST AI Alert"), "{prompt_text}");
     assert!(prompt_text.contains("需要进一步确认"), "{prompt_text}");
     assert!(prompt_text.contains(question), "{prompt_text}");
+}
+
+#[tokio::test]
+async fn shutdown_cancels_follow_up_stream_cleans_up_and_audits_once() {
+    let ch = FakeClickHouse::start().await;
+    let ai = FakeAi::start().await;
+    let test = create_app(&ch.url, ai_config(&ai.base_url, 15)).await;
+    let analyst = login(&test.app, "analyst1").await;
+
+    ai.push_json(&verdict_content("uncertain", 50, "初步结论"));
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/analyze",
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let question = "关闭流时不应写入审计的问题原文";
+    let partial = "部分回答内容";
+    let first_delta = format!(
+        "data: {}\n\n",
+        json!({"choices": [{"delta": {"content": partial}}]})
+    );
+    ai.push(AiScript::SseHold { first: first_delta });
+
+    let response = call(
+        &test.app,
+        &analyst,
+        "POST",
+        "/api/v1/alerts/424242/ai/messages",
+        Some(json!({"question": question})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Read only until the first delta arrives; the mock then holds the stream.
+    use tokio_stream::StreamExt;
+
+    let mut body_stream = response.into_body().into_data_stream();
+    let mut received = String::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !received.contains(partial) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "first delta never arrived: {received:?}"
+        );
+        let chunk = tokio::time::timeout(remaining, body_stream.next())
+            .await
+            .expect("timed out waiting for first delta")
+            .expect("SSE response ended before first delta")
+            .expect("SSE body read failed");
+        received.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(received.contains("event: delta"), "{received:?}");
+    assert!(!received.contains("event: done"), "{received:?}");
+    assert_eq!(ai.request_count(), 2, "verdict + follow-up upstream calls");
+
+    // Shutdown must end the SSE body promptly without a terminal event.
+    test.shutdown.trigger();
+    let rest = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut rest = String::new();
+        while let Some(chunk) = body_stream.next().await {
+            rest.push_str(&String::from_utf8_lossy(
+                &chunk.expect("SSE body read failed"),
+            ));
+        }
+        rest
+    })
+    .await
+    .expect("SSE response did not end after shutdown");
+    assert!(!rest.contains("event: done"), "{rest:?}");
+    assert!(!rest.contains("event: error"), "{rest:?}");
+
+    assert!(
+        ai.wait_for_cancelled_stream(Duration::from_secs(2)).await,
+        "upstream stream was not cancelled on shutdown"
+    );
+
+    // The shutdown task drops tx before cleanup; wait for the failure audit
+    // row (written after the incomplete answer row is deleted).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let rows = loop {
+        let rows = audit_rows(test.store.pool()).await;
+        if rows
+            .iter()
+            .any(|(action, result, _)| action == "alert.ai.ask" && result == "failure")
+        {
+            break rows;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shutdown did not record a failure audit row: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let ask_failures: Vec<_> = rows
+        .iter()
+        .filter(|(action, result, _)| action == "alert.ai.ask" && result == "failure")
+        .collect();
+    assert_eq!(ask_failures.len(), 1, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|(action, result, _)| !(action == "alert.ai.ask" && result == "success")),
+        "{rows:?}"
+    );
+    let details = ask_failures[0].2.as_deref().unwrap();
+    let parsed: Value = serde_json::from_str(details).unwrap();
+    assert_eq!(parsed["question_chars"], question.chars().count());
+    assert!(!details.contains(question), "{details}");
+    assert!(!details.contains(partial), "{details}");
+
+    // Question row is kept; the incomplete answer row is deleted.
+    let response = call(&test.app, &analyst, "GET", "/api/v1/alerts/424242/ai", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let thread = body_json(response).await;
+    let messages = thread["messages"].as_array().unwrap();
+    assert!(
+        messages.iter().all(|message| message["kind"] != "answer"),
+        "incomplete answer row must be deleted: {thread}"
+    );
+    let stored_question = messages
+        .iter()
+        .find(|message| message["kind"] == "question")
+        .expect("question row must be kept");
+    assert_eq!(stored_question["content"], question);
 }
 
 #[tokio::test]

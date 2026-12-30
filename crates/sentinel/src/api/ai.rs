@@ -30,7 +30,7 @@ use crate::ai::store::{self, AiMessage, AiMessageKind, AiStoreError, NewAiMessag
 use crate::ai::{AiError, ChatMessage, client, context, prompt, verdict};
 use crate::auth::{self, ClientIp, Principal};
 use crate::config::AiConfig;
-use crate::server::AppState;
+use crate::server::{AppState, Shutdown};
 
 use super::alerts::{body_error, fetch_alert, path_error, validate_range};
 use super::{ApiError, db_error, parse_text, parse_time};
@@ -698,6 +698,7 @@ pub async fn ask_alert_ai(
         let actor_audit = actor.clone();
         let source_ip = ip.0.clone();
         let alert_id_for_task = alert_id_text.clone();
+        let shutdown = state.shutdown.clone();
         tokio::spawn(async move {
             run_ask_stream(
                 pool,
@@ -710,6 +711,7 @@ pub async fn ask_alert_ai(
                 actor_audit,
                 source_ip,
                 tx,
+                shutdown,
             )
             .await;
         });
@@ -760,6 +762,7 @@ async fn run_ask_stream(
     actor: Option<String>,
     source_ip: String,
     tx: mpsc::UnboundedSender<Result<Event, Infallible>>,
+    shutdown: Shutdown,
 ) {
     let partial = Arc::new(Mutex::new(String::new()));
     let partial_cb = Arc::clone(&partial);
@@ -774,7 +777,11 @@ async fn run_ask_stream(
         tokio::pin!(stream_future);
         let closed = tx.closed();
         tokio::pin!(closed);
+        let shutdown_wait = shutdown.wait();
+        tokio::pin!(shutdown_wait);
         tokio::select! {
+            biased;
+            () = &mut shutdown_wait => None,
             result = &mut stream_future => Some(result),
             _ = &mut closed => None,
         }
@@ -783,8 +790,10 @@ async fn run_ask_stream(
     let details = json!({ "question_chars": question_chars });
     match outcome {
         None => {
-            // Client disconnected: cancel upstream (stream future dropped
-            // above), remove the incomplete answer, keep the question row.
+            // Client disconnected or shutdown: cancel upstream (stream future
+            // dropped above), end the HTTP response promptly, then remove the
+            // incomplete answer and keep the question row.
+            drop(tx);
             if let Err(err) = store::delete_message(&pool, &answer_stored.id).await {
                 warn!(
                     target: "sentinel::ai",

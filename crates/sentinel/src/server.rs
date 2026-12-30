@@ -13,6 +13,7 @@
 //! only holds a marker; static requests then answer 503 with instructions
 //! instead of failing at compile time.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,6 +45,13 @@ use crate::store::SqliteStore;
 use crate::store::clickhouse_writer::{ClickHouseSink, Writer};
 use crate::telemetry::Telemetry;
 
+/// How long the HTTP server may wait for active connections to finish after
+/// SIGINT/SIGTERM before shutdown stops waiting and the pipeline shutdown
+/// proceeds. Long-lived SSE streams are notified separately and should end
+/// immediately; on timeout the outer `axum::serve` task is aborted, but
+/// connection tasks already spawned by axum are not force-cancelled and end
+/// with the process.
+const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the writer gets to spool its tail after SIGTERM/SIGINT.
 const WRITER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the syslog sender may take to drain its queue at shutdown.
@@ -91,6 +99,59 @@ form-action 'self'";
 #[folder = "$OUT_DIR/web"]
 struct WebAssets;
 
+/// Process-wide shutdown notification.
+///
+/// Cloned into [`AppState`] and triggered when SIGINT/SIGTERM arrives, before
+/// axum starts waiting for connections to drain. Long-lived SSE handlers and
+/// the alert stream poller wait on it and end promptly so graceful shutdown
+/// does not hang on open streams.
+#[derive(Clone)]
+pub struct Shutdown {
+    signal: Arc<watch::Sender<bool>>,
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shutdown {
+    /// Create a fresh, untriggered shutdown signal.
+    #[must_use]
+    pub fn new() -> Self {
+        let (signal, _receiver) = watch::channel(false);
+        Self {
+            signal: Arc::new(signal),
+        }
+    }
+
+    /// Notify every waiter that the process is shutting down.
+    pub fn trigger(&self) {
+        self.signal.send_replace(true);
+    }
+
+    /// Whether shutdown has already been triggered.
+    #[must_use]
+    pub fn is_triggered(&self) -> bool {
+        *self.signal.borrow()
+    }
+
+    /// Resolve once shutdown is triggered (immediately if already so).
+    pub async fn wait(&self) {
+        let mut receiver = self.signal.subscribe();
+        if *receiver.borrow() {
+            return;
+        }
+        while receiver.changed().await.is_ok() {
+            if *receiver.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+}
+
 /// State shared by every request.
 #[derive(Clone)]
 pub struct AppState {
@@ -115,6 +176,8 @@ pub struct AppState {
     pub control: ServiceControl,
     /// GeoIP databases shared with the consumer and passive asset API.
     pub geoip: Option<Arc<crate::enrich::GeoIpStore>>,
+    /// Notified when SIGINT/SIGTERM starts shutdown, so long-lived streams end.
+    pub shutdown: Shutdown,
 }
 
 /// Static file origin, decided once at startup.
@@ -380,6 +443,7 @@ pub async fn serve(config: Config) -> Result<()> {
         .max(1);
     let (sender, receiver) = mpsc::channel(queue_capacity);
     let (stop_tx, stop_rx) = watch::channel(false);
+    let shutdown = Shutdown::new();
     let labels_task = crate::labels::spawn_refresh_loop(
         Arc::clone(&labels),
         auth.pool().clone(),
@@ -515,6 +579,7 @@ pub async fn serve(config: Config) -> Result<()> {
         labels,
         control,
         geoip: Some(geoip),
+        shutdown: shutdown.clone(),
     };
 
     if config.auth.require_auth {
@@ -530,13 +595,14 @@ pub async fn serve(config: Config) -> Result<()> {
     }
 
     info!(target: "sentinel::server", "listening on http://{bind}");
-    let served = axum::serve(
+    let served = serve_http(
         listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        router(state),
+        shutdown,
+        shutdown_signal(),
+        HTTP_SHUTDOWN_TIMEOUT,
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("HTTP server stopped with an error");
+    .await;
 
     // Stop reading EVE first: the consumer drops its sender. The writer then
     // spools its tail; ClickHouse is not contacted on the shutdown path, so a
@@ -647,6 +713,71 @@ pub async fn serve(config: Config) -> Result<()> {
     info!(target: "sentinel::server", "ingest tasks stopped");
 
     served
+}
+
+/// Serve `router` until `signal` resolves, then wait at most
+/// `graceful_timeout` for active connections before giving up on graceful
+/// shutdown.
+///
+/// `shutdown` is triggered as soon as `signal` resolves, before axum waits for
+/// connections, so SSE/AI streams can end their responses. A timeout logs a
+/// warning, aborts the outer axum serve task and returns `Ok(())` so pipeline
+/// shutdown continues. Aborting that task does not cancel connection tasks
+/// axum already spawned; lingering connections end with the process.
+async fn serve_http(
+    listener: TcpListener,
+    router: Router,
+    shutdown: Shutdown,
+    signal: impl Future<Output = ()> + Send + 'static,
+    graceful_timeout: Duration,
+) -> Result<()> {
+    let (begin_tx, begin_rx) = tokio::sync::oneshot::channel::<()>();
+    let trigger = shutdown.clone();
+    let mut server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            signal.await;
+            trigger.trigger();
+            let _ = begin_tx.send(());
+        })
+        .await
+        .context("HTTP server stopped with an error")
+    });
+
+    tokio::select! {
+        result = &mut server => {
+            return match result {
+                Ok(result) => result,
+                Err(err) => Err(err).context("HTTP server task failed"),
+            };
+        }
+        started = begin_rx => {
+            if started.is_err() {
+                return match server.await {
+                    Ok(result) => result,
+                    Err(err) => Err(err).context("HTTP server task failed"),
+                };
+            }
+        }
+    }
+
+    match timeout(graceful_timeout, &mut server).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(err).context("HTTP server task failed"),
+        Err(_) => {
+            warn!(
+                target: "sentinel::server",
+                "HTTP server did not finish graceful shutdown within {}s; aborting the serve task and continuing pipeline shutdown (lingering connections end with the process)",
+                graceful_timeout.as_secs()
+            );
+            server.abort();
+            let _ = server.await;
+            Ok(())
+        }
+    }
 }
 
 /// Resolve when the process receives SIGINT or SIGTERM.
@@ -992,6 +1123,124 @@ mod tests {
         }
         let file = WebAssets::get("index.html").expect("index.html is embedded");
         assert!(!file.data.is_empty(), "embedded index.html is empty");
+    }
+
+    #[tokio::test]
+    async fn http_shutdown_timeout_returns_and_pipeline_continues() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let handler_entered = Arc::clone(&entered);
+        let app = Router::new().route(
+            "/hang",
+            get(move || {
+                let entered = Arc::clone(&handler_entered);
+                async move {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                    "never"
+                }
+            }),
+        );
+        let shutdown = Shutdown::new();
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_shutdown = shutdown.clone();
+        // The stuck connection is intentionally detached, not force-cancelled:
+        // the guarantee under test is that serve_http stops waiting and lets
+        // the shutdown pipeline continue.
+        let pipeline_continued = Arc::new(AtomicBool::new(false));
+        let continued = Arc::clone(&pipeline_continued);
+        let server = tokio::spawn(async move {
+            let result = serve_http(
+                listener,
+                app,
+                server_shutdown,
+                async move {
+                    let _ = signal_rx.await;
+                },
+                Duration::from_millis(50),
+            )
+            .await;
+            continued.store(true, Ordering::SeqCst);
+            result
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /hang HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("request handler was not reached");
+
+        signal_tx.send(()).unwrap();
+        let result = timeout(Duration::from_secs(1), server)
+            .await
+            .expect("serve_http did not return after the graceful timeout")
+            .unwrap();
+        assert!(result.is_ok(), "serve_http failed: {result:?}");
+        assert!(shutdown.is_triggered());
+        assert!(
+            pipeline_continued.load(Ordering::SeqCst),
+            "shutdown pipeline must continue after the HTTP timeout"
+        );
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn http_shutdown_finishes_gracefully_without_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = Router::new().route("/ok", get(|| async { "ok" }));
+        let shutdown = Shutdown::new();
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_shutdown = shutdown.clone();
+        let server = tokio::spawn(async move {
+            serve_http(
+                listener,
+                app,
+                server_shutdown,
+                async move {
+                    let _ = signal_rx.await;
+                },
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        signal_tx.send(()).unwrap();
+        let result = timeout(Duration::from_secs(1), server)
+            .await
+            .expect("serve_http waited for the graceful timeout with no stuck connections")
+            .unwrap();
+        assert!(result.is_ok(), "serve_http failed: {result:?}");
+        assert!(shutdown.is_triggered());
+    }
+
+    #[tokio::test]
+    async fn shutdown_trigger_wakes_waiters_and_is_idempotent() {
+        let shutdown = Shutdown::new();
+        assert!(!shutdown.is_triggered());
+        let waiter = shutdown.clone();
+        let handle = tokio::spawn(async move {
+            waiter.wait().await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!handle.is_finished(), "wait must block before trigger");
+
+        shutdown.trigger();
+        shutdown.trigger();
+        assert!(shutdown.is_triggered());
+        timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("trigger did not wake a pending waiter")
+            .unwrap();
+        timeout(Duration::from_secs(1), shutdown.wait())
+            .await
+            .expect("wait after trigger must return immediately");
     }
 
     #[tokio::test]

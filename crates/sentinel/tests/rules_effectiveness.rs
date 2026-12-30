@@ -236,6 +236,7 @@ async fn effectiveness_aggregates_alerts_and_merges_the_rule_catalog() {
         labels,
         control: sentinel::service_control::ServiceControl::default(),
         geoip: None,
+        shutdown: Default::default(),
     });
     let viewer = login(&app).await;
 
