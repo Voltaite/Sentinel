@@ -331,7 +331,8 @@ test('interaction tab shows payload text/hex, empty reasons and writes one alert
 	const flowRail = drawer.getByTestId('alert-flow-rail');
 	await expect(flowRail).toBeVisible();
 	await expect(flowRail.getByTestId('alert-flow-src-ip')).toHaveText(FLOW_DST);
-	await expect(flowRail.getByTestId('alert-flow-src-meta')).toContainText('端口 443');
+	await expect(flowRail.getByTestId('alert-flow-src-port')).toHaveText(':443');
+	await expect(flowRail.getByTestId('alert-flow-src-meta')).toHaveCount(0);
 	await expect(flowRail.getByTestId('alert-flow-dst-ip')).toHaveText(FLOW_SRC);
 	await expect(flowRail.getByTestId('alert-flow-dst-port')).toHaveText(':40000');
 	await expect(flowRail.getByTestId('alert-flow-event-badge')).toContainText('网络攻击');
@@ -400,6 +401,8 @@ test('flow summary falls back to flows table, shows no-stats and flowless empty 
 	await expect(highFlow).toContainText('按流首包方向');
 	await expect(highFlow).toContainText('来源：流记录表');
 	await expect(highDrawer.getByTestId('alert-flow-src-ip')).toHaveText(HIGH_ALERT.srcIp);
+	await expect(highDrawer.getByTestId('alert-flow-src-port')).toHaveText(':40000');
+	await expect(highDrawer.getByTestId('alert-flow-src-meta')).toHaveCount(0);
 	await expect(highDrawer.getByTestId('alert-flow-dst-ip')).toHaveText(HIGH_ALERT.dstIp);
 	await expect(highDrawer.getByTestId('alert-flow-dst-asset')).toContainText(
 		`资产 ${HIGH_ALERT.dstAsset} · 资产组 ${HIGH_ALERT.assetGroup}`

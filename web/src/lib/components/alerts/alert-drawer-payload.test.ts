@@ -97,8 +97,10 @@ describe('AlertDrawer layout and tabs', () => {
 		expect(flowRail).toContain('flowRailView(detail)');
 		expect(flowRail).toContain('data-testid="alert-flow-rail"');
 		expect(flowRail).toContain('data-testid="alert-flow-src-ip"');
+		expect(flowRail).toContain('data-testid="alert-flow-src-port"');
 		expect(flowRail).toContain('data-testid="alert-flow-dst-ip"');
 		expect(flowRail).toContain('data-testid="alert-flow-dst-port"');
+		expect(flowRail).toContain('view.sourcePort');
 		expect(flowRail).toContain('data-testid="alert-flow-event-badge"');
 		expect(flowRail).toContain('data-testid="alert-rule-direction"');
 		expect(flowRail).toContain('data-testid="alert-flow-ratio"');

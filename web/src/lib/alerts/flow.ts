@@ -165,6 +165,7 @@ export function formatFlowSeconds(
 
 export interface FlowRailView {
 	sourceIp: string;
+	sourcePort: string;
 	sourceMeta: string;
 	targetIp: string;
 	targetPort: string;
@@ -194,11 +195,12 @@ export function flowRailView(alert: AlertItem): FlowRailView {
 	const sourceIp = sourceUnspecified ? '—' : nonEmpty(alert.src_ip);
 	const targetIp = targetUnspecified ? '—' : nonEmpty(alert.dest_ip);
 
+	const sourcePort =
+		!sourceUnspecified && Number.isFinite(alert.src_port) && alert.src_port > 0
+			? String(alert.src_port)
+			: '';
 	const sourceParts: string[] = [];
 	if (!sourceUnspecified) {
-		if (Number.isFinite(alert.src_port) && alert.src_port > 0) {
-			sourceParts.push(`端口 ${alert.src_port}`);
-		}
 		const country = nonEmpty(alert.src_country);
 		if (country) sourceParts.push(country);
 		if (Number.isFinite(alert.src_asn) && alert.src_asn > 0) {
@@ -249,6 +251,7 @@ export function flowRailView(alert: AlertItem): FlowRailView {
 	const direction = nonEmpty(alert.rule_direction);
 	return {
 		sourceIp,
+		sourcePort,
 		sourceMeta: sourceParts.join(' · '),
 		targetIp,
 		targetPort,

@@ -40,6 +40,7 @@
 	$effect(() => {
 		const key = [
 			view.sourceIp,
+			view.sourcePort,
 			view.sourceMeta,
 			view.targetIp,
 			view.targetPort,
@@ -290,11 +291,12 @@
 				></span>
 				威胁来源
 			</div>
-			<div
-				class="num mt-1 break-all text-[18px] leading-[1.3] font-semibold text-ink"
-				data-testid="alert-flow-src-ip"
-			>
-				{view.sourceIp}
+			<div class="num mt-1 break-all text-[18px] leading-[1.3] font-semibold text-ink">
+				<span data-testid="alert-flow-src-ip">{view.sourceIp}</span
+				>{#if view.sourcePort}<span
+						class="text-[13px] font-medium text-ink-2"
+						data-testid="alert-flow-src-port">:{view.sourcePort}</span
+					>{/if}
 			</div>
 			{#if view.sourceMeta}
 				<div

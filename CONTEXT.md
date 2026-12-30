@@ -4985,8 +4985,10 @@
   签名标题与原文、单行 meta（`时间 · sensor_id · alert_id`）、导出/关闭按钮与
   `host_compromised` 横幅（仍在 `AlertDrawer`）；原五元组一行文本、规则方向行与 6px
   流量比例条由新组件 `AlertFlowRail.svelte` 取代。流向轨三栏为 威胁来源 → 事件类型 →
-  受害目标：源/目标块使用告警自身五元组（未指定地址显示 `—`，空端口/国家/ASN 省略、
-  资产/资产组空字段省略且二者都空时整行省略），中间徽标用 `eventTypeLabel`，其下 `severity · 告警方向
+  受害目标：源/目标块使用告警自身五元组，两端统一内联 `IP:端口`（端口用 13px/500
+  `ink-2`，缺失/为 0 时只显示 IP 不带冒号；未指定地址显示 `—`），威胁来源下方 meta
+  只留 `国家 · AS`，受害目标下方保留 `资产 · 资产组` 与 `国家 · AS`（空字段省略，
+  资产/资产组二者都空时整行省略），中间徽标用 `eventTypeLabel`，其下 `severity · 告警方向
   ruleDirectionLabel`（方向为空时只显示 severity）；`alert-rule-direction` testid 保留
   在方向文本上。颜色使用 `app.css` 新增的 `--color-sankey-source/event/target/group`
   （浅色对齐 chart-3/2/4/1，深色对齐 signal-cyan/signal/signal-amber/ink-3），与总览
@@ -5055,7 +5057,7 @@
   `原始数据` `<details>` 默认收起（`alert-raw-data-section` 保留，mockup/term-block 风格），
   `alert-raw-section` 与「查看原始告警记录」/错误/空态不变。
 - **testid 与测试**：新增/保留锚点见 `web/DESIGN_SCIFI.md` §8.1；新增
-  `alert-flow-rail`、`alert-flow-src-ip`/`src-meta`、`alert-flow-dst-ip`/`dst-port`/
+  `alert-flow-rail`、`alert-flow-src-ip`/`src-port`/`src-meta`、`alert-flow-dst-ip`/`dst-port`/
   `dst-asset`/`dst-location`、`alert-flow-event-badge`、`alert-flow-kind-sub`、
   `alert-flow-provenance`、`alert-timeline-counts`/`alert-timeline-mini`/
   `alert-timeline-time`/`alert-timeline-body`、`related-sig-dist-*`（组头下方、折叠可见）、
