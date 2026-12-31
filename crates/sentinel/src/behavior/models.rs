@@ -27,11 +27,15 @@ use super::{
 /// Maximum candidates returned by one model in a round.
 pub const MAX_CANDIDATES_PER_MODEL: usize = 100;
 /// Maximum scan candidates returned by one round. Scan has many short-window
-/// candidates (observed ~535 peak) and cooldown sources are filtered out
-/// after the SQL fetch, so the scan-specific cap is larger than the shared
-/// per-model cap. Must stay in sync with `queries.rs`
-/// (`SCAN_CANDIDATE_LIMIT`, which derives from this constant).
+/// candidates and cooldown destinations are filtered out after the SQL fetch,
+/// so the scan-specific cap is larger than the shared per-model cap. Must stay
+/// in sync with `queries.rs` (`SCAN_CANDIDATE_LIMIT`, which derives from this
+/// constant).
 pub const MAX_SCAN_CANDIDATES_PER_MODEL: usize = 2_000;
+/// Minimum scan alert cooldown, in seconds (24 hours). Scan alerts aggregate
+/// by scanned destination, so a lower config cooldown would re-alert the same
+/// destination every round while an internet scanner keeps sweeping it.
+pub const SCAN_COOLDOWN_SECS: u64 = 86_400;
 /// Beacon interval lower bound, in seconds.
 pub const BEACON_MIN_INTERVAL_SECS: f64 = 5.0;
 /// Beacon interval upper bound, in seconds.
@@ -63,6 +67,10 @@ pub const DNS_DEEP_LABEL_DEPTH: usize = 5;
 /// A/NOERROR with zero failures and zero TXT/NULL/ANY queries (425 false
 /// positives), so that shape is skipped.
 pub const DNS_TUNNEL_MIN_FAILURE_RATIO: f64 = 0.25;
+/// Minimum distinct query names in a `(src, base_domain)` group. Production
+/// DKIM/DMARC/CDN queries hit the same handful of names (1–7 unique names)
+/// with high query counts; low-frequency real tunnels may fall below 8 names.
+pub const DNS_TUNNEL_MIN_UNIQUE_NAMES: usize = 8;
 
 /// Mining flow periodicity: maximum jitter (stddev/mean).
 pub const MINING_MAX_JITTER: f64 = 0.35;
@@ -973,6 +981,9 @@ pub fn analyze_dns_tunnel(
         if group.queries < min_queries || group.queries == 0 {
             continue;
         }
+        if group.unique_names.len() < DNS_TUNNEL_MIN_UNIQUE_NAMES {
+            continue;
+        }
         // Hidden-channel gate: random-looking subdomains under a CDN or
         // wildcard base are ubiquitous, so require at least one covert-channel
         // carrier query (TXT/NULL/ANY) or a high failure ratio (NXDOMAIN etc.)
@@ -1823,58 +1834,59 @@ pub fn new_service_findings(
     findings
 }
 
-/// Aggregated scan observation for one `(src, proto)`.
+/// Aggregated scan observation for one `(dest, proto)`.
 #[derive(Debug, Clone)]
 pub struct ScanObservation {
-    /// Scanning host.
-    pub src_ip: IpAddr,
+    /// Scanned destination host.
+    pub dest_ip: IpAddr,
     /// Transport protocol.
     pub proto: String,
-    /// Distinct destination hosts.
-    pub hosts: u64,
+    /// Distinct source hosts.
+    pub sources: u64,
     /// Distinct destination ports.
     pub ports: u64,
     /// Flow count in the scan window.
     pub flows: u64,
-    /// Up to five sample destination hosts.
-    pub sample_hosts: Vec<IpAddr>,
+    /// Up to five sample source hosts.
+    pub sample_sources: Vec<IpAddr>,
     /// Up to five sample destination ports.
     pub sample_ports: Vec<u16>,
-    /// Representative destination address (earliest flow).
-    pub representative_dest: IpAddr,
+    /// Representative source address (earliest flow).
+    pub representative_src: IpAddr,
     /// Representative destination port (earliest flow).
     pub representative_port: u16,
 }
 
 /// Score a scan finding.
 #[must_use]
-pub fn scan_score(ports: u64, hosts: u64, flows: u64, min_ports: u64, min_hosts: u64) -> u8 {
+pub fn scan_score(ports: u64, sources: u64, flows: u64, min_ports: u64, min_hosts: u64) -> u8 {
     let port_ratio = if min_ports == 0 {
         0.0
     } else {
         ports as f64 / min_ports as f64
     };
-    let host_ratio = if min_hosts == 0 {
+    let source_ratio = if min_hosts == 0 {
         0.0
     } else {
-        hosts as f64 / min_hosts as f64
+        sources as f64 / min_hosts as f64
     };
-    let flow_denominator = ((ports.max(hosts) as f64) * 2.0).max(1.0);
+    let flow_denominator = ((ports.max(sources) as f64) * 2.0).max(1.0);
     let flow_component = (flows as f64 / flow_denominator).clamp(0.0, 1.0) * 10.0;
-    let score = 35.0 + port_ratio.min(2.0) * 20.0 + host_ratio.min(2.0) * 20.0 + flow_component;
+    let score = 35.0 + port_ratio.min(2.0) * 20.0 + source_ratio.min(2.0) * 20.0 + flow_component;
     score.round().clamp(0.0, 100.0) as u8
 }
 
 /// Dedup/cooldown key for one scan candidate.
 ///
-/// Matches the key persisted in `behavior_cooldowns.dedup_key` and the key
-/// constructed by [`analyze_scan`], so the round-level cooldown prefilter and
-/// the per-finding fallback check agree exactly.
+/// Aggregates by scanned destination (`dest_ip|proto`). Matches the key
+/// persisted in `behavior_cooldowns.dedup_key` and the key constructed by
+/// [`analyze_scan`], so the round-level cooldown prefilter and the
+/// per-finding fallback check agree exactly.
 #[must_use]
-pub fn scan_dedup_key(src_ip: IpAddr, proto: &str) -> String {
-    let src_ip = canonical_ip(src_ip);
+pub fn scan_dedup_key(dest_ip: IpAddr, proto: &str) -> String {
+    let dest_ip = canonical_ip(dest_ip);
     let proto = normalize_proto(proto);
-    truncate_chars(&format!("{src_ip}|{proto}"), MAX_STATE_KEY_CHARS)
+    truncate_chars(&format!("{dest_ip}|{proto}"), MAX_STATE_KEY_CHARS)
 }
 
 /// Analyze scan observations.
@@ -1888,36 +1900,36 @@ pub fn analyze_scan(
     let min_hosts = u64::from(config.scan_min_hosts);
     let mut findings = Vec::new();
     for obs in observations {
-        if obs.src_ip.is_unspecified() || obs.representative_dest.is_unspecified() {
+        if obs.dest_ip.is_unspecified() || obs.representative_src.is_unspecified() {
             continue;
         }
-        if obs.ports < min_ports && obs.hosts < min_hosts {
+        if obs.ports < min_ports && obs.sources < min_hosts {
             continue;
         }
-        let dest_ip = crate::enrich::asset::canonical_ip(obs.representative_dest);
-        let src_ip = crate::enrich::asset::canonical_ip(obs.src_ip);
+        let dest_ip = crate::enrich::asset::canonical_ip(obs.dest_ip);
+        let src_ip = crate::enrich::asset::canonical_ip(obs.representative_src);
         let port = if obs.representative_port == 0 {
             obs.sample_ports.first().copied().unwrap_or(0)
         } else {
             obs.representative_port
         };
-        let score = scan_score(obs.ports, obs.hosts, obs.flows, min_ports, min_hosts);
-        let sample_hosts: Vec<String> = obs
-            .sample_hosts
+        let score = scan_score(obs.ports, obs.sources, obs.flows, min_ports, min_hosts);
+        let sample_sources: Vec<String> = obs
+            .sample_sources
             .iter()
             .map(|ip| crate::enrich::asset::canonical_ip(*ip).to_string())
             .collect();
         let summary = format!(
-            "{} 在 {} 秒内扫描 {} 个主机 / {} 个端口（{} 条流）",
-            src_ip, window_secs, obs.hosts, obs.ports, obs.flows
+            "{} 在 {} 秒内被 {} 个源扫描 {} 个端口（{} 条流）",
+            dest_ip, window_secs, obs.sources, obs.ports, obs.flows
         );
         let evidence = json!({
+            "sources": obs.sources,
             "ports": obs.ports,
-            "hosts": obs.hosts,
             "flows": obs.flows,
             "window_secs": window_secs,
             "sample_ports": obs.sample_ports,
-            "sample_hosts": sample_hosts,
+            "sample_sources": sample_sources,
         });
         let proto = normalize_proto(&obs.proto);
         findings.push(Finding {
@@ -1934,7 +1946,7 @@ pub fn analyze_scan(
             proto: proto.clone(),
             app_proto: String::new(),
             evidence,
-            dedup_key: scan_dedup_key(obs.src_ip, &obs.proto),
+            dedup_key: scan_dedup_key(obs.dest_ip, &obs.proto),
             flow_tuple: None,
         });
     }
@@ -3654,6 +3666,41 @@ mod tests {
     }
 
     #[test]
+    fn dns_tunnel_requires_minimum_unique_query_names() {
+        let config = BehaviorConfig::default();
+        let scope = DnsSourceScope::default();
+        let random = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0";
+
+        let grouped = |unique_names: usize| -> Vec<DnsQueryObservation> {
+            (0..unique_names)
+                .flat_map(|index| {
+                    (0..4).map(move |_| DnsQueryObservation {
+                        src_ip: ip("10.0.0.5"),
+                        dest_ip: ip("10.0.0.53"),
+                        dest_port: 53,
+                        proto: "UDP".to_owned(),
+                        query: format!("{random}{index:02}.tunnel.example.com"),
+                        query_type: "TXT".to_owned(),
+                        rcode: "NXDOMAIN".to_owned(),
+                        hits: 1,
+                    })
+                })
+                .collect()
+        };
+
+        let seven = grouped(7);
+        assert!(
+            analyze_dns_tunnel(&seven, &config, &scope).is_empty(),
+            "7 unique query names (28 queries) must not trigger dns_tunnel"
+        );
+        let eight = grouped(8);
+        let findings = analyze_dns_tunnel(&eight, &config, &scope);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].evidence["unique_queries"], 8);
+        assert_eq!(findings[0].evidence["queries"], 32);
+    }
+
+    #[test]
     fn dns_tunnel_handles_empty_and_single_label_names_without_panicking() {
         let config = BehaviorConfig::default();
         let scope = DnsSourceScope::default();
@@ -4423,17 +4470,17 @@ mod tests {
     }
 
     #[test]
-    fn scan_analysis_triggers_on_ports_or_hosts_with_samples() {
+    fn scan_analysis_triggers_on_ports_or_sources_with_samples() {
         let config = BehaviorConfig::default();
         let obs = ScanObservation {
-            src_ip: ip("10.0.0.30"),
+            dest_ip: ip("10.0.1.1"),
             proto: "TCP".to_owned(),
-            hosts: 12,
+            sources: 12,
             ports: 15,
             flows: 180,
-            sample_hosts: vec![ip("10.0.1.1"), ip("10.0.1.2")],
+            sample_sources: vec![ip("10.0.0.30"), ip("10.0.0.31")],
             sample_ports: vec![22, 80, 443],
-            representative_dest: ip("10.0.1.1"),
+            representative_src: ip("10.0.0.30"),
             representative_port: 22,
         };
         let findings = analyze_scan(std::slice::from_ref(&obs), &config, 60);
@@ -4442,17 +4489,53 @@ mod tests {
         assert_eq!(finding.model, "scan");
         assert_eq!(finding.signature_id, SIG_SCAN);
         assert_eq!(finding.dest_ip, ip("10.0.1.1"));
+        assert_eq!(finding.src_ip, ip("10.0.0.30"));
         assert_eq!(finding.dest_port, 22);
         assert_eq!(finding.proto, "TCP");
-        assert_eq!(finding.dedup_key, "10.0.0.30|TCP");
+        assert_eq!(finding.dedup_key, "10.0.1.1|TCP");
         assert_eq!(finding.evidence["window_secs"], 60);
-        assert_eq!(finding.evidence["sample_hosts"][0], "10.0.1.1");
+        assert_eq!(finding.evidence["sources"], 12);
+        assert_eq!(finding.evidence["sample_sources"][0], "10.0.0.30");
+        assert!(finding.evidence.get("hosts").is_none());
+        assert!(finding.evidence.get("sample_hosts").is_none());
+        assert!(finding.summary.contains("10.0.1.1"));
+        assert!(finding.summary.contains("12 个源"));
         assert!(finding.score >= 85);
 
         let mut below = obs;
-        below.hosts = 9;
+        below.sources = 9;
         below.ports = 14;
         assert!(analyze_scan(&[below], &config, 60).is_empty());
+    }
+
+    #[test]
+    fn scan_aggregates_multiple_sources_into_one_destination_key() {
+        let config = BehaviorConfig::default();
+        let make = |representative_src: &str| ScanObservation {
+            dest_ip: ip("10.0.2.5"),
+            proto: "TCP".to_owned(),
+            sources: 12,
+            ports: 20,
+            flows: 240,
+            sample_sources: vec![ip(representative_src), ip("10.0.0.99")],
+            sample_ports: vec![22, 80],
+            representative_src: ip(representative_src),
+            representative_port: 22,
+        };
+        let first = analyze_scan(&[make("10.0.0.1")], &config, 60);
+        let second = analyze_scan(&[make("198.51.100.9")], &config, 60);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].dedup_key, "10.0.2.5|TCP");
+        assert_eq!(second[0].dedup_key, "10.0.2.5|TCP");
+        assert_eq!(first[0].src_ip, ip("10.0.0.1"));
+        assert_eq!(second[0].src_ip, ip("198.51.100.9"));
+        let merged: HashSet<&str> = first
+            .iter()
+            .chain(second.iter())
+            .map(|finding| finding.dedup_key.as_str())
+            .collect();
+        assert_eq!(merged.len(), 1, "multiple sources on one dest share a key");
     }
 
     #[test]
@@ -4461,14 +4544,14 @@ mod tests {
         assert_eq!(MAX_SCAN_CANDIDATES_PER_MODEL, 2_000);
         let observations: Vec<ScanObservation> = (0..150u32)
             .map(|index| ScanObservation {
-                src_ip: IpAddr::from([10, 0, (index / 256) as u8, (index % 256) as u8]),
+                dest_ip: IpAddr::from([10, 0, (index / 256) as u8, (index % 256) as u8]),
                 proto: "TCP".to_owned(),
-                hosts: 12,
+                sources: 12,
                 ports: 20,
                 flows: 180,
-                sample_hosts: vec![ip("10.0.1.1")],
+                sample_sources: vec![ip("10.0.0.30")],
                 sample_ports: vec![22, 80],
-                representative_dest: ip("10.0.1.1"),
+                representative_src: ip("10.0.0.30"),
                 representative_port: 22,
             })
             .collect();

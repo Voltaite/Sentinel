@@ -307,7 +307,7 @@ enabled = false
 interval_secs = 300
 # 每轮回看窗口（秒，300..86400）。
 lookback_secs = 3600
-# 同一模型与去重键的告警冷却时间（秒，60..604800）。
+# 同一模型与去重键的告警冷却时间（秒，60..604800）；scan 模型实际冷却取 max(cooldown_secs, 86400)。
 cooldown_secs = 21600
 # 单次 ClickHouse 查询超时（毫秒，1000..60000）。
 query_timeout_ms = 10000
@@ -331,7 +331,7 @@ mining_enabled = true
 mining_min_connections = 5
 # 内网新主机 / 新服务发现与端口/主机扫描模型开关。
 discovery_scan_enabled = true
-# 扫描触发阈值：窗口内不同端口数或不同主机数，窗口秒数不得超过 lookback_secs。
+# 扫描触发阈值：同一目的地址在窗口内被扫描的不同端口数或不同来源数，窗口秒数不得超过 lookback_secs。
 scan_min_ports = 15
 scan_min_hosts = 10
 scan_window_secs = 60

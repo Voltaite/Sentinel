@@ -531,7 +531,7 @@ pub const DEFAULT_BEHAVIOR_MINING_MIN_CONNECTIONS: u32 = 5;
 pub const DEFAULT_BEHAVIOR_DISCOVERY_SCAN_ENABLED: bool = true;
 /// Minimum distinct destination ports for a scan finding.
 pub const DEFAULT_BEHAVIOR_SCAN_MIN_PORTS: u32 = 15;
-/// Minimum distinct destination hosts for a scan finding.
+/// Minimum distinct source hosts scanning one destination for a scan finding.
 pub const DEFAULT_BEHAVIOR_SCAN_MIN_HOSTS: u32 = 10;
 /// Scan aggregation window in seconds, within `lookback_secs`.
 pub const DEFAULT_BEHAVIOR_SCAN_WINDOW_SECS: u64 = 60;
@@ -1563,6 +1563,7 @@ pub struct BehaviorConfig {
     /// Lookback window for each round, in seconds (300..=86400).
     pub lookback_secs: u64,
     /// Per-(sensor, model, dedup key) cooldown, in seconds (60..=604800).
+    /// The scan model's effective cooldown is `max(cooldown_secs, 86_400)`.
     pub cooldown_secs: u64,
     /// Timeout for one ClickHouse query, in milliseconds (1000..=60000).
     pub query_timeout_ms: u64,
@@ -1588,7 +1589,8 @@ pub struct BehaviorConfig {
     pub discovery_scan_enabled: bool,
     /// Minimum distinct destination ports for a scan finding (5..=65535).
     pub scan_min_ports: u32,
-    /// Minimum distinct destination hosts for a scan finding (3..=100000).
+    /// Minimum distinct source hosts scanning one destination for a scan
+    /// finding (3..=100000).
     pub scan_min_hosts: u32,
     /// Scan aggregation window in seconds (10..=3600, at most `lookback_secs`).
     pub scan_window_secs: u64,

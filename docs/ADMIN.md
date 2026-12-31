@@ -776,8 +776,9 @@ EVE `direction` 不为显式 `to_server` 的告警会在入库/转发/告警指�
 端口/主机扫描）与新增五个未知威胁基线模型（新增域名、新增外联 ASN、新增 TLS 指纹、
 自签证书、长连接大流量外传），经冷启动播种/基线、冷却去重与 `max_alerts_per_run`
 截断后把告警交给现有 writer 写入 `alerts`。修改配置需重启 `sentinel serve` 生效；
-没有独立 CLI 手动触发命令。端口/主机扫描使用独立候选上限 2,000，并在分析前过滤
-活跃 scan 冷却（详见下文）。
+没有独立 CLI 手动触发命令。端口/主机扫描按被扫目的 `(dest_ip, proto)` 聚合，使用
+独立候选上限 2,000，scan 冷却下限为 24 小时（`max(cooldown_secs, 86400)`），并在
+分析前过滤活跃 scan 冷却（详见下文）。
 
 配置键（`[behavior]`，共 27 项，默认值与 `config/sentinel.example.toml` 一致）：
 
@@ -786,7 +787,7 @@ EVE `direction` 不为显式 `to_server` 的告警会在入库/转发/告警指�
 | `enabled` | `false` | 总开关；设为 true 才在 `serve` 启动任务 |
 | `interval_secs` | `300` | 30..=3600，每轮间隔（秒） |
 | `lookback_secs` | `3600` | 300..=86400，每轮回看窗口（秒） |
-| `cooldown_secs` | `21600` | 60..=604800，同 `(sensor, model, dedup_key)` 冷却（秒） |
+| `cooldown_secs` | `21600` | 60..=604800，同 `(sensor, model, dedup_key)` 冷却（秒）；scan 实际取 `max(该值, 86400)`（24 小时下限） |
 | `query_timeout_ms` | `10000` | 1000..=60000，单条 ClickHouse 查询超时（毫秒；同时写入 SQL `max_execution_time`） |
 | `max_alerts_per_run` | `100` | 1..=200，单轮最多告警数（按评分从高到低，超出顺延下一轮） |
 | `beacon_enabled` | `true` | 周期信标模型开关 |
@@ -798,8 +799,8 @@ EVE `direction` 不为显式 `to_server` 的告警会在入库/转发/告警指�
 | `mining_enabled` | `true` | 疑似挖矿模型开关 |
 | `mining_min_connections` | `5` | 2..=1000 |
 | `discovery_scan_enabled` | `true` | 内网新主机/新服务发现与端口/主机扫描模型开关 |
-| `scan_min_ports` | `15` | 5..=65535，窗口内不同目的端口数下限 |
-| `scan_min_hosts` | `10` | 3..=100000，窗口内不同目的主机数下限 |
+| `scan_min_ports` | `15` | 5..=65535，同一目的地址窗口内不同端口数下限 |
+| `scan_min_hosts` | `10` | 3..=100000，窗口内扫描同一目的地址的不同来源数下限 |
 | `scan_window_secs` | `60` | 10..=3600，且必须 ≤ `lookback_secs`（否则校验失败，字段 `behavior.scan_window_secs`） |
 | `new_domain_enabled` | `true` | 新增域名基线模型开关 |
 | `new_asn_enabled` | `true` | 新增外联 ASN 基线模型开关 |
@@ -913,12 +914,14 @@ EVE `direction` 不为显式 `to_server` 的告警会在入库/转发/告警指�
   `interval_jitter`；域名-only 证据保留原有键并补充 `trigger`、`strong_domain`、
   `domain_match` 等。评分 0–100 与 severity 映射不变（仅矿池端口 80 分/中 3、仅强
   域名 70 分/中 3，组合或与固定小包/周期叠加可到 100 分/高 2）。DNS 隧道模型按
-  `(src, base_domain)` 聚合，最少查询数 + 香农熵/长子域（≥40 字符）/标签深度（≥5）
-  任一触发，源地址限定为内网或手工资产网段，目的地址不限；香农熵只统计
-  `normalized.subdomain`（不含 base domain），且组内必须至少有一条 TXT/NULL/ANY
-  查询（`abnormal_queries > 0`）或失败率 `failed_queries / queries >=
-  DNS_TUNNEL_MIN_FAILURE_RATIO`（0.25），纯 A/NOERROR 的 CDN/泛解析长域名不再
-  触发（阈值与门控为内置规则，不新增配置项）。
+  `(src, base_domain)` 聚合，最少查询数 + 组内唯一查询名 ≥8（`DNS_TUNNEL_MIN_UNIQUE_NAMES`）
+  + 香农熵/长子域（≥40 字符）/标签深度（≥5）任一触发，源地址限定为内网或手工
+  资产网段，目的地址不限；香农熵只统计 `normalized.subdomain`（不含 base domain），
+  且组内必须至少有一条 TXT/NULL/ANY 查询（`abnormal_queries > 0`）或失败率
+  `failed_queries / queries >= DNS_TUNNEL_MIN_FAILURE_RATIO`（0.25），纯 A/NOERROR
+  的 CDN/泛解析长域名不再触发；唯一查询名门槛用于过滤合法 DKIM/DMARC/CDN 少量
+  固定名称的重复查询，代价是低频真隧道（唯一查询名 <8）可能漏检（阈值与门控为
+  内置规则，不新增配置项）。
 - 内网发现（`new_host` / `new_service`）过滤与阈值（本次修复，不新增配置项，`[behavior]`
   仍 27 项）：发现 SQL 在聚合/LIMIT 前复用周期基础流量排除（unspecified/链路本地/
   多播/广播、周期基础服务端口、ICMP 族、`app_proto=dns`，`app_proto`/`proto`
@@ -967,32 +970,47 @@ EVE `direction` 不为显式 `to_server` 的告警会在入库/转发/告警指�
     资产网段加载失败或超限回退仅内网源时，手工资产源的 beacon 暂不告警；同一 TCP
     源端口在窗口内被复用会被少计为 1 条连接，可能漏掉真实信标，`times` 仍收集全部
     flow 切片，UDP 同源端口周期流仍按 flow 记录计数。DNS 隧道
-    门控的取舍：纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实隧道可能漏检。
-- 端口/主机扫描（`scan`，本次修复）：`build_scan_sql` 保留 5 个占位符顺序
-  （`sensor_id`/`start_us`/`end_us`/`min_ports`/`min_hosts`）、`HAVING` 与
-  `ORDER BY (ports + hosts) DESC, flows DESC`，仅 `LIMIT` 改为 scan 专用
-  `SCAN_CANDIDATE_LIMIT = models::MAX_SCAN_CANDIDATES_PER_MODEL = 2,000`（共享
-  `CANDIDATE_LIMIT = 100`/`MAX_CANDIDATES_PER_MODEL = 100` 与其它模型不变）；
-  `analyze_scan` 使用 scan 专用上限 2,000 并按 score 降序、dedup_key 升序确定性
-  排序。`run_round` 在 scan 查询/`analyze_scan` 前用 `state::load_active_cooldown_keys`
-  按轮加载活跃 scan 冷却 `dedup_key`（与 `in_cooldown` 语义一致，公共
-  `scan_dedup_key(src_ip, proto)`）并过滤观测：冷却命中不再占用候选截断名额，计入
-  `skipped_cooldown`；加载失败只 warn 回退空集，发送循环 `in_cooldown` 保留兜底。
-  取舍/限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约 1.4k，
-  总和超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、`max_alerts_per_run`
-  （默认 100、最高 200）与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含前置过滤与
-  发送循环兜底两部分。SQL 仍先 `LIMIT 2,000` 再在 Rust 侧过滤活跃冷却；若合格
-  候选总数或活跃冷却源超过 2,000，新扫描源仍可能被 SQL LIMIT 挤出（当前 44.160
-  观测候选峰值约 535/min、活跃 scan 冷却约 1.4k，2,000 留有 headroom；后续可把
-  冷却过滤下推 ClickHouse 或分页拉取）。`load_active_cooldown_keys` 每轮读取该
-  sensor/model 全部 30 天保留期冷却行再在 Rust 按 `last_alert_at` 过滤（当前约
-  1.8k 行可控；长期大量扫描源时需下推 `last_alert_at` 过滤或加索引/分页）。SQL
-  排序 `(ports+hosts) DESC, flows DESC` 无最终 tie-break，2,000 边界候选由
-  ClickHouse 决定，模型内部按 `dedup_key` 确定性排序。scan 高分 finding 占用全局
-  每轮额度：按 score 降序且同分时 `model_order` 中 scan=1 优先于 beacon/
-  dns_tunnel 等，大量新扫描源时默认 100 条 `max_alerts_per_run` 仍可能被 scan 占用，
-  其它模型 finding 记为 deferred 下轮重评（当前现场每轮新增 scan 仅 1–12 条，
-  暂不构成问题；后续可考虑每模型配额）。
+    门控的取舍：纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实隧道可能漏检；
+    唯一查询名 <8 的低频真实隧道也可能漏检。
+- 端口/主机扫描（`scan`）：按被扫目的 `(dest_ip, proto)` 聚合（`SELECT` 输出
+  `dest_ip`/`sources`/`ports`/`flows`/`sample_sources`/`sample_ports`/
+  `representative_src`/`representative_port`；`GROUP BY dest_ip, proto`；
+  `scan_min_hosts` 语义变为扫描同一目的地址的不同来源数）；`build_scan_sql` 保留
+  5 个占位符顺序（`sensor_id`/`start_us`/`end_us`/`min_ports`/`min_hosts`）、
+  `HAVING` 与 `ORDER BY (ports + sources) DESC, flows DESC`，仅 `LIMIT` 改为 scan
+  专用 `SCAN_CANDIDATE_LIMIT = models::MAX_SCAN_CANDIDATES_PER_MODEL = 2,000`（共享
+  `CANDIDATE_LIMIT = 100`/`MAX_CANDIDATES_PER_MODEL = 100` 与其它模型不变）；去重/
+  冷却键为 `dest_ip|proto`（公共 `scan_dedup_key(dest_ip, proto)`）；`src_ip` 取
+  最早流代表源（`representative_src`），evidence 为 `sources`/`ports`/`flows`/
+  `window_secs`/`sample_ports`/`sample_sources`（最多 5 个样例源），summary 为目的
+  视角（`{dest_ip} 在 {window_secs} 秒内被 {sources} 个源扫描 {ports} 个端口
+  （{flows} 条流）`）。scan 冷却取 `max(cooldown_secs, models::SCAN_COOLDOWN_SECS)`
+  （`SCAN_COOLDOWN_SECS = 86_400`，24 小时下限；其它模型仍用 `cooldown_secs`），
+  前置过滤 `load_active_cooldown_keys` 与发送循环 `in_cooldown` 使用同一
+  `cooldown_secs_for` 计算。`analyze_scan` 使用 scan 专用上限 2,000 并按 score 降序、
+  dedup_key 升序确定性排序。`run_round` 在 scan 查询/`analyze_scan` 前用
+  `state::load_active_cooldown_keys` 按轮加载活跃 scan 冷却 `dedup_key` 并过滤观测：
+  冷却命中不再占用候选截断名额，计入 `skipped_cooldown`；加载失败只 warn 回退空集，
+  发送循环 `in_cooldown` 保留兜底。保留全部源（不加源范围过滤，外网扫描器→资产
+  照常告警）。取舍/限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却
+  最多约 1.4k，总和超过 2,000 时仍可能截断）；按目的聚合后多个扫描源扫同一目的
+  只出 1 条 finding，逐源明细只剩 5 个样例源，历史 180 天内旧 scan 告警仍保留
+  `hosts`/`sample_hosts` 字段和前端标签；多源扫同一目的合并为 1 条的对面是单源扫
+  多个目的时每个目的各自成 finding（测试单源扫 150 个目的输出 150 条），可能更快
+  占满 `max_alerts_per_run`（默认 100）额度，其它模型 finding 记为 deferred 下轮
+  重评；60 秒采样窗口、300 秒轮次与 deferred 仍是覆盖瓶颈；
+  `skipped_cooldown` 含前置过滤与发送循环兜底两部分。SQL 仍先 `LIMIT 2,000` 再在
+  Rust 侧过滤活跃冷却；若合格候选总数或活跃冷却目的地址超过 2,000，新扫描目的
+  地址仍可能被 SQL LIMIT 挤出（当前 44.160 观测候选峰值约 535/min、活跃 scan 冷却
+  约 1.4k，2,000 留有 headroom；后续可把冷却过滤下推 ClickHouse 或分页拉取）。
+  `load_active_cooldown_keys` 每轮读取该 sensor/model 全部 30 天保留期冷却行再在
+  Rust 按 `last_alert_at` 过滤（当前约 1.8k 行可控；长期大量目的地址时需下推
+  `last_alert_at` 过滤或加索引/分页）。SQL 排序 `(ports+sources) DESC, flows DESC`
+  无最终 tie-break，2,000 边界候选由 ClickHouse 决定，模型内部按 `dedup_key`
+  确定性排序。scan 高分 finding 占用全局每轮额度：按 score 降序且同分时
+  `model_order` 中 scan=1 优先于 beacon/dns_tunnel 等，大量新扫描目的地址或单源扫
+  多目的的反向放大时默认 100 条 `max_alerts_per_run` 仍可能被 scan 占用，其它模型
+  finding 记为 deferred 下轮重评（后续可考虑每模型配额）。
 - 新增未知威胁模型（`models.rs` / `queries.rs`）：
   - **新增域名（`new_domain`，SID 9100007）**：只统计内网源 DNS 查询；域名小写、
     去尾点、拒绝控制字符、按字符数 ≤253，排除空名、单标签、`arpa`/`local`/`lan`/

@@ -592,7 +592,7 @@ export const SETTINGS_FIELDS = [
 		kind: 'number',
 		min: 60,
 		max: 604_800,
-		help: '同一行为模型在冷却时间内不重复告警；修改后需重启 Sentinel 服务。'
+		help: '同一行为模型在冷却时间内不重复告警；scan 模型实际冷却取 max(cooldown_secs, 86400)；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'behavior_query_timeout_ms',
@@ -706,17 +706,17 @@ export const SETTINGS_FIELDS = [
 		kind: 'number',
 		min: 5,
 		max: 65_535,
-		help: '同一主机在时间窗口内命中的最少端口数；修改后需重启 Sentinel 服务。'
+		help: '同一目的地址在时间窗口内命中的最少端口数；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'behavior_scan_min_hosts',
 		configKey: 'behavior.scan_min_hosts',
-		label: '扫描检测最少主机数',
+		label: '扫描检测最少来源数',
 		group: 'behavior',
 		kind: 'number',
 		min: 3,
 		max: 100_000,
-		help: '时间窗口内发现的最少主机数；修改后需重启 Sentinel 服务。'
+		help: '时间窗口内扫描同一目的地址的最少来源数；修改后需重启 Sentinel 服务。'
 	},
 	{
 		key: 'behavior_scan_window_secs',
