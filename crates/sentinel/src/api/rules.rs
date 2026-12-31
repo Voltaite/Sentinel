@@ -3803,6 +3803,7 @@ mod tests {
                     "alert tcp any any -> any any (msg:\"from version\"; classtype:trojan-activity; sid:1; rev:1;)",
                 ),
             )],
+            &[],
         )
         .unwrap();
         versions::switch_current(&rules_dir, version).unwrap();
@@ -3927,7 +3928,7 @@ mod tests {
                 verified: true,
             };
             let text = rule.signature.clone().unwrap_or_default();
-            versions::write_version(&rules_dir, &manifest, &text, &[rule]).unwrap();
+            versions::write_version(&rules_dir, &manifest, &text, &[rule], &[]).unwrap();
         };
         write_version(
             v1,

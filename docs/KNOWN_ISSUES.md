@@ -108,18 +108,38 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   要求；社区主机导出（urlhaus-api/threatfox-api）有每日下载字节限额，超限返回
   HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，
   含部分下载）。ThreatFox 规则约 29–38 MB、URLhaus 约 58–60 MB（第三方报告，未用
-  有效 key 实测），单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB），
-  下载超时默认 75 分钟、更新预算
-  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
-  （默认 3 小时；含更新内自动回滚，75 分钟只按单源下载超时计，多源共享预算）、
-  手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`，
+  有效 key 实测），单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB、
+  单归档数据文件总量 128 MiB、跨源聚合总量 256 MiB）；2026-12-31 实测 URLhaus
+  导出 206 MiB，距上限余量约 50 MiB，再增长需上调 `MAX_SOURCE_BYTES`（内存中
+  会多保留一份完整响应）。下载不设单请求总超时，改为连接超时 30 秒 + 读取/空闲
+  超时 180 秒（每次成功读取后重置），仅瞬时错误（超时、非 TLS 的 connect/DNS、
+  明确 body 流中断）fetch 内重试 3 次（2s/5s/10s）；TLS 证书/Builder/非法 header/
+  HTTP 非 2xx 不重试；body 中途失败重试是整份重下，不是断点续传（206 MiB 慢链路
+  会从头重传）；更新预算
+  `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（默认 8 小时；
+  含更新内自动回滚，多源共享预算）、手动回滚预算
+  `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`，
   `rules.check_timeout_ms` 默认 900000（15 分钟，上限 3600000）、
   `rules.reload_timeout_ms` 默认 180000、`rules.min_rules_ratio` 默认 0.5
-  （以配置/代码为准）。
-  2026-12-19 实测：到 abuse.ch/ET Open 约 15–36 KiB/s，58 MiB 最慢约 68 分钟、
-  整轮最慢约 128 分钟、合成 142.6 MB 候选 `suricata -T` 537s；60 MB 合成规则
-  解析约 0.8s、整轮峰值内存约 1–2 GiB（含 `suricata -T` 最大约 2.5 GiB），
-  29–60 MB 文件现有流程可行。下载源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松
+  （以配置/代码为准）。2026-12-31 实测 206 MiB URLhaus 在 44.160 约 15.5 KiB/s，
+  约需 3.8 小时（8 小时预算覆盖）。
+  2026-12-19 实测：到 abuse.ch/ET Open 约 15–36 KiB/s，合成 142.6 MB 候选
+  `suricata -T` 537s；60 MB 合成规则解析约 0.8s、整轮峰值内存约 1–2 GiB（含
+  `suricata -T` 最大约 2.5 GiB）。归档规则源附带的数据文件（`.lst`/`.txt`）随
+  版本落盘：保留归档相对路径并剥离一层 `rules/` 前缀（`ipfire/dbl` 无 `rules/`
+  前缀、`pawpatrules`/`mirage` 有），拒绝绝对路径/`..`/非普通文件/非 UTF-8/
+  任意路径组件保留名/父子路径冲突；同归档重复路径先出现保留并计数，内容不同
+  warning（总大小保守计入）；跨源同路径或父子冲突保留先出现源、同内容去重、
+  不同内容 warning，单归档 128 MiB、跨源聚合 256 MiB（超限本轮失败），聚合峰值
+  内存约 2 倍，且比较当前版本 aux（`aux_diff_against_current`）会把旧版本数据
+  文件全部读入内存，与聚合峰值叠加（当前约 27 MB 级可接受，后续可改哈希/流式
+  比较）；额外占用磁盘（如 `ipfire/dbl` 约 27 MB/版本，5 版本约 135 MB）；
+  Sentinel 不校验数据集内容类型（`.lst` 是否 base64 由运行期 Suricata 校验），
+  本地 `overrides_dir` 不加载 `.lst`；`--check` 的 message 在数据文件变化时附
+  `data files +A -R ~C` 计数（当前版本 aux 目录不可读时保守按有变化/重建处理并
+  标注 unreadable）且仍零写入；规则不变只改数据文件也会生成新版本并 reload；
+  被拒候选（含聚合超限）仍保留 `last_download` 缓存，`last_good`/`current` 不变。
+  下载源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松
   解析：畸形行跳过并在日志 warning 计数（最多保留前 3 条行错误，日志展示首条
   并脱敏），header 含非 ASCII 视为畸形行，`|xx|` 转义/CRLF/空行注释正常处理，
   有效规则保留；本地 `overrides_dir` 仍严格解析。ThreatFox/URLhaus 在 429 或失败
@@ -153,8 +173,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     时间约束。手动回滚 `sentinel rules rollback` 预算 =
     `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；规则更新（含更新失败时的自动
     回滚 `rollback_to`）预算 =
-    `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
-    （默认 3 小时；75 分钟只按单源下载超时计，多源共享预算）。手动重载 API 的
+    `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+    （默认 8 小时；下载无单请求总超时，多源共享预算）。手动重载 API 的
     command socket 路径用 `reload_timeout_ms` 整体超时，socket 不可用回退 helper
     仍用 180 秒 `COMMAND_TIMEOUT`。
 - **规避**：在 <https://auth.abuse.ch/> 免费注册 Auth-Key 并在“设置 → 规则调度”

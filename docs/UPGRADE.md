@@ -489,7 +489,8 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
      `rules.check_timeout_ms` 管 `suricata -T`，两者独立。手动回滚
      `sentinel rules rollback` 预算 = `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；
      规则更新（含更新失败时的自动回滚 `rollback_to`）预算 =
-     `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`。
+     `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`；下载无单请求
+     总超时（连接 30 秒 + 读取空闲 180 秒 + 3 次瞬时网络错误重试）。
 - 若部署使用 **settings applied 配置**（SQLite `config_versions` 当前生效快照覆盖
   启动时的 `sentinel.toml`）：只改磁盘 TOML 不会改变当前生效配置，需在 WebUI
   设置页导入 TOML 后点击顶栏「保存」（`POST /api/v1/settings/import` 并自动
@@ -534,9 +535,10 @@ ThreatFox `/downloads/` 自 2026-10-21 起返回 HTTP 410，abuse.ch 所有 v2 �
   超限返回 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为
   文件大小 4 倍，含部分下载）；ThreatFox 规则约 29–38 MB、URLhaus 约 58–60 MB
   （第三方报告，未用有效 key 实测），单源响应上限 256 MiB（归档解压 512 MiB、
-  单成员 64 MiB），下载超时默认 75 分钟、更新预算
-  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
-  （默认 3 小时；含更新内自动回滚，75 分钟只按单源下载超时计，多源共享预算）、
+  单成员 64 MiB、归档数据文件总量 128 MiB）；下载无单请求总超时（连接 30 秒 +
+  读取空闲 180 秒 + 3 次瞬时网络错误重试），更新预算
+  `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （默认 8 小时；含更新内自动回滚，多源共享预算）、
   手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`，
   `rules.check_timeout_ms` 默认 900000（15 分钟，上限 3600000）、`rules.reload_timeout_ms`
   默认 180000（覆盖 reload 命令等待与 settle 内 stats 轮询，

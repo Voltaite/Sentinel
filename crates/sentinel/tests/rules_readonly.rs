@@ -92,6 +92,7 @@ fn setup_versions(rules_dir: &Path) {
         "alert tcp any any -> any any (msg:\"one\"; sid:1; rev:1;)\n\
          alert tcp any any -> any any (msg:\"two\"; sid:2; rev:1;)\n",
         &v1_rules,
+        &[],
     )
     .unwrap();
     let v2_rules = vec![
@@ -112,6 +113,7 @@ fn setup_versions(rules_dir: &Path) {
         "alert tcp any any -> any any (msg:\"two\"; sid:2; rev:2;)\n\
          alert tcp any any -> any any (msg:\"three\"; sid:3; rev:1;)\n",
         &v2_rules,
+        &[],
     )
     .unwrap();
     versions::switch_current(rules_dir, v2).unwrap();
@@ -129,6 +131,7 @@ fn setup_versions(rules_dir: &Path) {
         &manifest("20260103T000000Z", "2026-01-03T00:00:00Z", 1, true),
         "alert tcp any any -> any any (msg:\"outside\"; sid:99; rev:1;)\n",
         &outside_rules,
+        &[],
     )
     .unwrap();
     std::os::unix::fs::symlink(
@@ -484,6 +487,7 @@ async fn missing_corrupt_and_symlinked_version_files_map_to_404_not_500() {
                 1,
                 "alert tcp any any -> any any (msg:\"degraded\"; sid:88; rev:1;)",
             )],
+            &[],
         )
         .unwrap();
         let directory = versions::version_dir(&rules_dir, name);
@@ -766,6 +770,7 @@ async fn version_manifest_urls_mask_configured_literal_keys_and_keep_templates()
         &version_manifest,
         "alert tcp any any -> any any (msg:\"one\"; sid:1; rev:1;)\n",
         &rules_rows,
+        &[],
     )
     .unwrap();
     let app = test_app_with_sources(
@@ -871,6 +876,7 @@ async fn version_manifest_urls_mask_active_secret_for_removed_source() {
         &version_manifest,
         "alert tcp any any -> any any (msg:\"one\"; sid:1; rev:1;)\n",
         &rules_rows,
+        &[],
     )
     .unwrap();
 

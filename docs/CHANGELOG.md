@@ -2,6 +2,87 @@
 
 ## 未发布
 
+### 规则归档数据文件随版本落盘与慢速下载重试（2026-12-31，分支 `feat/rule-aux-data-files`）
+
+**背景**
+
+44.160 上 `rules update` 因 `detect-dataset: failed to set up dataset
+'pawpatrules_chrome_l'` 失败：归档解包只保留 `.rules`，候选/版本目录没有
+Suricata `dataset` 引用的 `.lst`/`.txt` 数据文件；另外 URLhaus 导出 206 MiB
+在慢链路下约 15.5 KiB/s，旧 75 分钟单请求总超时必然失败，瞬时网络错误也没有
+重试。
+
+**主要变化**
+
+- `crates/sentinel/src/rules/source.rs`：归档解析新增 `ParsedPayload` /
+  `AuxFile`，在 `.rules` 之外收集 `.lst`、`.txt` 数据文件（原样字节，不做
+  base64 校验），保留归档内相对路径并剥离一层前置 `rules/` 前缀（`rules/*.lst`
+  → `*.lst`、`rules/datasets/*.lst` → `datasets/*.lst`、无前缀的
+  `datasets/*.txt` 不变）；路径安全校验复用 `validate_member_path`（绝对路径、
+  `..`、符号链接、非普通文件拒绝）；单成员 64 MiB、数据文件总量 128 MiB。
+  `parse_archive_limited` / 既有 `archives_only_load_rules_members` 语义保持
+  （非白名单扩展名忽略）。路径校验拒绝非 UTF-8 与控制字符组件、任意路径组件
+  命中保留版本/staging 文件名（含 `manifest.json/x.lst`、`candidate.rules/x.lst`）、
+  同归档/聚合父子和路径冲突；同归档重复路径
+  先出现保留并计数/内容不同 warning（总大小保守计入）。新增 `aggregate_aux_files`
+  与 `AuxReport`：按 `rules.sources` 顺序聚合，同路径/父子冲突先出现源保留、
+  同内容去重、不同内容记 warning；跨源聚合总量 `MAX_AGGREGATE_AUX_BYTES = 256 MiB`
+  超限管线走 `fail()` 拒绝；管线日志限流 20 条详情并输出汇总统计。
+- `crates/sentinel/src/rules/mod.rs`：下载/304/last_good 回退三条路径都调用
+  `parse_payload_with_aux` 并携带数据文件；候选组装后聚合数据文件并写入
+  `staging/run-*/`（与 `candidate.rules` 同目录，保留相对路径）供 `suricata -T`
+  按规则文件目录解析；`--check` 仍零写入。版本写入时把聚合后的数据文件写进
+  `versions/<version>/`（与 `sentinel.rules` 同级，`current/<path>` 可供运行时
+  按 `default-rule-path` 解析）；数据文件变化而规则不变时也会生成新版本。
+  下载改为连接超时 30 秒 + 读取/空闲超时 180 秒（不再有单请求总超时），
+  fetch 内对瞬时发送/读取错误重试 3 次（2s/5s/10s），HTTP 非 2xx 不重试；错误
+  文案保留 `download failed:` 前缀并区分 timeout / connection error /
+  response body error。仅瞬时错误（`is_timeout()`、非 TLS 的 connect/DNS、明确
+  body 流中断）重试；TLS 证书/rustls 握手错误、Builder/非法 header、HTTP 非
+  2xx 不重试；body 中途失败重试是整份重下，不是断点续传。`MAX_SOURCE_BYTES`
+  保持 256 MiB（206 MiB 导出余量约 50 MiB）。`UPDATE_BUDGET` 下限提高到 8 小时
+  （默认预算 `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`）。
+  `--check` 在数据文件有变化时 message 附 `data files +A -R ~C` 计数（当前版本
+  aux 目录不可读时保守按有变化/重建并标注 unreadable；规则不变只改数据文件也
+  生成新版本并 reload）。candidate/aux 写 staging 失败走 `fail()` 记录状态并
+  释放锁；被拒候选（含聚合超限）仍保留 `last_download` 缓存。
+- `crates/sentinel/src/rules/versions.rs`：`write_version` 新增 `aux_files`
+  参数，写入前用统一校验拒绝穿越/绝对路径/非 UTF-8/非 `.lst`/`.txt` 扩展名/
+  任意组件保留文件名/重复与父子路径冲突；中途失败删除本次新建版本目录；
+  `VersionManifest` 结构不变，`list_versions` 完整版本判定仍只需三件套
+  （旧版本无数据文件仍合法），prune/rollback/reload 失败删除沿用整目录操作。
+- `crates/sentinel/src/rules/schedule.rs`：调度循环等待期间每 30 秒复查
+  `status.json`，取 `min(scheduled, retry)`（retry 更晚不推迟 daily slot；状态
+  读取失败保留上次 retry deadline），让手动 CLI/API 更新失败写入的 `next_retry`
+  在提前于 daily slot 时生效。
+- 文档：`deploy/rules/README.md`、`docs/{ADMIN,ARCHITECTURE,KNOWN_ISSUES,RUNBOOK,UPGRADE,CHANGELOG}.md`、
+  `CONTEXT.md` 同步数据文件落盘/冲突策略/`suricata -T` 与运行期路径依据、下载
+  超时与重试语义；未改 API/OpenAPI/配置键/Web/默认源列表。
+
+**验证**
+
+- 测试服务器（`scripts/remote.sh`）：`cargo fmt --all -- --check`、`cargo clippy
+  -p sentinel --all-targets -- -D warnings` 通过；`cargo test -p sentinel --lib
+  rules` **185 passed / 0 failed / 2 ignored**（新增归档提取/路径安全/父子冲突/
+  总量上限/跨源冲突聚合/版本写入与旧版本兼容/下载重试与超时文案/调度
+  next_retry 单测），
+  `cargo test -p sentinel --lib config::tests` **43 passed / 0 failed**；
+  `cargo test -p sentinel --test rules_pipeline` **24 passed / 0 failed**（新增
+  候选 staging/版本/回滚/`--check` 零写入、仅 aux 变化新版本 reload+回滚、304/
+  cached 回退与跨源冲突管线测试），`cargo test -p sentinel --test rules_readonly`
+  **6 passed / 0 failed**；`cargo test --workspace` 通过（默认 ignored 未跑）。
+
+**已知限制**
+
+- 数据文件仅来自规则归档；本地 `overrides_dir` 不支持 `.lst`/`.txt` 数据文件。
+- 数据文件内容不做语法/base64 校验，由 `suricata -T` 与运行期 Suricata 判定。
+- 多源同路径/父子路径冲突只保留先出现源并 warning，不合并内容；跨源聚合上限
+  256 MiB，聚合峰值内存约为该总量 2 倍，比较当前版本 aux 时还会读入旧数据文件
+  （当前约 27 MB 级可接受，后续可改哈希/流式比较）；每版本额外占用数据文件磁盘
+  （如 `ipfire/dbl` 约 27 MB/版本，5 版本约 135 MB）。
+- 更新仍受 8 小时总预算约束，多源同时极慢时可能耗尽预算；body 中途失败重试会
+  整份重下，206 MiB 慢链路场景可能重复耗时。
+
 ### 新增持续更新规则源、规则源分组与规则级去重（2026-12-31，分支 `feat/rule-categories-dedupe`）
 
 **背景**
