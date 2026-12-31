@@ -46,7 +46,15 @@ const ruleSourceUrls = [
 	'https://feodotracker.abuse.ch/',
 	'https://github.com/stamparm/ipsum',
 	'https://unlicense.org/',
-	'https://www.spamhaus.com/data-access/abusech-api/'
+	'https://www.spamhaus.com/data-access/abusech-api/',
+	'https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz',
+	'https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules',
+	'https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz',
+	'https://dbl.ipfire.org/lists/suricata.tar.gz',
+	'https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz',
+	'https://creativecommons.org/licenses/by-nc-sa/4.0/',
+	'https://creativecommons.org/licenses/by/4.0/',
+	'https://www.gnu.org/licenses/gpl-3.0.html'
 ];
 
 describe('AppFooter', () => {
@@ -87,6 +95,15 @@ describe('about page', () => {
 		expect(aboutPage).toContain('abuse.ch URLhaus');
 		expect(aboutPage).toContain('abuse.ch ThreatFox');
 		expect(aboutPage).toContain('IPsum');
+		expect(aboutPage).toContain('PAW Patrules');
+		expect(aboutPage).toContain('The Hunters Ledger');
+		expect(aboutPage).toContain('OFFSEQ Mirage');
+		expect(aboutPage).toContain('IPFire DBL');
+		expect(aboutPage).toContain('AntiPhishing');
+		expect(aboutPage).toContain('CC BY-NC-SA 4.0');
+		expect(aboutPage).toContain('CC-BY-4.0');
+		expect(aboutPage).toContain('CC-BY-SA-4.0');
+		expect(aboutPage).toContain('GPL-3.0');
 		expect(aboutPage).toContain('abuse.ch Feodo Tracker');
 		expect(aboutPage).toContain('待法务确认');
 		expect(aboutPage).toContain('/usr/share/doc/sentinel/THIRD_PARTY.md');
@@ -99,7 +116,7 @@ describe('about page', () => {
 		expect(aboutPage).toContain('Crates');
 		expect(aboutPage).toContain('https://creativecommons.org/licenses/by-sa/4.0/');
 		expect(aboutPage).toContain('CC BY-SA 4.0');
-		expect(aboutPage).toContain('2026-12-23');
+		expect(aboutPage).toContain('2026-12-31');
 		expect(aboutPage).not.toContain('overflow-hidden');
 	});
 

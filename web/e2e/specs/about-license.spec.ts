@@ -17,7 +17,15 @@ const RULE_SOURCE_URLS = [
 	'https://feodotracker.abuse.ch/',
 	'https://github.com/stamparm/ipsum',
 	'https://unlicense.org/',
-	'https://www.spamhaus.com/data-access/abusech-api/'
+	'https://www.spamhaus.com/data-access/abusech-api/',
+	'https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz',
+	'https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules',
+	'https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz',
+	'https://dbl.ipfire.org/lists/suricata.tar.gz',
+	'https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz',
+	'https://creativecommons.org/licenses/by-nc-sa/4.0/',
+	'https://creativecommons.org/licenses/by/4.0/',
+	'https://www.gnu.org/licenses/gpl-3.0.html'
 ];
 
 async function assertNoHorizontalOverflow(
@@ -91,6 +99,15 @@ async function expectAboutContent(main: Locator): Promise<void> {
 	await expect(main).toContainText('URLhaus');
 	await expect(main).toContainText('ThreatFox');
 	await expect(main).toContainText('IPsum');
+	await expect(main).toContainText('PAW Patrules');
+	await expect(main).toContainText('The Hunters Ledger');
+	await expect(main).toContainText('OFFSEQ Mirage');
+	await expect(main).toContainText('IPFire DBL');
+	await expect(main).toContainText('AntiPhishing');
+	await expect(main).toContainText('CC BY-NC-SA 4.0');
+	await expect(main).toContainText('CC-BY-4.0');
+	await expect(main).toContainText('CC-BY-SA-4.0');
+	await expect(main).toContainText('GPL-3.0');
 	await expect(main).toContainText('MaxMind GeoLite2');
 	await expect(main).toContainText(GEOIP_ATTRIBUTION);
 	await expect(main).toContainText('Suricata');
@@ -102,7 +119,7 @@ async function expectAboutContent(main: Locator): Promise<void> {
 	await expect(main).toContainText('cobe');
 	await expect(main).toContainText('Crates');
 	await expect(main).toContainText('CC BY-SA 4.0');
-	await expect(main).toContainText('2026-12-23');
+	await expect(main).toContainText('2026-12-31');
 	const mapSource = main.getByRole('link', { name: 'World map blank without borders' });
 	await expect(mapSource).toBeVisible();
 	await expect(mapSource).toHaveAttribute(

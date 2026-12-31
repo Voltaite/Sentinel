@@ -4,6 +4,7 @@
 	import type { RuleSource } from '$lib/api/client';
 	import {
 		displayRuleMessage,
+		groupRuleSources,
 		sourceDescription,
 		sourceDisplayName,
 		sourceFormatLabel,
@@ -48,12 +49,20 @@
 				<span>消息</span>
 			</div>
 			<ul class="divide-y divide-line">
-				{#each sources as source (source.name)}
-					{@const badge = sourceStatusMeta(source.status)}
-					{@const description = sourceDescription(source.name)}
+				{#each groupRuleSources(sources) as group (group.category)}
 					<li
-						class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover lg:min-h-10 lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-start lg:gap-2"
+						class="border-b border-line bg-sunken px-3 py-1.5 text-[11px] leading-[16px] font-semibold text-ink-2"
+						data-rule-source-group={group.category}
 					>
+						{group.label}
+					</li>
+					{#each group.entries as entry (entry.source.name)}
+						{@const source = entry.source}
+						{@const badge = sourceStatusMeta(source.status)}
+						{@const description = sourceDescription(source.name)}
+						<li
+							class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 px-3 py-2 text-[12px] transition-colors duration-150 hover:bg-row-hover lg:min-h-10 lg:grid-cols-[minmax(0,1.35fr)_58px_78px_64px_140px_112px_minmax(0,1.1fr)] lg:items-start lg:gap-2"
+						>
 						<div class="col-span-2 min-w-0 lg:col-span-1">
 							<span class="block text-[11px] text-ink-3 lg:hidden">规则源</span>
 							<span class="font-medium text-ink">{sourceDisplayName(source.name)}</span>
@@ -134,7 +143,8 @@
 								—
 							{/if}
 						</div>
-					</li>
+						</li>
+					{/each}
 				{/each}
 			</ul>
 		</div>

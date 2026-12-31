@@ -195,6 +195,19 @@ async function assertFits(locator: Locator, context: string): Promise<void> {
 	).toBeLessThanOrEqual(metrics.clientWidth + 1);
 }
 
+async function expectRuleSourceGroups(root: Locator | Page): Promise<void> {
+	const groups = root.locator('[data-rule-source-group]');
+	await expect(groups).toHaveCount(4);
+	expect(
+		await groups.evaluateAll((elements) =>
+			elements.map((element) => element.getAttribute('data-rule-source-group'))
+		)
+	).toEqual(['ips', 'url', 'tool', 'other']);
+	expect(
+		(await groups.allTextContents()).map((label) => label.replace(/\s+/g, ' ').trim())
+	).toEqual(['IPS 规则', 'URL', '恶意工具', '其他']);
+}
+
 test('settings rule sources show Chinese descriptions for all default sources, including disabled and unconfigured ones', async ({
 	page
 }) => {
@@ -208,6 +221,7 @@ test('settings rule sources show Chinese descriptions for all default sources, i
 	await expect(page.getByTestId('settings-page')).toBeVisible();
 	await selectSettingsGroup(page, '规则调度');
 	await expect(page.getByRole('list', { name: '规则源列表' })).toBeVisible();
+	await expectRuleSourceGroups(page);
 
 	for (const theme of THEMES) {
 		await ensureTheme(page, theme);
@@ -271,6 +285,7 @@ test('rules page source table shows Chinese descriptions and stays inside the vi
 		.locator('section')
 		.filter({ has: page.getByRole('heading', { name: '规则源状态', exact: true }) });
 	await expect(panel).toBeVisible();
+	await expectRuleSourceGroups(panel);
 
 	for (const theme of THEMES) {
 		await ensureTheme(page, theme);
@@ -330,4 +345,39 @@ test('rules page source table shows Chinese descriptions and stays inside the vi
 			).toContainText('已禁用');
 		}
 	}
+});
+
+test('empty rule source groups are hidden', async ({ page }) => {
+	test.setTimeout(120_000);
+	const state = readState();
+	const base = state.open.url;
+	await mockApis(page, base);
+	await page.route('**/api/v1/rules/sources**', async (route) => {
+		if (route.request().method() !== 'GET') {
+			await route.continue();
+			return;
+		}
+		await fulfillJson(route, {
+			items: RULE_SOURCE_VIEWS.filter(
+				(source) => source.name === 'et/open' || source.name === 'abuse.ch/urlhaus'
+			)
+		});
+	});
+
+	await page.goto(`${base}/rules`);
+	await expect(page.getByRole('heading', { name: '规则管理' })).toBeVisible();
+	const panel = page
+		.locator('section')
+		.filter({ has: page.getByRole('heading', { name: '规则源状态', exact: true }) });
+	await expect(panel).toBeVisible();
+	const groups = panel.locator('[data-rule-source-group]');
+	await expect(groups).toHaveCount(2);
+	expect(
+		await groups.evaluateAll((elements) =>
+			elements.map((element) => element.getAttribute('data-rule-source-group'))
+		)
+	).toEqual(['ips', 'url']);
+	expect((await groups.allTextContents()).map((label) => label.trim())).toEqual(['IPS 规则', 'URL']);
+	await expect(panel).not.toContainText('恶意工具');
+	await expect(panel).not.toContainText('其他');
 });

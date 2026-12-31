@@ -487,6 +487,74 @@ async fn the_pipeline_switches_checks_fails_and_rolls_back() {
 }
 
 #[tokio::test]
+async fn pipeline_dedupes_same_sid_and_content_before_and_after_overrides() {
+    let dir = temp_dir("dedupe");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let config = config(&dir, binary);
+    std::fs::create_dir_all(&config.rules.overrides_dir).unwrap();
+    std::fs::write(
+        config.rules.overrides_dir.join("local.rules"),
+        "alert tcp any any -> any any (msg:\"local duplicate\"; content:\"l\"; sid:2010935; rev:1;)\n\
+         alert tcp any any -> any any (msg:\"local unique\"; content:\"m\"; sid:9000101; rev:1;)\n",
+    )
+    .unwrap();
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(4, 0);
+    let et = b"alert tcp any any -> any any (msg:\"remote first\"; content:\"x\"; sid:2010935; rev:1;)\n\
+             alert tcp any any -> any any (msg:\"remote same sid\"; content:\"y\"; sid:2010935; rev:1;)\n\
+             alert tcp any any -> any any (msg:\"remote first\"; content:\"x\"; sid:2010936; rev:9;)\n\
+             alert tcp any any -> any any (msg:\"remote unique\"; content:\"z\"; sid:2010937; rev:1;)\n";
+    let feed = b"alert tcp any any -> any any (msg:\"feed second\"; content:\"w\"; sid:2010935; rev:1;)\n\
+                 alert tcp any any -> any any (msg:\"feed unique\"; content:\"k\"; sid:2010938; rev:1;)\n";
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("et/open".to_owned(), et.to_vec()),
+        ("local-feed".to_owned(), feed.to_vec()),
+    ]));
+
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.rules, 4,
+        "remote first + two unique feed/local rules"
+    );
+    let rows = rule_rows(&store).await;
+    let by_sid: HashMap<i64, String> = rows
+        .iter()
+        .map(|(sid, source, _)| (*sid, source.clone()))
+        .collect();
+    assert_eq!(by_sid.get(&2010935).map(String::as_str), Some("et/open"));
+    assert_eq!(by_sid.get(&2010937).map(String::as_str), Some("et/open"));
+    assert_eq!(by_sid.get(&2010938).map(String::as_str), Some("local-feed"));
+    assert_eq!(by_sid.get(&9000101).map(String::as_str), Some("local"));
+    assert!(!by_sid.contains_key(&2010936), "identical content dropped");
+
+    let version = outcome.version.as_deref().unwrap();
+    let manifest = versions::read_manifest(&config.rules.rules_dir, version).unwrap();
+    assert_eq!(manifest.rules_total, 4);
+    assert_eq!(manifest.overrides.local, 2, "local count is pre-dedupe");
+    let source_counts: HashMap<&str, u64> = manifest
+        .sources
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.rules))
+        .collect();
+    assert_eq!(source_counts.get("et/open"), Some(&4));
+    assert_eq!(source_counts.get("local-feed"), Some(&2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn check_is_read_only_and_last_good_survives_rejections() {
     let dir = temp_dir("last-good");
     let good_binary = dir.join("suricata-ok");

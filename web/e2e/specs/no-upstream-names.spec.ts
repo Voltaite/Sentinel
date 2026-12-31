@@ -25,7 +25,16 @@ const FORBIDDEN_NAMES: ReadonlyArray<{ name: string; pattern: RegExp }> = [
 	{ name: 'MaxMind', pattern: /maxmind/i },
 	{ name: 'GeoLite', pattern: /geolite/i },
 	{ name: 'DB-IP', pattern: /db-?ip/i },
-	{ name: 'et/open', pattern: /\bet\/open\b/i }
+	{ name: 'et/open', pattern: /\bet\/open\b/i },
+	{ name: 'pawpatrules', pattern: /pawpatrules/i },
+	{ name: 'PAW', pattern: /\bpaw\b/i },
+	{ name: 'hunters-ledger', pattern: /hunters-ledger/i },
+	{ name: 'offseq', pattern: /offseq/i },
+	{ name: 'mirage', pattern: /mirage/i },
+	{ name: 'ipfire', pattern: /ipfire/i },
+	{ name: 'DBL', pattern: /\bdbl\b/i },
+	{ name: 'julioliraup', pattern: /julioliraup/i },
+	{ name: 'antiphishing', pattern: /antiphishing/i }
 ];
 
 const SOURCES = [
@@ -169,6 +178,31 @@ const NTP_STATUS = {
 const GEOIP_ATTRIBUTION =
 	'This product includes GeoLite Data created by MaxMind, available from';
 
+const RAW_ALERT_NOTE = 'keep   spacing';
+const RAW_ALERT_RECORD = JSON.stringify(
+	{
+		event_type: 'alert',
+		alert: {
+			signature:
+				'PAW Patrules The Hunters Ledger OFFSEQ Mirage IPFire DBL julioliraup AntiPhishing',
+			rule_source: 'the-hunters-ledger/open'
+		},
+		rule_source: 'pawpatrules',
+		scanner_source: 'offseq/mirage',
+		domain_source: 'ipfire/dbl',
+		phishing_source: 'julioliraup/antiphishing',
+		source_url: 'https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz',
+		feed_url: 'https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules',
+		mirror_url: 'https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz',
+		blocklist_url: 'https://dbl.ipfire.org/lists/suricata.tar.gz',
+		github_url:
+			'https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz',
+		note: RAW_ALERT_NOTE
+	},
+	null,
+	2
+);
+
 async function fulfillJson(route: Route, body: unknown): Promise<void> {
 	await route.fulfill({
 		status: 200,
@@ -191,6 +225,21 @@ async function mockRulesApis(page: Page): Promise<void> {
 		}
 		if (pathname === '/api/v1/rules/sources') {
 			await fulfillJson(route, { items: RULE_SOURCE_VIEWS });
+			return;
+		}
+		await route.continue();
+	});
+}
+
+async function mockAlertRaw(page: Page): Promise<void> {
+	await page.route('**/api/v1/alerts/*/raw**', async (route) => {
+		const request = route.request();
+		const pathname = new URL(request.url()).pathname;
+		if (request.method() === 'GET' && /^\/api\/v1\/alerts\/[^/]+\/raw$/.test(pathname)) {
+			await fulfillJson(route, {
+				alert_id: HIGH_ALERT.alertId,
+				raw: RAW_ALERT_RECORD
+			});
 			return;
 		}
 		await route.continue();
@@ -319,6 +368,15 @@ const FORBIDDEN_ATTRIBUTE_PATTERNS: ReadonlyArray<{ name: string; source: string
 	{ name: 'MaxMind', source: 'maxmind' },
 	{ name: 'GeoLite', source: 'geolite' },
 	{ name: 'DB-IP', source: 'db-?ip' },
+	{ name: 'pawpatrules', source: 'pawpatrules' },
+	{ name: 'PAW', source: '(^|[^a-z0-9])paw([^a-z0-9]|$)' },
+	{ name: 'hunters-ledger', source: 'hunters-ledger' },
+	{ name: 'offseq', source: 'offseq' },
+	{ name: 'mirage', source: 'mirage' },
+	{ name: 'ipfire', source: 'ipfire' },
+	{ name: 'DBL', source: '(^|[^a-z0-9])dbl([^a-z0-9]|$)' },
+	{ name: 'julioliraup', source: 'julioliraup' },
+	{ name: 'antiphishing', source: 'antiphishing' },
 	{ name: 'auth_key/auth-key', source: 'auth[-_]?key' },
 	{ name: 'storage_clickhouse', source: 'storage_clickhouse' },
 	{ name: 'ingest_eve', source: 'ingest_eve' }
@@ -405,6 +463,7 @@ test('customer pages hide upstream and open-source component names outside /abou
 	const base = state.auth.url;
 
 	await mockRulesApis(page);
+	await mockAlertRaw(page);
 	await mockNtpStatus(page);
 
 	// --- Anonymous login page ---
@@ -454,8 +513,16 @@ test('customer pages hide upstream and open-source component names outside /abou
 			res.request().method() === 'GET'
 	);
 	await drawer.getByRole('button', { name: '查看原始告警记录' }).click();
-	expect((await rawResponsePromise).status()).toBe(200);
-	await expect(drawer.locator('pre').filter({ hasText: '{}' }).first()).toBeVisible();
+	const rawResponse = await rawResponsePromise;
+	expect(rawResponse.status()).toBe(200);
+	const rawPayload = (await rawResponse.json()) as { raw: string };
+	expect(rawPayload.raw).toContain('pawpatrules');
+	expect(rawPayload.raw).toContain('julioliraup');
+	const rawPreview = drawer.locator('pre').filter({ hasText: RAW_ALERT_NOTE }).first();
+	await expect(rawPreview).toBeVisible();
+	await expect(rawPreview).not.toContainText(
+		/pawpatrules|\bpaw\b|hunters-ledger|offseq|mirage|ipfire|\bdbl\b|julioliraup|antiphishing/i
+	);
 	await expectNoLegacyRawAttributes(page, '/alerts drawer raw record');
 	await expectNoUpstreamNames(page, '/alerts drawer raw record', '原始告警记录');
 	await drawer.getByRole('button', { name: '关闭', exact: true }).click();

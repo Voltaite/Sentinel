@@ -367,6 +367,11 @@ describe('rule source badges', () => {
 		expect(groupRuleSourceLabel('abuse.ch/sslbl-cert')).toBe('恶意证书指纹规则');
 		expect(groupRuleSourceLabel('abuse.ch/threatfox')).toBe('恶意软件情报规则');
 		expect(groupRuleSourceLabel('abuse.ch/urlhaus')).toBe('恶意 URL 拦截规则');
+		expect(groupRuleSourceLabel('pawpatrules')).toBe('扩展检测规则');
+		expect(groupRuleSourceLabel('the-hunters-ledger/open')).toBe('威胁活动检测规则');
+		expect(groupRuleSourceLabel('offseq/mirage')).toBe('攻击者情报规则');
+		expect(groupRuleSourceLabel('ipfire/dbl')).toBe('恶意域名拦截规则');
+		expect(groupRuleSourceLabel('julioliraup/antiphishing')).toBe('钓鱼站点拦截规则');
 		expect(groupRuleSourceLabel('ipsum')).toBe('恶意扫描 IP 规则');
 		expect(groupRuleSourceLabel('local')).toBe('本地自定义规则');
 		expect(groupRuleSourceLabel('behavior')).toBe('行为检测规则');
@@ -385,6 +390,11 @@ describe('rule source badges', () => {
 			'abuse.ch/sslbl-cert',
 			'abuse.ch/threatfox',
 			'abuse.ch/urlhaus',
+			'pawpatrules',
+			'the-hunters-ledger/open',
+			'offseq/mirage',
+			'ipfire/dbl',
+			'julioliraup/antiphishing',
 			'ipsum',
 			'local',
 			'behavior',
@@ -392,7 +402,7 @@ describe('rule source badges', () => {
 			'unknown'
 		]) {
 			expect(groupRuleSourceLabel(key)).not.toMatch(
-				/abuse\.ch|threatfox|urlhaus|sslbl|emerging|et\/open|ipsum/i
+				/abuse\.ch|threatfox|urlhaus|sslbl|emerging|et\/open|ipsum|pawpatrules|\bpaw\b|hunters-ledger|offseq|mirage|ipfire|\bdbl\b|julioliraup|antiphishing/i
 			);
 		}
 	});

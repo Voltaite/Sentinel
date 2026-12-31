@@ -106,8 +106,10 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 #### 规则源
 
 - 默认规则源由 `crates/sentinel/src/config.rs` 的 `default_rule_sources()` 定义，共四个：`et/open`、`abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，默认全部 `enabled = true`。
+- `config/sentinel.example.toml` 在上述四源之后额外显式列出 5 个持续更新源：`pawpatrules`、`the-hunters-ledger/open`、`offseq/mirage`、`ipfire/dbl`、`julioliraup/antiphishing`（均 `enabled = true`）；`default_rule_sources()` 保持不变，仅未写 `[[rules.sources]]` 时生效。许可见 `deploy/rules/LICENSES.md`、`docs/THIRD_PARTY.md` 与 `/about`。
 - ThreatFox / URLhaus 需要 `auth_key`（URL 模板占位 `{auth_key}`）；缺 key 时状态为 `needs_auth_key`，跳过且不发请求、不计失败。
 - 可选 `ip-list` 源（IPsum 格式，默认不启用，最多 1 个，SID 段 `908000000..=908999999`）。
+- 前端规则源按三类分组展示：IPS 规则（`et/open`、`local`、`pawpatrules`、`the-hunters-ledger/open`）、URL（`abuse.ch/urlhaus`、`ipfire/dbl`、`julioliraup/antiphishing`）、恶意工具（`abuse.ch/threatfox`、`abuse.ch/sslbl-cert`、`offseq/mirage`、`ipsum`、旧兼容源），未知归「其他」；固定顺序 ips → url → tool → other，空组不显示（`web/src/lib/rules/format.ts` 的 `ruleSourceCategory`）。
 - 本地规则与覆盖目录 `/etc/sentinel/rules/overrides`（`disable.conf` / `enable.conf` / `modify.conf` 与本地 `*.rules`，来源名 `local`，SID >= 1,000,000）。
 - 默认列表已移除 feodotracker / sslbl-ja3；`feodo-csv` 解析器保留用于兼容旧配置。
 - 每日调度总开关 `rules.enabled` 默认 `false`（`config/sentinel.example.toml`）；关闭时仅不启动每日任务，手动 `sentinel rules update` 与 API 触发的更新不受影响。`daily_at` 默认 `03:00 UTC`，抖动 300 秒，失败重试 15 分钟 / 1 小时 / 6 小时，连续 3 次失败记 error。
@@ -117,8 +119,8 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 1. 下载：初始 URL 在配置校验时拒绝非 HTTPS（除非显式允许）以及内嵌凭据的 userinfo / 敏感 query 参数；仅重定向目标额外拒绝回环、私有、链路本地地址。单文件 64 MiB、单源 256 MiB 限制，总超时 75 分钟。
 2. 计算并记录 SHA-256，并安全解包：解压上限 512 MiB、最多 10000 成员（未见与上游摘要/签名比对）。
-3. 解析与 SID 冲突检查。
-4. 应用覆盖项与本地规则。
+3. 解析与去重：候选顺序即优先级（`rules.sources` 配置顺序、源内文件顺序，先出现者保留）；同源/跨源同 SID 保留先出现者，内容不同记 warning；不同 SID 但检测内容完全相同（忽略 `sid` 与 `rev`）只保留第一条并计数；`find_sid_conflicts` 保留为兜底。
+4. 应用覆盖项与本地规则（应用后再次去重）。
 5. 合并候选集。
 6. `suricata -T -S <candidate> -l <tmplog>` 预检（`rules.check_timeout_ms` 默认 900000 ms，即 15 分钟，上限 3600000 ms；失败或超时不触碰线上）。
 7. 原子切换 `rules/current` 符号链接。
@@ -130,6 +132,7 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 - 互斥：`<rules_dir>/.lock` 上 `flock`（文件锁）。
 - 预算：规则更新（含更新内自动回滚 `rollback_to`）`max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`，手动回滚 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；`min_rules_ratio` 默认 0.5（`--force` 跳过）。
 - `--check` 只下载、解析并输出 diff，不切换。
+- 去重：`parse::dedupe_rules(&mut Vec<Rule>) -> DedupeReport` 在候选组装后与 `overrides.apply` 后各调用一次；同 SID 保留先出现者并在内容不同时 warning（日志限制逐条条数并汇总总数，info 输出统计）；不同 SID 相同 `content_key` 只留第一条并计数；`find_sid_conflicts` 仍做兜底检查。
 - 规则状态记录：ClickHouse `rule_updates`（TTL 180 天）保存每次更新历史；`rule_sources`（ReplacingMergeTree 快照，无 TTL）保存各源当前状态，查询当前状态用 `FINAL` 或按 `ts` 取最大；SQLite `rule_sids` 保存当前生效版本的 SID 元数据。
 - 版本目录与 `current`、last_good/last_download 缓存、未验证 current 的补标等细节见 `CONTEXT.md`。
 
@@ -645,7 +648,7 @@ API 查询 / SSE（2s 轮询）/ WebUI（告警详情：交互内容页签自动
 ```
 上游规则源（HTTPS） / 本地 overrides
    ▼
-规则更新 9 步流水线（下载→安全解包→解析/冲突检查→覆盖与本地规则→合并→
+规则更新 9 步流水线（下载→安全解包→解析/去重/冲突检查→覆盖与本地规则→合并→
 suricata -T→切换 rules/current→command socket reload→stats 校验/回滚）
    │  失败/超阈值回滚并重载，写 rule_updates / rule_sources
    ▼

@@ -10,6 +10,18 @@
 | `abuse.ch/threatfox` | `https://threatfox-api.abuse.ch/v2/files/exports/{auth_key}/threatfox_suricata.rules` | `rules` | URL 路径 Auth-Key；abuse.ch Terms |
 | `abuse.ch/urlhaus` | `https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suricata.rules` | `rules` | URL 路径 Auth-Key；abuse.ch Terms |
 
+`config/sentinel.example.toml` 在上述四源之后还显式列出 5 个持续更新的源
+（`enabled = true`；`default_rule_sources()` 默认四源不变，仅未写
+`[[rules.sources]]` 时生效）：
+
+| 源名 | URL | format | 说明 |
+|---|---|---|---|
+| `pawpatrules` | `https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz` | `tar.gz` | CC BY-NC-SA 4.0（站点原文；含非商用限制）；扩展检测规则 |
+| `the-hunters-ledger/open` | `https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules` | `rules` | CC-BY-4.0；需要 Suricata ≥8.0.0；威胁活动检测规则 |
+| `offseq/mirage` | `https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz` | `tar.gz` | CC-BY-4.0；需要 Suricata ≥8.0.0；攻击者情报规则 |
+| `ipfire/dbl` | `https://dbl.ipfire.org/lists/suricata.tar.gz` | `tar.gz` | CC-BY-SA-4.0；恶意域名拦截规则 |
+| `julioliraup/antiphishing` | `https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz` | `tar.gz` | GPL-3.0；钓鱼站点拦截规则 |
+
 `abuse.ch/feodotracker` 与 `abuse.ch/sslbl-ja3` 已从默认列表移除（原因见“上游
 可用性”）；`feodo-csv` 格式解析器保留供旧配置兼容，自定义源仍可用。这个目录是
 模板和说明，不是运行时目录；运行时路径由配置决定：
@@ -48,7 +60,8 @@ enabled = true
   配置校验强制最多允许 **1 个** `ip-list` 源，避免多个 ip-list 源共用同一 SID
   段；SID 段为 `908000000..=908999999`，上限 1,000,000 条，
   `sid = 908000000 + index`。该段不保留给其他格式源或本地规则，若它们占用
-  相同 SID，更新时由 `find_sid_conflicts` 报 fatal 并拒绝候选。
+  相同 SID，更新时先按候选顺序去重并保留先出现者（内容不同记 warning），
+  `find_sid_conflicts` 仅作为兜底检查。
 - 解析规则：逐行 trim，跳过空行与 `#` 开头注释；接受 IPv4 单地址与 IPv4 CIDR
   （前缀只接受纯 ASCII 十进制 `/1`..`/32`，无前导 `+` 或前导零，`/024`、`/+24`、
   `/032`、`/0`、`/33` 均视为畸形行；`/32` 归一化为裸 IP）；非 `/32` 的 CIDR
@@ -137,8 +150,22 @@ SID 规划注意：
   `9200001-9200099`；也避开 IPsum 源段 `908000000-908999999`、上游 ET 段
   `2,000,000-2,799,999` 以及上游情报/证书源区间：固定快照中 `sslbl-cert`
   当前位于 `903200000-903210956`，URLhaus/ThreatFox 等也有各自高位段。
-  SID 在同一候选集中重复/冲突会在更新时被拒绝（同源重复为 warning，跨源
-  冲突为 fatal）。
+  SID 在同一候选集中重复时，更新流程先按候选顺序去重：候选顺序即优先级
+  （`rules.sources` 配置顺序，源内按文件顺序，先出现者保留）；同源或跨源同
+  SID 保留先出现的规则，内容不同时记 warning，不再因跨源同 SID fatal；
+  不同 SID 但检测内容完全相同（忽略 `sid` 与 `rev`）只保留第一条并计数。
+  `find_sid_conflicts` 仍保留为兜底检查。
+- 本地规则在 `overrides.apply` 中追加到远程源规则之后，并对全部规则统一执行
+  `disable.conf`/`enable.conf`/`modify.conf`；随后第二次去重仍按先出现者优先，
+  因此本地规则若与远程源同 SID 或同检测内容（忽略 `sid`/`rev`），保留的是先
+  出现的远程源副本。`disable.conf` 的 `source:` 选择器只作用于应用覆盖时尚存在
+  的规则：被第一次去重丢弃的副本不再参与选择，按来源禁用该副本不会顺带禁用
+  另一来源保留下来的规则。
+- 来源计数口径：`rule_sources.rules`、`rules status`/`list-sources` 与
+  `manifest.sources[].rules` 记录各源去重前解析/下载到的规则数，各源之和可能
+  大于最终合并规则数（`rules_total`）；`manifest.overrides.local` 是
+  `overrides_dir` 中 `*.rules` 加载的本地规则条数（去重与 `disable.conf` 之前），
+  不一定是最终保留的 `local` 规则数。
 - 规则作用域建议用 `any`/`$HOME_NET`、`$HTTP_SERVERS` 组合，避免只依赖
   `$EXTERNAL_NET -> $HOME_NET`；`msg` 使用统一前缀（不要以 `ET INFO ` 开头），
   `classtype` 使用当前 `classification.config` 中存在的类别。
@@ -210,10 +237,15 @@ Suricata 没运行时更新仍会安装新版本，但 manifest 保持
 让整源失败，也因 Suricata `-T` 会因此报错）；`|xx|` 十六进制转义原样保留，
 CRLF、空行与注释行正常处理。本地 `overrides_dir` 的 `*.rules` 仍严格解析并报错。
 空 payload 或全部行畸形得到无规则，仍按“空/无规则视为失败”回退 last good；
-SID 冲突与 `min_rules_ratio` 语义不变。
+候选组装后在覆盖项前后各执行一次 `dedupe_rules`（同 SID 保留先出现者，内容
+不同记 warning；不同 SID 相同检测内容去重并计数），`find_sid_conflicts` 保留为
+兜底；`min_rules_ratio` 语义不变。
 
 `rules.min_rules_ratio`（默认 0.5）拒绝比上一 accepted 版本小太多的候选；
-上游合法大幅缩水时用 `sentinel rules update --force` 跳过该检查。
+上游合法大幅缩水时用 `sentinel rules update --force` 跳过该检查。从引入规则级
+去重之前的版本升级时，旧 manifest 的 `rules_total` 含未去重的重复规则，首次
+更新后的去重候选可能低于 0.5 而被比例检查拒绝，此时可用一次
+`sentinel rules update --force` 完成迁移。
 
 `rules update` 和 `rules rollback` 会用 `<rules_dir>/.lock` 互斥，CLI 与
 `serve` 调度不会同时切换/删除版本；每次更新/回滚有总时间预算，超时记为

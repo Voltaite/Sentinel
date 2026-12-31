@@ -849,11 +849,16 @@ async fn run_update_inner(
         .await);
     }
 
+    // Accumulate both dedupe passes so one update logs at most one warning
+    // batch (20 details + omitted count) and one summary info line.
+    let mut dedupe_totals = parse::DedupeReport::default();
+    extend_dedupe_report(&mut dedupe_totals, parse::dedupe_rules(&mut candidate));
     let conflicts = parse::find_sid_conflicts(&candidate);
     for warning in &conflicts.warnings {
         warn!(target: "sentinel::rules", "{warning}");
     }
     if let Some(conflict) = &conflicts.fatal {
+        log_dedupe_report(&dedupe_totals);
         return Err(fail(
             config,
             &mut status,
@@ -869,6 +874,7 @@ async fn run_update_inner(
     let override_report = match overrides.apply(&mut candidate) {
         Ok(report) => report,
         Err(err) => {
+            log_dedupe_report(&dedupe_totals);
             return Err(fail(
                 config,
                 &mut status,
@@ -882,6 +888,7 @@ async fn run_update_inner(
         }
     };
     if candidate.is_empty() {
+        log_dedupe_report(&dedupe_totals);
         return Err(fail(
             config,
             &mut status,
@@ -893,6 +900,8 @@ async fn run_update_inner(
         )
         .await);
     }
+    extend_dedupe_report(&mut dedupe_totals, parse::dedupe_rules(&mut candidate));
+    log_dedupe_report(&dedupe_totals);
     let conflicts = parse::find_sid_conflicts(&candidate);
     for warning in &conflicts.warnings {
         warn!(target: "sentinel::rules", "{warning}");
@@ -1882,6 +1891,34 @@ fn failed_entry(source: &RuleSourceConfig, message: String) -> SourceManifestEnt
         status: "failed".to_owned(),
         message: Some(source::redact_error_text(source, &message)),
     }
+}
+
+fn extend_dedupe_report(total: &mut parse::DedupeReport, report: parse::DedupeReport) {
+    total.removed_same_sid += report.removed_same_sid;
+    total.removed_same_content += report.removed_same_content;
+    total.warnings.extend(report.warnings);
+}
+
+/// Maximum per-duplicate detail warnings logged in one update run.
+const MAX_DEDUPE_WARNINGS_LOGGED: usize = 20;
+
+fn log_dedupe_report(report: &parse::DedupeReport) {
+    for warning in report.warnings.iter().take(MAX_DEDUPE_WARNINGS_LOGGED) {
+        warn!(target: "sentinel::rules", "{warning}");
+    }
+    if report.warnings.len() > MAX_DEDUPE_WARNINGS_LOGGED {
+        warn!(
+            target: "sentinel::rules",
+            "{} more duplicate-SID warnings omitted",
+            report.warnings.len() - MAX_DEDUPE_WARNINGS_LOGGED
+        );
+    }
+    info!(
+        target: "sentinel::rules",
+        "rule dedupe removed {} duplicate-SID rules and {} identical-content rules",
+        report.removed_same_sid,
+        report.removed_same_content
+    );
 }
 
 fn stored_rule(rule: &Rule) -> StoredRule {

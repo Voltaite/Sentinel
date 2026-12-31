@@ -130,16 +130,24 @@ python3；启用 systemd（含 `--destdir --systemd` 暂存单元）会在写任
   数据目录。
 - 安装后按需修改 `/etc/sentinel/sentinel.toml`：ClickHouse 连接与密码、监听地址
   （默认 `127.0.0.1:8080`，管理面不要直接暴露公网）、`auth.require_auth`
-  （默认 `true`）、规则源（示例配置列出默认四个源：`et/open`、
-  `abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，后两者 URL
-  模板含 `{auth_key}`，保持 `[rules].enabled = false`；启用前确认网络与规则源
-  许可，并在“设置 → 规则调度”的“规则源访问密钥”密码框或 secret store 配置 Auth-Key 后 apply、
-  重启 `sentinel serve`；未配置 Auth-Key 的 `{auth_key}` 源状态为
-  `needs_auth_key`，不会发请求也不计该源失败；Auth-Key 可在 <https://auth.abuse.ch/>
-  免费注册）。旧 URLhaus/ThreatFox 导出地址已返回 410，需使用示例中的 v2 模板；
-  示例配置另含可选示例源 IPsum（`ipsum`，`format = "ip-list"`，The Unlicense，
-  **默认不启用**，仅注释形式；启用需手工加入配置并重启，噪声偏高）；许可与署名
-  要求见 `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`。
+  （默认 `true`）、规则源（示例配置共列出 9 个源：默认四个源 `et/open`、
+  `abuse.ch/sslbl-cert`、`abuse.ch/threatfox`、`abuse.ch/urlhaus`，以及 5 个
+  持续更新源 `pawpatrules`、`the-hunters-ledger/open`、`offseq/mirage`、
+  `ipfire/dbl`、`julioliraup/antiphishing`；`default_rule_sources()` 仍只含
+  默认四源，仅未显式写 `[[rules.sources]]` 时生效。默认四源中的
+  `abuse.ch/threatfox`、`abuse.ch/urlhaus` URL 模板含 `{auth_key}`，保持
+  `[rules].enabled = false`；启用前确认网络与规则源许可，并在“设置 → 规则调度”
+  的“规则源访问密钥”密码框或 secret store 配置 Auth-Key 后 apply、重启
+  `sentinel serve`；未配置 Auth-Key 的 `{auth_key}` 源状态为 `needs_auth_key`，
+  不会发请求也不计该源失败；Auth-Key 可在 <https://auth.abuse.ch/> 免费注册。
+  5 个额外源中 `the-hunters-ledger/open`、`offseq/mirage` 需要 Suricata
+  ≥8.0.0；`pawpatrules` 为 CC BY-NC-SA 4.0（含非商用限制，商用前需自行确认）；
+  `julioliraup/antiphishing` 为 GPL-3.0，示例 URL 指向上游 main 分支；
+  `ipfire/dbl` 为 CC-BY-SA-4.0，另外两个为 CC-BY-4.0）。旧 URLhaus/ThreatFox
+  导出地址已返回 410，需使用示例中的 v2 模板；示例配置另含可选示例源 IPsum
+  （`ipsum`，`format = "ip-list"`，The Unlicense，**默认不启用**，仅注释形式；
+  启用需手工加入配置并重启，噪声偏高）；许可与署名要求见
+  `deploy/rules/LICENSES.md` 与 `docs/THIRD_PARTY.md`。
 - 告警载荷与流元数据采集已写入两个 Suricata 模板（`alert` 下
   `payload`/`payload-printable`/`payload-length`/`payload-buffer-size: 4kb`，`metadata`
   下 `rule.metadata` + `flow: true`）。安装新版本或升级模板后需要执行

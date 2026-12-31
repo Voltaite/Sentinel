@@ -70,6 +70,16 @@ export function sourceDisplayName(name: string): string {
 			return '恶意软件情报规则';
 		case 'abuse.ch/urlhaus':
 			return '恶意 URL 拦截规则';
+		case 'pawpatrules':
+			return '扩展检测规则';
+		case 'the-hunters-ledger/open':
+			return '威胁活动检测规则';
+		case 'offseq/mirage':
+			return '攻击者情报规则';
+		case 'ipfire/dbl':
+			return '恶意域名拦截规则';
+		case 'julioliraup/antiphishing':
+			return '钓鱼站点拦截规则';
 		case 'ipsum':
 			return '恶意扫描 IP 规则';
 		case 'local':
@@ -92,6 +102,11 @@ const SOURCE_DISPLAY_KEYS = [
 	'abuse.ch/sslbl-cert',
 	'abuse.ch/threatfox',
 	'abuse.ch/urlhaus',
+	'pawpatrules',
+	'the-hunters-ledger/open',
+	'offseq/mirage',
+	'ipfire/dbl',
+	'julioliraup/antiphishing',
 	'ipsum',
 	'local',
 	'abuse.ch/feodotracker',
@@ -99,6 +114,86 @@ const SOURCE_DISPLAY_KEYS = [
 	'behavior',
 	'protocol_anomaly'
 ] as const;
+
+export type RuleSourceCategory = 'ips' | 'url' | 'tool' | 'other';
+
+/** Fixed display order for rule source groups; empty groups are omitted. */
+export const RULE_SOURCE_CATEGORY_ORDER: readonly RuleSourceCategory[] = [
+	'ips',
+	'url',
+	'tool',
+	'other'
+];
+
+const RULE_SOURCE_CATEGORY_BY_NAME: Record<string, RuleSourceCategory> = {
+	'et/open': 'ips',
+	local: 'ips',
+	pawpatrules: 'ips',
+	'the-hunters-ledger/open': 'ips',
+	'abuse.ch/urlhaus': 'url',
+	'ipfire/dbl': 'url',
+	'julioliraup/antiphishing': 'url',
+	'abuse.ch/threatfox': 'tool',
+	'abuse.ch/sslbl-cert': 'tool',
+	'offseq/mirage': 'tool',
+	ipsum: 'tool',
+	'abuse.ch/feodotracker': 'tool',
+	'abuse.ch/sslbl-ja3': 'tool'
+};
+
+/** Group a rule source key into one of the four customer-facing categories. */
+export function ruleSourceCategory(name: string): RuleSourceCategory {
+	const trimmed = (name ?? '').trim();
+	return RULE_SOURCE_CATEGORY_BY_NAME[trimmed] ?? 'other';
+}
+
+export function ruleSourceCategoryLabel(category: RuleSourceCategory): string {
+	switch (category) {
+		case 'ips':
+			return 'IPS 规则';
+		case 'url':
+			return 'URL';
+		case 'tool':
+			return '恶意工具';
+		default:
+			return '其他';
+	}
+}
+
+export interface RuleSourceGroupEntry<T> {
+	source: T;
+	index: number;
+}
+
+export interface RuleSourceGroup<T> {
+	category: RuleSourceCategory;
+	label: string;
+	entries: RuleSourceGroupEntry<T>[];
+}
+
+/**
+ * Group configured sources in the fixed category order, keeping the original
+ * source index for row test ids and omitting categories with no sources.
+ */
+export function groupRuleSources<T extends { name: string }>(
+	sources: readonly T[]
+): RuleSourceGroup<T>[] {
+	const buckets = new Map<RuleSourceCategory, RuleSourceGroup<T>>();
+	for (const category of RULE_SOURCE_CATEGORY_ORDER) {
+		buckets.set(category, {
+			category,
+			label: ruleSourceCategoryLabel(category),
+			entries: []
+		});
+	}
+	sources.forEach((source, index) => {
+		const bucket = buckets.get(ruleSourceCategory(source.name));
+		bucket?.entries.push({ source, index });
+	});
+	return RULE_SOURCE_CATEGORY_ORDER.map((category) => buckets.get(category)).filter(
+		(group): group is RuleSourceGroup<T> => Boolean(group && group.entries.length > 0)
+	);
+}
 
 /** Resolve a customer-facing source display name back to its raw source key. */
 export function sourceKeyFromDisplayName(name: string): string | null {
@@ -127,6 +222,16 @@ export function sourceDescription(name: string): string | null {
 			return '按 IP、域名、URL 等指标识别恶意软件活动';
 		case 'abuse.ch/urlhaus':
 			return '精确匹配并拦截恶意 URL';
+		case 'pawpatrules':
+			return '覆盖恶意工具、脆弱系统、横向移动与影子 IT 等可疑流量';
+		case 'the-hunters-ledger/open':
+			return '基于公开恶意活动调查补充威胁检测规则';
+		case 'offseq/mirage':
+			return '按蜜罐观测到的攻击者地址、请求路径与 User-Agent 匹配';
+		case 'ipfire/dbl':
+			return '按域名匹配恶意软件、钓鱼与不良内容站点';
+		case 'julioliraup/antiphishing':
+			return '按域名与 URL 匹配钓鱼站点';
 		case 'ipsum':
 			return '汇总高风险 IP，拦截扫描与滥用主机';
 		case 'local':
@@ -171,6 +276,11 @@ const RULE_SOURCE_KEYS = [
 	'abuse.ch/urlhaus',
 	'abuse.ch/sslbl-ja3',
 	'et/open',
+	'pawpatrules',
+	'the-hunters-ledger/open',
+	'offseq/mirage',
+	'ipfire/dbl',
+	'julioliraup/antiphishing',
 	'ipsum',
 	'behavior',
 	'protocol_anomaly'

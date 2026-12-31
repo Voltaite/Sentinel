@@ -1,4 +1,4 @@
-import { redactUpstreamNames } from './format';
+import { redactUpstreamDomains, redactUpstreamNames } from './format';
 
 /** Customer-readable view of a protocol anomaly event; internal keys never leave this module. */
 export interface AnomalyEvidenceView {
@@ -30,7 +30,7 @@ const LAYER_LABELS: Record<string, string> = {
 // ordinary technical words such as `event`, `even`, `every` and `decoder`
 // stay intact while `.`, `_`, `-` and digits around it are still matched.
 const STRONG_BRAND_TOKEN_PATTERN =
-	/(?:suricata|clickhouse|threatfox|abuse\.ch|sslbl|urlhaus|feodotracker|feodo|ipsum|maxmind|geolite2?|db-?ip|emerging[ _-]?threats|et[_/-]open)(?:\d+)?/gi;
+	/(?:suricata|clickhouse|threatfox|abuse\.ch|sslbl|urlhaus|feodotracker|feodo|ipsum|maxmind|geolite2?|db-?ip|emerging[ _-]?threats|et[_/-]open|pawpatrules|patrules|the-hunters-ledger|hunters-ledger|offseq|mirage|ipfire|julioliraup|antiphishing|(?<![A-Za-z])paw(?![A-Za-z])|(?<![A-Za-z])dbl(?![A-Za-z]))(?:\d+)?/gi;
 const EVE_TOKEN_PATTERN = /(?<![A-Za-z])eve(?:\d+)?(?![A-Za-z])/gi;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -116,7 +116,10 @@ function removeBrandTokens(text: string, pattern: RegExp): string {
 }
 
 function neutralizeBrands(text: string): string {
-	let result = removeBrandTokens(text, STRONG_BRAND_TOKEN_PATTERN);
+	// Remove known feed domains/URLs as a unit before token removal so
+	// `https://rules.pawpatrules.fr/...` does not degrade into a host fragment.
+	let result = redactUpstreamDomains(text);
+	result = removeBrandTokens(result, STRONG_BRAND_TOKEN_PATTERN);
 	result = removeBrandTokens(result, EVE_TOKEN_PATTERN);
 	result = redactUpstreamNames(result);
 	result = result.replace(/([._-]){2,}/g, '$1');
