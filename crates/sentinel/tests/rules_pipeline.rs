@@ -13,8 +13,8 @@
 //!    version and its `rule_sids` rows.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sentinel::config::{
@@ -308,6 +308,546 @@ async fn label_rows(store: &SqliteStore) -> Vec<(i64, String, String, String)> {
     .fetch_all(store.pool())
     .await
     .unwrap()
+}
+
+fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    use std::io::Write;
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, *path, *data).unwrap();
+    }
+    let tar = builder.into_inner().unwrap();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&tar).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn write_override_files(dir: &std::path::Path, modify_conf: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("disable.conf"), "").unwrap();
+    std::fs::write(dir.join("enable.conf"), "").unwrap();
+    std::fs::write(dir.join("modify.conf"), modify_conf).unwrap();
+    std::fs::write(dir.join("local.rules"), "").unwrap();
+}
+
+fn auxiliary_tar_source(name: &str, file: &str) -> RuleSourceConfig {
+    RuleSourceConfig {
+        name: name.to_owned(),
+        url: format!("https://example.test/{file}"),
+        auth_key: None,
+        enabled: true,
+        format: RuleSourceFormat::TarGz,
+    }
+}
+
+#[tokio::test]
+async fn auxiliary_data_files_are_staged_installed_aggregated_and_rolled_back() {
+    let dir = temp_dir("aux-pipeline");
+    let binary = dir.join("suricata-aux");
+    // The fake `suricata -T` verifies the data files sit next to the candidate
+    // rules file (Suricata resolves relative dataset paths against the rules
+    // file directory first).
+    script(
+        &binary,
+        r#"candidate=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -S) shift; candidate="$1" ;;
+  esac
+  shift
+done
+dir=$(dirname "$candidate")
+test -f "$dir/datasets/uas.lst" || { echo "missing datasets/uas.lst" >&2; exit 1; }
+test -f "$dir/paw_ips.lst" || { echo "missing paw_ips.lst" >&2; exit 1; }
+test -f "$dir/datasets/ipfire.txt" || { echo "missing datasets/ipfire.txt" >&2; exit 1; }
+exit 0"#,
+    );
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![
+        auxiliary_tar_source("paw", "paw.tar.gz"),
+        auxiliary_tar_source("ipfire", "ipfire.tar.gz"),
+    ];
+    write_override_files(&config.rules.overrides_dir, "");
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(2, 0);
+    let paw_v1 = tar_gz(&[
+        (
+            "rules/paw.rules",
+            b"alert ip any any -> any any (msg:\"paw\"; sid:2010935; rev:1;)\n",
+        ),
+        ("rules/datasets/uas.lst", b"UA/1.0\n"),
+        ("rules/paw_ips.lst", b"203.0.113.1\n"),
+    ]);
+    let ipfire_v1 = tar_gz(&[
+        (
+            "ipfire.rules",
+            b"alert ip any any -> any any (msg:\"ipfire\"; sid:2010936; rev:1;)\n",
+        ),
+        ("datasets/uas.lst", b"UA/1.0\n"),
+        ("datasets/ipfire.txt", b"198.51.100.0/24\n"),
+    ]);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        ("paw".to_owned(), paw_v1.clone()),
+        ("ipfire".to_owned(), ipfire_v1.clone()),
+    ]));
+
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let first_version = first.version.clone().unwrap();
+    assert_eq!(first.rules, 2);
+    let current = config.rules.rules_dir.join("current");
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+    assert_eq!(
+        std::fs::read(current.join("paw_ips.lst")).unwrap(),
+        b"203.0.113.1\n"
+    );
+    assert_eq!(
+        std::fs::read(current.join("datasets/ipfire.txt")).unwrap(),
+        b"198.51.100.0/24\n"
+    );
+    assert!(
+        std::fs::read_dir(&config.rules.staging_dir)
+            .unwrap()
+            .next()
+            .is_none(),
+        "staging run directory must be cleaned up"
+    );
+
+    // --check writes nothing (no version, no staging dir, no source cache).
+    let status_before = std::fs::read(config.rules.rules_dir.join("status.json")).unwrap();
+    let state_before = std::fs::read(config.rules.sources_dir.join("paw.json")).unwrap();
+    let versions_before = versions::list_versions(&config.rules.rules_dir)
+        .unwrap()
+        .len();
+    fetcher.set(
+        "paw",
+        tar_gz(&[
+            (
+                "rules/paw.rules",
+                b"alert ip any any -> any any (msg:\"paw\"; sid:2010935; rev:2;)\n",
+            ),
+            ("rules/datasets/uas.lst", b"UA/2.0\n"),
+            ("rules/paw_ips.lst", b"203.0.113.1\n"),
+        ]),
+    );
+    let check = run_update(
+        &config,
+        None,
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions {
+            check_only: true,
+            ..UpdateOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(check.changed, 1);
+    assert_eq!(
+        versions::list_versions(&config.rules.rules_dir)
+            .unwrap()
+            .len(),
+        versions_before
+    );
+    assert_eq!(
+        std::fs::read(config.rules.rules_dir.join("status.json")).unwrap(),
+        status_before
+    );
+    assert_eq!(
+        std::fs::read(config.rules.sources_dir.join("paw.json")).unwrap(),
+        state_before
+    );
+    assert!(
+        std::fs::read_dir(&config.rules.staging_dir)
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+
+    // Second update replaces the data files; rollback restores the old ones.
+    let second = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let second_version = second.version.clone().unwrap();
+    assert_ne!(first_version, second_version);
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/2.0\n"
+    );
+    let rolled = run_rollback(&config, store.pool(), None, &sender)
+        .await
+        .unwrap();
+    assert_eq!(rolled.version.as_deref(), Some(first_version.as_str()));
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+    assert_eq!(
+        std::fs::read(current.join("paw_ips.lst")).unwrap(),
+        b"203.0.113.1\n"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn auxiliary_data_files_survive_304_and_cached_fallbacks() {
+    let dir = temp_dir("aux-cache");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![auxiliary_tar_source("paw", "paw.tar.gz")];
+    write_override_files(&config.rules.overrides_dir, "2010935 msg=\"one\"\n");
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(1, 0);
+    let archive = tar_gz(&[
+        (
+            "rules/paw.rules",
+            b"alert ip any any -> any any (msg:\"paw\"; sid:2010935; rev:1;)\n",
+        ),
+        ("rules/datasets/uas.lst", b"UA/1.0\n"),
+    ]);
+    let fetcher = FakeFetcher::new(HashMap::from([("paw".to_owned(), archive)]));
+
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let current = config.rules.rules_dir.join("current");
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+
+    // 304 Not Modified: the cached archive is re-parsed for its data files.
+    write_override_files(&config.rules.overrides_dir, "2010935 msg=\"two\"\n");
+    fetcher.mark_not_modified("paw");
+    let second = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(second.version, first.version);
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+    assert!(
+        second
+            .sources
+            .iter()
+            .any(|source| source.name == "paw" && source.status == "not-modified")
+    );
+
+    // A broken download falls back to last_good; its archive still carries
+    // the data files into the new version.
+    write_override_files(&config.rules.overrides_dir, "2010935 msg=\"three\"\n");
+    fetcher.allow_modified("paw");
+    fetcher.set("paw", Vec::new());
+    let third = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(third.version, second.version);
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+    assert!(
+        third
+            .sources
+            .iter()
+            .any(|source| source.name == "paw" && source.status == "cached")
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn auxiliary_only_changes_create_a_version_reload_and_rollback() {
+    let dir = temp_dir("aux-only");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![auxiliary_tar_source("paw", "paw.tar.gz")];
+    write_override_files(&config.rules.overrides_dir, "");
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(1, 0);
+    let rule = b"alert ip any any -> any any (msg:\"paw\"; sid:2010935; rev:1;)\n";
+    let fetcher = FakeFetcher::new(HashMap::from([(
+        "paw".to_owned(),
+        tar_gz(&[
+            ("rules/paw.rules", rule),
+            ("rules/datasets/uas.lst", b"UA/1.0\n"),
+            ("rules/extra.lst", b"extra\n"),
+        ]),
+    )]));
+    let first = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let v1 = first.version.clone().unwrap();
+    let current = config.rules.rules_dir.join("current");
+    assert_eq!(sender.reloads(), 1);
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+    assert_eq!(
+        std::fs::read(current.join("extra.lst")).unwrap(),
+        b"extra\n"
+    );
+
+    // Same rule text, only aux bytes change plus one file added and one removed.
+    fetcher.set(
+        "paw",
+        tar_gz(&[
+            ("rules/paw.rules", rule),
+            ("rules/datasets/uas.lst", b"UA/2.0\n"),
+            ("rules/new.txt", b"new\n"),
+        ]),
+    );
+    let status_before = std::fs::read(config.rules.rules_dir.join("status.json")).unwrap();
+    let versions_before = versions::list_versions(&config.rules.rules_dir)
+        .unwrap()
+        .len();
+    let check = run_update(
+        &config,
+        None,
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions {
+            check_only: true,
+            ..UpdateOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((check.added, check.removed, check.changed), (0, 0, 0));
+    assert!(
+        check.message.contains("data files +1 -1 ~1"),
+        "{}",
+        check.message
+    );
+    assert_eq!(
+        versions::list_versions(&config.rules.rules_dir)
+            .unwrap()
+            .len(),
+        versions_before
+    );
+    assert_eq!(
+        std::fs::read(config.rules.rules_dir.join("status.json")).unwrap(),
+        status_before
+    );
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+
+    let second = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    let v2 = second.version.clone().unwrap();
+    assert_ne!(v1, v2);
+    assert_eq!((second.added, second.removed, second.changed), (0, 0, 0));
+    assert_eq!(sender.reloads(), 2, "aux-only change must reload");
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/2.0\n"
+    );
+    assert_eq!(std::fs::read(current.join("new.txt")).unwrap(), b"new\n");
+    assert!(!current.join("extra.lst").exists());
+    assert!(
+        second.message.contains("data files +1 -1 ~1"),
+        "{}",
+        second.message
+    );
+
+    let rolled = run_rollback(&config, store.pool(), None, &sender)
+        .await
+        .unwrap();
+    assert_eq!(rolled.version.as_deref(), Some(v1.as_str()));
+    assert_eq!(sender.reloads(), 3);
+    assert_eq!(
+        std::fs::read(current.join("datasets/uas.lst")).unwrap(),
+        b"UA/1.0\n"
+    );
+    assert_eq!(
+        std::fs::read(current.join("extra.lst")).unwrap(),
+        b"extra\n"
+    );
+    assert!(!current.join("new.txt").exists());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn cross_source_auxiliary_conflicts_keep_the_first_source_in_pipeline() {
+    let dir = temp_dir("aux-conflict");
+    let binary = dir.join("suricata-ok");
+    script(&binary, "exit 0");
+    let mut config = config(&dir, binary);
+    config.rules.sources = vec![
+        auxiliary_tar_source("first", "first.tar.gz"),
+        auxiliary_tar_source("second", "second.tar.gz"),
+    ];
+    write_override_files(&config.rules.overrides_dir, "");
+    let store = SqliteStore::connect(&config.storage.sqlite.path)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let sender = FakeSender::new(2, 0);
+    let fetcher = FakeFetcher::new(HashMap::from([
+        (
+            "first".to_owned(),
+            tar_gz(&[
+                (
+                    "rules/first.rules",
+                    b"alert ip any any -> any any (msg:\"first\"; sid:2010935; rev:1;)\n",
+                ),
+                ("rules/datasets/shared.lst", b"first-source\n"),
+            ]),
+        ),
+        (
+            "second".to_owned(),
+            tar_gz(&[
+                (
+                    "second.rules",
+                    b"alert ip any any -> any any (msg:\"second\"; sid:2010936; rev:1;)\n",
+                ),
+                ("datasets/shared.lst", b"second-source\n"),
+            ]),
+        ),
+    ]));
+
+    #[derive(Clone)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = Buffer(Arc::clone(&buffer));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let outcome = run_update(
+        &config,
+        Some(store.pool()),
+        None,
+        &fetcher,
+        &sender,
+        UpdateOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(outcome.version.is_some());
+    assert_eq!(outcome.rules, 2);
+    assert!(
+        outcome
+            .sources
+            .iter()
+            .all(|source| source.status == "success")
+    );
+    let current = config.rules.rules_dir.join("current");
+    assert_eq!(
+        std::fs::read(current.join("datasets/shared.lst")).unwrap(),
+        b"first-source\n"
+    );
+    let log = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
+    assert!(
+        log.contains("auxiliary data file datasets/shared.lst"),
+        "{log}"
+    );
+    assert!(log.contains("source second"), "{log}");
+    assert!(log.contains("first"), "{log}");
+    let status = read_status(&config.rules).unwrap();
+    assert_eq!(status.consecutive_failures, 0);
+    assert!(status.last_error.is_none());
+    assert!(
+        status
+            .sources
+            .iter()
+            .all(|source| source.status == "success")
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]

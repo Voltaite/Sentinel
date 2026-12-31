@@ -117,12 +117,12 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 
 #### 规则更新 9 步流水线（`crates/sentinel/src/rules/mod.rs`）
 
-1. 下载：初始 URL 在配置校验时拒绝非 HTTPS（除非显式允许）以及内嵌凭据的 userinfo / 敏感 query 参数；仅重定向目标额外拒绝回环、私有、链路本地地址。单文件 64 MiB、单源 256 MiB 限制，总超时 75 分钟。
-2. 计算并记录 SHA-256，并安全解包：解压上限 512 MiB、最多 10000 成员（未见与上游摘要/签名比对）。
-3. 解析与去重：候选顺序即优先级（`rules.sources` 配置顺序、源内文件顺序，先出现者保留）；同源/跨源同 SID 保留先出现者，内容不同记 warning；不同 SID 但检测内容完全相同（忽略 `sid` 与 `rev`）只保留第一条并计数；`find_sid_conflicts` 保留为兜底。
-4. 应用覆盖项与本地规则（应用后再次去重）。
-5. 合并候选集。
-6. `suricata -T -S <candidate> -l <tmplog>` 预检（`rules.check_timeout_ms` 默认 900000 ms，即 15 分钟，上限 3600000 ms；失败或超时不触碰线上）。
+1. 下载：初始 URL 在配置校验时拒绝非 HTTPS（除非显式允许）以及内嵌凭据的 userinfo / 敏感 query 参数；仅重定向目标额外拒绝回环、私有、链路本地地址。单文件 64 MiB、单源 256 MiB（206 MiB URLhaus 导出余量约 50 MiB）；无单请求总超时，改用连接超时 30 秒 + 读取/空闲超时 180 秒（每次成功读取后重置），同一次 fetch 仅对瞬时网络错误（超时、非 TLS 的 connect/DNS、明确的 body 流中断）重试 3 次（2s/5s/10s，整份重下非断点续传），TLS 证书/Builder/非法 header/HTTP 非 2xx/重定向拒绝与超限不重试；错误文案保留 `download failed:` 前缀并区分 timeout/connection/response body。
+2. 计算并记录 SHA-256，并安全解包：解压上限 512 MiB、最多 10000 成员（未见与上游摘要/签名比对）；归档中的 `.lst`/`.txt` 成员作为 Suricata `dataset` 数据文件保留（原样字节，保留相对路径并剥离一层前置 `rules/` 目录，单成员 64 MiB、单归档总量 128 MiB；路径安全校验同规则成员，额外拒绝非 UTF-8、任意组件保留名和父子路径冲突，同归档重复路径保留先出现者并计数/warning）。
+3. 解析与去重：候选顺序即优先级（`rules.sources` 配置顺序、源内文件顺序，先出现者保留）；同源/跨源同 SID 保留先出现者，内容不同记 warning；不同 SID 但检测内容完全相同（忽略 `sid` 与 `rev`）只保留第一条并计数；`find_sid_conflicts` 保留为兜底。辅助数据文件同样按源顺序聚合：同路径或父子路径冲突保留先出现源，同内容去重，不同内容记 warning 并统计/限流；跨源聚合总量上限 256 MiB（超限整轮失败），聚合峰值内存约 2 倍。
+4. 应用覆盖项与本地规则（应用后再次去重；本地 `overrides_dir` 不加载 `.lst` 数据文件）。
+5. 合并候选集；候选规则与辅助数据文件一并写入 `staging/run-*/`（与 `candidate.rules` 同目录，数据文件保留相对路径）。
+6. `suricata -T -S <candidate> -l <tmplog>` 预检（`rules.check_timeout_ms` 默认 900000 ms，即 15 分钟，上限 3600000 ms；相对路径 `dataset` 由 Suricata 按规则文件目录优先解析；失败或超时不触碰线上）。
 7. 原子切换 `rules/current` 符号链接。
 8. 经 command socket 执行 `ruleset-reload-rules` 重载（`rules.reload_timeout_ms` 默认 180000 ms、上限 3600000 ms，覆盖 reload 命令等待与 `reload_settle_ms` 内 stats 轮询；其他命令仍用 `COMMAND_TIMEOUT` 180 秒）。
 9. 读取 `ruleset-stats`（settle 上限 `rules.reload_settle_ms` 默认 5000 ms，受总预算截断）与 `ruleset-failed-rules`（共用 settle 剩余时间）；失败规则超阈值则回滚并重载；保留最近 `rules.max_versions`（默认 5）个版本并写 `rule_updates`。
@@ -130,8 +130,8 @@ Sentinel 是**被动式网络 IDS**：通过旁挂 SPAN 采集流量，只做检
 流水线约束：
 
 - 互斥：`<rules_dir>/.lock` 上 `flock`（文件锁）。
-- 预算：规则更新（含更新内自动回滚 `rollback_to`）`max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`，手动回滚 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；`min_rules_ratio` 默认 0.5（`--force` 跳过）。
-- `--check` 只下载、解析并输出 diff，不切换。
+- 预算：规则更新（含更新内自动回滚 `rollback_to`）`max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`，手动回滚 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；`min_rules_ratio` 默认 0.5（`--force` 跳过）。
+- 版本落盘：`versions/<version>/` 除 `sentinel.rules`/`manifest.json`/`rules.jsonl` 外，把聚合后的辅助数据文件写到对应相对路径（如 `datasets/uas.lst`），`current` 指向版本目录后运行时按 `default-rule-path` 找到；写入中途失败会删除本次新建目录；回滚/reload 失败删除/prune 都操作整目录，旧版本无数据文件仍合法；数据文件变化而规则文本不变也会生成新版本。`--check` 只下载、解析并输出 diff（含 `data files +A -R ~C`），不写任何文件、不切换。
 - 去重：`parse::dedupe_rules(&mut Vec<Rule>) -> DedupeReport` 在候选组装后与 `overrides.apply` 后各调用一次；同 SID 保留先出现者并在内容不同时 warning（日志限制逐条条数并汇总总数，info 输出统计）；不同 SID 相同 `content_key` 只留第一条并计数；`find_sid_conflicts` 仍做兜底检查。
 - 规则状态记录：ClickHouse `rule_updates`（TTL 180 天）保存每次更新历史；`rule_sources`（ReplacingMergeTree 快照，无 TTL）保存各源当前状态，查询当前状态用 `FINAL` 或按 `ts` 取最大；SQLite `rule_sids` 保存当前生效版本的 SID 元数据。
 - 版本目录与 `current`、last_good/last_download 缓存、未验证 current 的补标等细节见 `CONTEXT.md`。
@@ -968,7 +968,7 @@ API 查询：overview/dashboard 计数（uniqExact 资产，排除误报 id）
 
 ### 7.2 规则与升级资源约束
 
-- `suricata -T` 超时由 `rules.check_timeout_ms` 控制（默认 900000 ms，上限 3600000 ms）；规则更新（含更新内自动回滚）预算 `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`、手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；reload 总预算 `rules.reload_timeout_ms` 默认 180000 ms（上限 3600000 ms，覆盖 reload 命令等待与 settle 内 stats 轮询；其他命令仍 180 秒）；helper `TimeoutStartSec=1800`。
+- `suricata -T` 超时由 `rules.check_timeout_ms` 控制（默认 900000 ms，上限 3600000 ms）；规则更新（含更新内自动回滚）预算 `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`、手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；下载无单请求总超时（连接 30 秒 + 读取空闲 180 秒 + 仅瞬时错误 fetch 内 3 次重试，整份重下非断点续传）；reload 总预算 `rules.reload_timeout_ms` 默认 180000 ms（上限 3600000 ms，覆盖 reload 命令等待与 settle 内 stats 轮询；其他命令仍 180 秒）；`serve` 调度每 30 秒复查 `status.json` 并取 `min(scheduled, retry)`；helper `TimeoutStartSec=1800`。
 - Suricata `MemoryMax=6G`（systemd drop-in）。
 - 规则更新持 `flock` 独占；`min_rules_ratio` 默认 0.5 防止规则源异常缩水；`--force` 为显式逃生口。
 

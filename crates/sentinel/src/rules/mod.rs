@@ -47,7 +47,7 @@ pub use crate::telemetry::RuleAlert;
 
 use self::parse::Rule;
 use self::reload::{CommandSender, CommandSocket, RulesetStats};
-use self::source::{Fetcher, HttpFetcher};
+use self::source::{AuxFile, Fetcher, HttpFetcher};
 use self::versions::{SourceManifestEntry, StoredRule, VersionManifest};
 
 /// `rule_updates` table name.
@@ -59,11 +59,14 @@ const RULE_SOURCES_TABLE: &str = "rule_sources";
 /// Suricata validation, reload and ClickHouse writes. Hitting the effective
 /// budget records a failure and releases the rules lock.
 ///
-/// Large abuse.ch exports take up to ~70 minutes each on a slow link and
-/// `suricata -T` over a ~150 MB merged candidate can take ~10 minutes, so the
-/// default floor is three hours. [`update_budget`] may grow beyond this floor
-/// when `check_timeout_ms` or `reload_timeout_ms` are configured higher.
-pub const UPDATE_BUDGET: StdDuration = StdDuration::from_secs(3 * 60 * 60);
+/// Downloads themselves have no total timeout (connect timeout plus read/idle
+/// timeout only), so a slow link can transfer a large export for hours; the
+/// 206 MiB URLhaus export measured at about 15.5 KiB/s takes roughly 3.8
+/// hours. The floor is eight hours so one update finishes that download and
+/// still has time for `suricata -T` and reload. [`update_budget`] may grow
+/// beyond this floor when `check_timeout_ms` or `reload_timeout_ms` are
+/// configured higher.
+pub const UPDATE_BUDGET: StdDuration = StdDuration::from_secs(8 * 60 * 60);
 /// Baseline floor for one rollback run's wall-clock budget. [`rollback_budget`]
 /// may grow beyond this floor when `reload_timeout_ms` is configured higher.
 pub const ROLLBACK_BUDGET: StdDuration = StdDuration::from_secs(15 * 60);
@@ -80,16 +83,16 @@ pub fn rollback_budget(reload_timeout_ms: u64) -> StdDuration {
 }
 
 /// Effective update budget: at least [`UPDATE_BUDGET`], but large enough for
-/// one source download, `suricata -T`, and two reload cycles (the candidate
-/// reload plus the automatic rollback reload on failure) with overhead.
+/// `suricata -T` and two reload cycles (the candidate reload plus the
+/// automatic rollback reload on failure) with overhead.
 ///
-/// `DOWNLOAD_TIMEOUT` covers one source; multiple sources share the overall
-/// update budget, as before. The automatic rollback inside an update
-/// (`rollback_to`) is bounded by this budget, not [`rollback_budget`].
+/// Source downloads share the overall update budget and rely on per-request
+/// connect/read timeouts plus in-fetch retries rather than a total timeout.
+/// The automatic rollback inside an update (`rollback_to`) is bounded by this
+/// budget, not [`rollback_budget`].
 #[must_use]
 pub fn update_budget(config: &Config) -> StdDuration {
-    let derived = source::DOWNLOAD_TIMEOUT
-        .saturating_add(StdDuration::from_millis(config.rules.check_timeout_ms))
+    let derived = StdDuration::from_millis(config.rules.check_timeout_ms)
         .saturating_add(StdDuration::from_millis(config.rules.reload_timeout_ms).saturating_mul(2))
         .saturating_add(StdDuration::from_secs(120));
     UPDATE_BUDGET.max(derived)
@@ -671,6 +674,9 @@ async fn run_update_inner(
     };
 
     let mut candidate: Vec<Rule> = Vec::new();
+    let mut aux_inputs: Vec<(String, Vec<AuxFile>)> = Vec::new();
+    let mut aux_parse_duplicates = 0usize;
+    let mut aux_parse_warnings: Vec<String> = Vec::new();
     let mut outcomes: Vec<SourceOutcome> = Vec::new();
     let mut entries: Vec<SourceManifestEntry> = Vec::new();
     let mut used: HashMap<String, source::SourceFetch> = HashMap::new();
@@ -712,21 +718,28 @@ async fn run_update_inner(
             check,
         )
         .await;
-        let (mut rules, fetch, failure) = match result {
-            Ok(fetch) => match source::parse_payload(source, &fetch.body) {
-                Ok(rules) if !rules.is_empty() => (rules, Some(fetch), None),
+        let (mut rules, aux_files, fetch, failure) = match result {
+            Ok(fetch) => match source::parse_payload_with_aux(source, &fetch.body) {
+                Ok(parsed) if !parsed.rules.is_empty() => {
+                    aux_parse_duplicates += parsed.aux_duplicates;
+                    aux_parse_warnings.extend(parsed.aux_warnings);
+                    (parsed.rules, parsed.aux_files, Some(fetch), None)
+                }
                 Ok(_) => (
+                    Vec::new(),
                     Vec::new(),
                     None,
                     Some("payload contains no rules".to_owned()),
                 ),
                 Err(err) => (
                     Vec::new(),
+                    Vec::new(),
                     None,
                     Some(source::redact_error_text(source, &err.to_string())),
                 ),
             },
             Err(err) => (
+                Vec::new(),
                 Vec::new(),
                 None,
                 Some(source::redact_error_text(source, &err.to_string())),
@@ -776,6 +789,9 @@ async fn run_update_inner(
                 message: None,
             });
             candidate.append(&mut rules);
+            if !aux_files.is_empty() {
+                aux_inputs.push((source.name.clone(), aux_files));
+            }
             used.insert(source.name.clone(), fetch);
             usable_sources += 1;
             continue;
@@ -787,8 +803,10 @@ async fn run_update_inner(
             "{}: {reason}; trying the last good payload",
             source.name
         );
-        if let Some((mut rules, fetch)) = cached_fetch(source, &config.rules.sources_dir, check) {
-            let count = rules.len() as u64;
+        if let Some((mut parsed, fetch)) = cached_fetch(source, &config.rules.sources_dir, check) {
+            aux_parse_duplicates += parsed.aux_duplicates;
+            aux_parse_warnings.extend(std::mem::take(&mut parsed.aux_warnings));
+            let count = parsed.rules.len() as u64;
             outcomes.push(SourceOutcome {
                 name: source.name.clone(),
                 status: "cached".to_owned(),
@@ -805,7 +823,10 @@ async fn run_update_inner(
                 status: "cached".to_owned(),
                 message: Some(reason),
             });
-            candidate.append(&mut rules);
+            candidate.append(&mut parsed.rules);
+            if !parsed.aux_files.is_empty() {
+                aux_inputs.push((source.name.clone(), parsed.aux_files));
+            }
             used.insert(source.name.clone(), fetch);
             usable_sources += 1;
         } else {
@@ -843,6 +864,27 @@ async fn run_update_inner(
             clickhouse,
             "update",
             message.to_owned(),
+            &outcomes,
+            check,
+        )
+        .await);
+    }
+
+    let (aux_files, mut aux_report) = source::aggregate_aux_files(
+        aux_inputs
+            .iter()
+            .map(|(name, files)| (name.as_str(), files.as_slice())),
+    );
+    aux_report.duplicates += aux_parse_duplicates;
+    aux_report.warnings.extend(aux_parse_warnings);
+    log_aux_report(&aux_report);
+    if let Some((bytes, limit)) = aux_report.limit_exceeded {
+        return Err(fail(
+            config,
+            &mut status,
+            clickhouse,
+            "update",
+            format!("auxiliary data files total {bytes} bytes exceeds the {limit} byte limit"),
             &outcomes,
             check,
         )
@@ -947,8 +989,34 @@ async fn run_update_inner(
     }
 
     let diff = diff_against_current(&config.rules.rules_dir, &candidate);
+    let aux_diff = if check || (current.is_some() && diff.total() == 0) {
+        aux_diff_against_current(&config.rules.rules_dir, current.as_deref(), &aux_files)
+    } else {
+        AuxDiff::default()
+    };
 
     if check {
+        let message = if aux_diff.total() > 0 {
+            format!(
+                "check only: +{} -{} ~{} SIDs, {} rules, data files +{} -{} ~{}{}",
+                diff.added,
+                diff.removed,
+                diff.changed,
+                candidate.len(),
+                aux_diff.added,
+                aux_diff.removed,
+                aux_diff.changed,
+                aux_diff.unreadable_suffix()
+            )
+        } else {
+            format!(
+                "check only: +{} -{} ~{} SIDs, {} rules",
+                diff.added,
+                diff.removed,
+                diff.changed,
+                candidate.len()
+            )
+        };
         return Ok(UpdateOutcome {
             check_only: true,
             version: current,
@@ -960,20 +1028,17 @@ async fn run_update_inner(
             reload_stats: None,
             rolled_back: false,
             sources: outcomes,
-            message: format!(
-                "check only: +{} -{} ~{} SIDs, {} rules",
-                diff.added,
-                diff.removed,
-                diff.changed,
-                candidate.len()
-            ),
+            message,
         });
     }
 
     // No rule change means no new version and no reload, even when a source
     // was re-downloaded byte-for-byte or another source is unavailable and
     // falls back to its cached copy (PLAN.md: "没变不下载、不 reload").
-    if current.is_some() && diff.total() == 0 {
+    // Auxiliary data files are compared too: a changed `.lst`/`.txt` must be
+    // installed even when the rule text itself is unchanged.
+    let aux_changed = current.is_some() && diff.total() == 0 && aux_diff.total() > 0;
+    if current.is_some() && diff.total() == 0 && !aux_changed {
         // A previous update may have crashed between `switch_current` and
         // `mark_accepted`, or installed while Suricata was down. Verify it
         // now instead of leaving `current` permanently unaccepted.
@@ -1045,8 +1110,33 @@ async fn run_update_inner(
     let staging = staging.expect("staging exists for a non-check run");
     let rule_text = merged_text(&candidate, &entries);
     let candidate_path = staging.join("candidate.rules");
-    fs::write(&candidate_path, &rule_text)
-        .with_context(|| format!("cannot write {}", candidate_path.display()))?;
+    if let Err(err) = fs::write(&candidate_path, &rule_text) {
+        return Err(fail(
+            config,
+            &mut status,
+            clickhouse,
+            "update",
+            format!("cannot write {}: {err}", candidate_path.display()),
+            &outcomes,
+            check,
+        )
+        .await);
+    }
+    if let Err(err) = write_aux_files(&staging, &aux_files) {
+        return Err(fail(
+            config,
+            &mut status,
+            clickhouse,
+            "update",
+            format!(
+                "cannot write auxiliary data files to {}: {err}",
+                staging.display()
+            ),
+            &outcomes,
+            check,
+        )
+        .await);
+    }
 
     let validation = match validate::check(
         &config.suricata.binary,
@@ -1120,9 +1210,13 @@ async fn run_update_inner(
         verified: false,
     };
     let stored: Vec<StoredRule> = candidate.iter().map(stored_rule).collect();
-    if let Err(err) =
-        versions::write_version(&config.rules.rules_dir, &manifest, &rule_text, &stored)
-    {
+    if let Err(err) = versions::write_version(
+        &config.rules.rules_dir,
+        &manifest,
+        &rule_text,
+        &stored,
+        &aux_files,
+    ) {
         return Err(fail(
             config,
             &mut status,
@@ -1274,8 +1368,19 @@ async fn run_update_inner(
         );
     }
 
+    let aux_suffix = if aux_changed {
+        format!(
+            ", data files +{} -{} ~{}{}",
+            aux_diff.added,
+            aux_diff.removed,
+            aux_diff.changed,
+            aux_diff.unreadable_suffix()
+        )
+    } else {
+        String::new()
+    };
     let update_message = format!(
-        "updated to {version}: +{} -{} ~{} SIDs, {} rules{}{}",
+        "updated to {version}: +{} -{} ~{} SIDs, {} rules{aux_suffix}{}{}",
         diff.added,
         diff.removed,
         diff.changed,
@@ -1809,7 +1914,7 @@ fn cached_fetch(
     source: &RuleSourceConfig,
     sources_dir: &Path,
     read_only: bool,
-) -> Option<(Vec<Rule>, source::SourceFetch)> {
+) -> Option<(source::ParsedPayload, source::SourceFetch)> {
     let state = source::load_state(sources_dir, &source.name, read_only)
         .ok()
         .flatten()?;
@@ -1841,9 +1946,9 @@ fn cached_fetch(
     let good = state.last_good.clone()?;
     let path = sources_dir.join(&good.raw_file);
     let body = fs::read(path).ok()?;
-    match source::parse_payload(source, &body) {
-        Ok(rules) if !rules.is_empty() => Some((
-            rules,
+    match source::parse_payload_with_aux(source, &body) {
+        Ok(parsed) if !parsed.rules.is_empty() => Some((
+            parsed,
             source::SourceFetch {
                 state,
                 payload: good,
@@ -1901,6 +2006,162 @@ fn extend_dedupe_report(total: &mut parse::DedupeReport, report: parse::DedupeRe
 
 /// Maximum per-duplicate detail warnings logged in one update run.
 const MAX_DEDUPE_WARNINGS_LOGGED: usize = 20;
+
+fn log_aux_report(report: &source::AuxReport) {
+    for warning in report.warnings.iter().take(MAX_DEDUPE_WARNINGS_LOGGED) {
+        warn!(target: "sentinel::rules", "{warning}");
+    }
+    if report.warnings.len() > MAX_DEDUPE_WARNINGS_LOGGED {
+        warn!(
+            target: "sentinel::rules",
+            "{} more auxiliary data file conflict warnings omitted",
+            report.warnings.len() - MAX_DEDUPE_WARNINGS_LOGGED
+        );
+    }
+    if report.kept > 0 || report.duplicates > 0 || report.conflicts > 0 {
+        info!(
+            target: "sentinel::rules",
+            "rule auxiliary data files: {} kept ({} bytes total), {} duplicate, {} conflicting path(s)",
+            report.kept,
+            report.total_bytes,
+            report.duplicates,
+            report.conflicts
+        );
+    }
+}
+
+fn write_aux_files(directory: &Path, aux_files: &[AuxFile]) -> Result<()> {
+    let mut validated: Vec<PathBuf> = Vec::with_capacity(aux_files.len());
+    for file in aux_files {
+        let relative = source::validate_aux_file_path(Path::new(&file.path))
+            .map_err(|message| anyhow!("invalid auxiliary data file {}: {message}", file.path))?;
+        if validated.iter().any(|existing| {
+            existing == &relative || {
+                source::aux_paths_parent_child_conflict(existing, &relative)
+            }
+        }) {
+            return Err(anyhow!(
+                "conflicting auxiliary data file path {}",
+                file.path
+            ));
+        }
+        validated.push(relative);
+    }
+    for (file, relative) in aux_files.iter().zip(validated) {
+        let target = directory.join(&relative);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        fs::write(&target, &file.bytes)
+            .with_context(|| format!("cannot write {}", target.display()))?;
+    }
+    Ok(())
+}
+
+fn collect_aux_files(
+    root: &Path,
+    directory: &Path,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_aux_files(root, &path, out)?;
+        } else if file_type.is_file() && source::is_aux_extension(&path) {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let bytes = fs::read(&path)?;
+            out.push((relative, bytes));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AuxDiff {
+    added: u64,
+    removed: u64,
+    changed: u64,
+    unreadable: bool,
+}
+
+impl AuxDiff {
+    fn total(&self) -> u64 {
+        self.added + self.removed + self.changed + u64::from(self.unreadable)
+    }
+
+    fn unreadable_suffix(&self) -> &'static str {
+        if self.unreadable {
+            " (current version data files unreadable)"
+        } else {
+            ""
+        }
+    }
+}
+
+fn diff_aux_files(aux_files: &[AuxFile], existing: Result<Vec<(String, Vec<u8>)>>) -> AuxDiff {
+    let existing = match existing {
+        Ok(existing) => existing,
+        Err(_) => {
+            // A collection failure means we cannot prove the old version
+            // already matches; conservatively rebuild/change the version.
+            return AuxDiff {
+                added: 0,
+                removed: 0,
+                changed: aux_files.len() as u64,
+                unreadable: true,
+            };
+        }
+    };
+    let added = aux_files
+        .iter()
+        .filter(|file| !existing.iter().any(|(path, _)| path == &file.path))
+        .count() as u64;
+    let removed = existing
+        .iter()
+        .filter(|(path, _)| !aux_files.iter().any(|file| &file.path == path))
+        .count() as u64;
+    let changed = aux_files
+        .iter()
+        .filter(|file| {
+            existing
+                .iter()
+                .find(|(path, _)| path == &file.path)
+                .is_some_and(|(_, bytes)| bytes != &file.bytes)
+        })
+        .count() as u64;
+    AuxDiff {
+        added,
+        removed,
+        changed,
+        unreadable: false,
+    }
+}
+
+fn aux_diff_against_current(
+    rules_dir: &Path,
+    current: Option<&str>,
+    aux_files: &[AuxFile],
+) -> AuxDiff {
+    let existing = match current {
+        Some(current) => {
+            let directory = versions::version_dir(rules_dir, current);
+            let mut existing = Vec::new();
+            collect_aux_files(&directory, &directory, &mut existing).map(|()| existing)
+        }
+        None => Ok(Vec::new()),
+    };
+    diff_aux_files(aux_files, existing)
+}
 
 fn log_dedupe_report(report: &parse::DedupeReport) {
     for warning in report.warnings.iter().take(MAX_DEDUPE_WARNINGS_LOGGED) {
@@ -2491,17 +2752,18 @@ mod tests {
     }
 
     #[test]
-    fn update_budget_grows_with_check_and_reload_timeouts() {
+    fn update_budget_keeps_its_eight_hour_floor() {
         let mut config = Config::default();
-        // Defaults: 75m download + 15m check + 2*3m reload + 2m overhead = 98m.
+        // Defaults: 15m check + 2*3m reload + 2m overhead = 23m < 8h floor.
+        assert_eq!(UPDATE_BUDGET, StdDuration::from_secs(8 * 60 * 60));
         assert_eq!(update_budget(&config), UPDATE_BUDGET);
 
-        // check 15m + reload 1h: 75 + 15 + 120 + 2 = 212m.
+        // check 15m + reload 1h: 15 + 120 + 2 = 137m, still below 8h.
         config.rules.check_timeout_ms = 900_000;
         config.rules.reload_timeout_ms = crate::config::MAX_RULES_RELOAD_TIMEOUT_MS;
-        assert_eq!(update_budget(&config), StdDuration::from_secs(212 * 60));
+        assert_eq!(update_budget(&config), UPDATE_BUDGET);
 
-        // check 30m + reload 30m: 75 + 30 + 60 + 2 = 167m, still below 3h.
+        // check 30m + reload 30m: 30 + 60 + 2 = 92m, still below 8h.
         config.rules.check_timeout_ms = 1_800_000;
         config.rules.reload_timeout_ms = 1_800_000;
         assert_eq!(update_budget(&config), UPDATE_BUDGET);
@@ -2863,5 +3125,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn unreadable_current_aux_files_are_treated_as_a_change() {
+        let candidate = vec![AuxFile {
+            path: "datasets/uas.lst".to_owned(),
+            bytes: b"new".to_vec(),
+        }];
+        let denied = || anyhow!("permission denied");
+        let diff = diff_aux_files(&candidate, Err(denied()));
+        assert!(diff.unreadable);
+        assert!(diff.total() > 0);
+        assert_eq!(diff.changed, 1);
+        assert!(diff.unreadable_suffix().contains("unreadable"));
+
+        // Even with no candidate aux files, an unreadable current version must
+        // be rebuilt rather than treated as unchanged.
+        let diff = diff_aux_files(&[], Err(denied()));
+        assert!(diff.unreadable);
+        assert_eq!(diff.total(), 1);
+        assert_eq!(diff.changed, 0);
+
+        let existing = vec![("datasets/uas.lst".to_owned(), b"old".to_vec())];
+        let diff = diff_aux_files(&candidate, Ok(existing));
+        assert!(!diff.unreadable);
+        assert_eq!(diff.changed, 1);
+        assert_eq!(diff.total(), 1);
     }
 }

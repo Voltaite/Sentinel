@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::enrich::RuleSid;
 
 use super::parse::OverrideReport;
+use super::source::{AuxFile, aux_paths_parent_child_conflict, validate_aux_file_path};
 
 /// Upper bound for one `manifest.json` (regular file, parsed whole).
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -137,15 +138,23 @@ pub struct VersionInfo {
 
 /// Write a new version directory. The `current` pointer is not touched.
 ///
+/// Auxiliary data files are written below the version directory at the same
+/// relative paths they had in the rule archive, next to `sentinel.rules`, so
+/// Suricata finds them under `<rules_dir>/current/` (or relative to the rules
+/// file during `suricata -T`).
+///
 /// # Errors
 ///
-/// [`VersionError::Io`] when a file cannot be written, or
-/// [`VersionError::Manifest`] when the manifest does not match `version`.
+/// [`VersionError::Io`] when a file cannot be written,
+/// [`VersionError::Manifest`] when the manifest does not match `version` or
+/// an auxiliary path is invalid, or [`VersionError::InvalidFile`] when an
+/// auxiliary path fails validation.
 pub fn write_version(
     rules_dir: &Path,
     manifest: &VersionManifest,
     rules_text: &str,
     rules: &[StoredRule],
+    aux_files: &[AuxFile],
 ) -> Result<PathBuf, VersionError> {
     let directory = version_dir(rules_dir, &manifest.version);
     if directory.exists() {
@@ -154,24 +163,72 @@ pub fn write_version(
             directory.display()
         )));
     }
+    let mut validated_aux = Vec::with_capacity(aux_files.len());
+    for file in aux_files {
+        let relative = validate_aux_file_path(Path::new(&file.path)).map_err(|reason| {
+            VersionError::InvalidFile {
+                file: format!("auxiliary data file {}", file.path),
+                reason,
+            }
+        })?;
+        if validated_aux
+            .iter()
+            .any(|existing: &(PathBuf, &AuxFile)| existing.0 == relative)
+        {
+            return Err(VersionError::Manifest(format!(
+                "duplicate auxiliary data file path {}",
+                file.path
+            )));
+        }
+        if validated_aux.iter().any(|existing: &(PathBuf, &AuxFile)| {
+            aux_paths_parent_child_conflict(&existing.0, &relative)
+        }) {
+            return Err(VersionError::Manifest(format!(
+                "auxiliary data file path {} conflicts with another path",
+                file.path
+            )));
+        }
+        validated_aux.push((relative, file));
+    }
     fs::create_dir_all(&directory).map_err(|source| VersionError::Io {
         path: directory.display().to_string(),
         source,
     })?;
 
-    write_file(&directory.join("sentinel.rules"), rules_text.as_bytes())?;
-    let manifest_json = serde_json::to_vec_pretty(manifest)
-        .map_err(|err| VersionError::Manifest(err.to_string()))?;
-    write_file(&directory.join("manifest.json"), &manifest_json)?;
-
-    let mut jsonl = Vec::new();
-    for rule in rules {
-        serde_json::to_writer(&mut jsonl, rule)
+    let write_result = (|| -> Result<(), VersionError> {
+        write_file(&directory.join("sentinel.rules"), rules_text.as_bytes())?;
+        let manifest_json = serde_json::to_vec_pretty(manifest)
             .map_err(|err| VersionError::Manifest(err.to_string()))?;
-        jsonl.push(b'\n');
+        write_file(&directory.join("manifest.json"), &manifest_json)?;
+
+        for (relative, file) in &validated_aux {
+            let target = directory.join(relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|source| VersionError::Io {
+                    path: parent.display().to_string(),
+                    source,
+                })?;
+            }
+            write_file(&target, &file.bytes)?;
+            if let Some(parent) = target.parent() {
+                sync_dir(parent);
+            }
+        }
+
+        let mut jsonl = Vec::new();
+        for rule in rules {
+            serde_json::to_writer(&mut jsonl, rule)
+                .map_err(|err| VersionError::Manifest(err.to_string()))?;
+            jsonl.push(b'\n');
+        }
+        write_file(&directory.join("rules.jsonl"), &jsonl)?;
+        sync_dir(&directory);
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_dir_all(&directory);
+        return Err(err);
     }
-    write_file(&directory.join("rules.jsonl"), &jsonl)?;
-    sync_dir(&directory);
     Ok(directory)
 }
 
@@ -797,6 +854,7 @@ mod tests {
                 direction: "->".to_owned(),
                 signature: Some("alert ip any any -> any any (sid:1;)".to_owned()),
             }],
+            &[],
         )
         .unwrap();
     }
@@ -828,6 +886,175 @@ mod tests {
         assert_eq!(
             previous_version(&dir).unwrap().as_deref(),
             Some("20260101T000000Z")
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auxiliary_data_files_are_written_and_visible_through_current() {
+        let dir = temp_rules("aux");
+        let v1 = "20260101T000000Z";
+        let v2 = "20260102T000000Z";
+        let aux = vec![
+            AuxFile {
+                path: "datasets/uas.lst".to_owned(),
+                bytes: b"ua\n".to_vec(),
+            },
+            AuxFile {
+                path: "paw.lst".to_owned(),
+                bytes: b"TYPE string\n".to_vec(),
+            },
+        ];
+        write_version(
+            &dir,
+            &manifest(v1),
+            "alert ip any any -> any any (sid:1;)\n",
+            &[StoredRule {
+                signature_id: 1,
+                rev: Some(1),
+                source: "s".to_owned(),
+                direction: "->".to_owned(),
+                signature: Some("alert ip any any -> any any (sid:1;)".to_owned()),
+            }],
+            &aux,
+        )
+        .unwrap();
+        switch_current(&dir, v1).unwrap();
+        let current = dir.join("current");
+        assert_eq!(fs::read(current.join("datasets/uas.lst")).unwrap(), b"ua\n");
+        assert_eq!(fs::read(current.join("paw.lst")).unwrap(), b"TYPE string\n");
+        assert_eq!(
+            fs::read(version_dir(&dir, v1).join("datasets/uas.lst")).unwrap(),
+            b"ua\n"
+        );
+
+        // A later old-style version without data files stays valid and is
+        // still listed; rollback to v1 keeps its data files.
+        write(&dir, v2);
+        assert_eq!(list_versions(&dir).unwrap().len(), 2);
+        switch_current(&dir, v2).unwrap();
+        assert_eq!(previous_version(&dir).unwrap().as_deref(), Some(v1));
+        switch_current(&dir, v1).unwrap();
+        assert_eq!(
+            fs::read(dir.join("current/datasets/uas.lst")).unwrap(),
+            b"ua\n"
+        );
+
+        // Pruning removes the whole old directory, data files included.
+        switch_current(&dir, v2).unwrap();
+        let removed = prune(&dir, 1).unwrap();
+        assert!(removed.contains(&v1.to_owned()), "{removed:?}");
+        assert!(!version_dir(&dir, v1).exists());
+        assert!(version_dir(&dir, v2).exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_version_rejects_unsafe_auxiliary_paths() {
+        let dir = temp_rules("aux-paths");
+        for (index, path) in [
+            "../evil.lst",
+            "/abs/evil.lst",
+            "sentinel.rules",
+            "foo.config",
+            "a/../../b.lst",
+            "manifest.json/x.lst",
+            "datasets/rules.jsonl/y.lst",
+            "candidate.rules/x.lst",
+            "datasets/bad\nname.lst",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let name = format!("20260101T000000Z-{}", index + 1);
+            let manifest = manifest(&name);
+            let aux = vec![AuxFile {
+                path: (*path).to_owned(),
+                bytes: b"x".to_vec(),
+            }];
+            let error = write_version(
+                &dir,
+                &manifest,
+                "alert ip any any -> any any (sid:1;)\n",
+                &[],
+                &aux,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    VersionError::InvalidFile { .. } | VersionError::Manifest(_)
+                ),
+                "{path}: {error}"
+            );
+            assert!(
+                !version_dir(&dir, &name).exists(),
+                "{path}: directory must not be created"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_version_rejects_parent_child_auxiliary_paths() {
+        let dir = temp_rules("aux-parent-child");
+        for index in 0..2 {
+            let name = format!("20260101T000000Z-{}", index + 1);
+            let manifest = manifest(&name);
+            let (first, second) = if index == 0 {
+                ("a.lst".to_owned(), "a.lst/x.lst".to_owned())
+            } else {
+                ("a.lst/x.lst".to_owned(), "a.lst".to_owned())
+            };
+            let aux = vec![
+                AuxFile {
+                    path: first,
+                    bytes: b"one".to_vec(),
+                },
+                AuxFile {
+                    path: second,
+                    bytes: b"two".to_vec(),
+                },
+            ];
+            let error = write_version(
+                &dir,
+                &manifest,
+                "alert ip any any -> any any (sid:1;)\n",
+                &[],
+                &aux,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, VersionError::Manifest(_)),
+                "{index}: {error}"
+            );
+            assert!(!version_dir(&dir, &name).exists());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_version_removes_the_new_directory_when_writing_fails() {
+        let dir = temp_rules("aux-cleanup");
+        let name = "20260101T000000Z";
+        let manifest = manifest(name);
+        let long_name = format!("{}.lst", "x".repeat(300));
+        let aux = vec![AuxFile {
+            path: long_name,
+            bytes: b"data".to_vec(),
+        }];
+        let error = write_version(
+            &dir,
+            &manifest,
+            "alert ip any any -> any any (sid:1;)\n",
+            &[],
+            &aux,
+        )
+        .unwrap_err();
+        assert!(matches!(error, VersionError::Io { .. }), "{error}");
+        assert!(
+            !version_dir(&dir, name).exists(),
+            "failed version write must remove the partial directory"
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -885,6 +1112,7 @@ mod tests {
             &manifest,
             "alert ip any any -> any any (sid:2;)\n",
             &[],
+            &[],
         )
         .unwrap();
 
@@ -918,6 +1146,7 @@ mod tests {
             &dir,
             &manifest,
             "alert ip any any -> any any (sid:2;)\n",
+            &[],
             &[],
         )
         .unwrap();
@@ -994,6 +1223,7 @@ mod tests {
                 direction: "->".to_owned(),
                 signature: None,
             }],
+            &[],
         )
         .unwrap();
         let mut newer = manifest("20260101T000000Z");
@@ -1011,6 +1241,7 @@ mod tests {
                 direction: "->".to_owned(),
                 signature: None,
             }],
+            &[],
         )
         .unwrap();
         write(&dir, "20260104T000000Z");

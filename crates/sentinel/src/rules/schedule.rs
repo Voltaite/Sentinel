@@ -35,6 +35,37 @@ pub const RETRY_DELAYS: [Duration; 3] = [
 /// Consecutive failures at which the source set is marked `error`.
 pub const ERROR_AFTER_FAILURES: u32 = 3;
 
+/// How often the scheduler re-reads `status.json` while waiting so a manual
+/// update failure's `next_retry` is noticed before the next daily slot.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Retry deadline from a persisted status, or `None` when there is no active
+/// retry (expired, absent, or the backoff list is exhausted).
+fn retry_deadline(status: &super::RuleStatus, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    status
+        .next_retry
+        .filter(|retry| *retry > now && status.consecutive_failures < ERROR_AFTER_FAILURES + 1)
+}
+
+/// Effective next wake-up: a retry only pulls the daily slot earlier, never
+/// postpones it when the retry deadline is later than the scheduled daily run.
+fn effective_next(scheduled: DateTime<Utc>, retry: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    retry.map_or(scheduled, |retry| retry.min(scheduled))
+}
+
+/// Refresh the retry deadline from a polled status. A failed status read keeps
+/// the previous deadline instead of treating the source as cleared.
+fn refreshed_retry(
+    previous: Option<DateTime<Utc>>,
+    latest: Option<&super::RuleStatus>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    match latest {
+        Some(status) => retry_deadline(status, now),
+        None => previous,
+    }
+}
+
 /// The parsed daily schedule.
 #[derive(Debug, Clone)]
 pub struct Schedule {
@@ -201,20 +232,45 @@ pub async fn run(
         }
         let status = read_status(&config.rules).unwrap_or_default();
         let now = Utc::now();
-        let next = match status.next_retry.filter(|retry| *retry > now) {
-            Some(retry) if status.consecutive_failures < ERROR_AFTER_FAILURES + 1 => retry,
-            _ => schedule.next(now),
-        };
+        let scheduled = schedule.next(now);
+        let mut retry_next = retry_deadline(&status, now);
+        let mut next = effective_next(scheduled, retry_next);
         telemetry.set_rules_next_run(Some(next)).await;
         info!(
             target: "sentinel::rules",
             "next rule update at {}",
             next.to_rfc3339()
         );
-        let wait = (next - Utc::now()).to_std().unwrap_or_default();
-        tokio::select! {
-            _ = stop.changed() => return,
-            () = sleep(wait) => {}
+        loop {
+            let wait = (next - Utc::now()).to_std().unwrap_or_default();
+            if wait.is_zero() {
+                break;
+            }
+            let sleep_for = wait.min(STATUS_POLL_INTERVAL);
+            tokio::select! {
+                _ = stop.changed() => return,
+                () = sleep(sleep_for) => {}
+            }
+            if *stop.borrow() {
+                return;
+            }
+            if sleep_for == wait {
+                break;
+            }
+            // A manual CLI/API update may have written next_retry (or cleared
+            // it) while the daily sleep was in progress; follow status.json.
+            let latest = read_status(&config.rules).ok();
+            let latest_retry = refreshed_retry(retry_next, latest.as_ref(), Utc::now());
+            if latest_retry != retry_next {
+                retry_next = latest_retry;
+                next = effective_next(scheduled, retry_next);
+                telemetry.set_rules_next_run(Some(next)).await;
+                info!(
+                    target: "sentinel::rules",
+                    "next rule update moved to {}",
+                    next.to_rfc3339()
+                );
+            }
         }
         if *stop.borrow() {
             return;
@@ -472,6 +528,59 @@ mod tests {
         assert_eq!(retry_delay(2), Some(Duration::from_secs(3600)));
         assert_eq!(retry_delay(3), Some(Duration::from_secs(21_600)));
         assert_eq!(retry_delay(4), None);
+    }
+
+    #[test]
+    fn retry_deadline_ignores_expired_exhausted_and_missing_retries() {
+        let now = utc("2026-01-01T10:00:00Z");
+        let retry = utc("2026-01-01T10:15:00Z");
+        let mut status = super::super::RuleStatus {
+            consecutive_failures: 1,
+            next_retry: Some(retry),
+            ..super::super::RuleStatus::default()
+        };
+        assert_eq!(retry_deadline(&status, now), Some(retry));
+        assert_eq!(retry_deadline(&status, retry), None);
+        status.consecutive_failures = ERROR_AFTER_FAILURES + 1;
+        assert_eq!(retry_deadline(&status, now), None);
+        status.consecutive_failures = 1;
+        status.next_retry = None;
+        assert_eq!(retry_deadline(&status, now), None);
+        assert_eq!(
+            retry_deadline(&super::super::RuleStatus::default(), now),
+            None
+        );
+    }
+
+    #[test]
+    fn effective_next_never_delays_the_daily_slot() {
+        let scheduled = utc("2026-01-01T03:00:00Z");
+        let earlier = utc("2026-01-01T02:15:00Z");
+        let later = utc("2026-01-01T05:00:00Z");
+        assert_eq!(effective_next(scheduled, Some(earlier)), earlier);
+        assert_eq!(effective_next(scheduled, Some(later)), scheduled);
+        assert_eq!(effective_next(scheduled, Some(scheduled)), scheduled);
+        assert_eq!(effective_next(scheduled, None), scheduled);
+    }
+
+    #[test]
+    fn a_failed_status_read_keeps_the_previous_retry_deadline() {
+        let now = utc("2026-01-01T10:00:00Z");
+        let previous = Some(utc("2026-01-01T10:15:00Z"));
+        assert_eq!(refreshed_retry(previous, None, now), previous);
+
+        let updated = super::super::RuleStatus {
+            consecutive_failures: 1,
+            next_retry: Some(utc("2026-01-01T10:30:00Z")),
+            ..super::super::RuleStatus::default()
+        };
+        assert_eq!(
+            refreshed_retry(previous, Some(&updated), now),
+            Some(utc("2026-01-01T10:30:00Z"))
+        );
+
+        let cleared = super::super::RuleStatus::default();
+        assert_eq!(refreshed_retry(previous, Some(&cleared), now), None);
     }
 
     #[test]

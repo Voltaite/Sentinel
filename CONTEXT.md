@@ -62,8 +62,11 @@
   会让旧快照永远不消失），按 `(sensor_id, source)` 排序。查询当前状态用
   `FINAL`，或 `argMax(..., ts)`；历史看 `rule_updates`（保留 180 天）。
 - **版本目录与 current**：`<rules.rules_dir>/versions/<UTC 时间戳>/` 存
-  `sentinel.rules`、`manifest.json`、`rules.jsonl`；`current` 是指向版本目录
-  的相对符号链接，用 `rename(2)` 原子替换。`suricata.yaml` 的
+  `sentinel.rules`、`manifest.json`、`rules.jsonl`，以及规则归档附带的可选
+  数据文件（`.lst`/`.txt`，保留归档相对路径并剥离一层 `rules/` 前缀，例如
+  `datasets/uas.lst`，与 `sentinel.rules` 同级）；`current` 是指向版本目录
+  的相对符号链接，用 `rename(2)` 原子替换，`current/datasets/...` 可供运行期
+  Suricata 按 `default-rule-path` 找到。`suricata.yaml` 的
   `default-rule-path` 指到 `current`，`rule-files` 只列 `sentinel.rules`。
 - **last_good 与 last_download 分开**：每个源缓存两份 payload。`last_good`
   是最后一次被接受、Suricata 正在使用的规则集；`last_download` 只是最近一次
@@ -325,17 +328,22 @@
 - **CH 写入超时与总预算**：`ClickHouseStore` 的查询/插入统一用
   `tokio::time::timeout(operation_timeout_ms)` 包住（迁移锁查询与
   `insert_row` 都在内）；`run_update` 外层预算
-  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
-  （`update_budget()`，默认仍是 3 小时；含更新失败时的自动回滚 `rollback_to`，
-  75 分钟只按单源下载超时计、多源共享预算），`run_rollback` 外层
+  `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （`UPDATE_BUDGET = 8 小时` 下限，`update_budget()`；含更新失败时的自动回滚
+  `rollback_to`，多源共享预算），`run_rollback` 外层
   `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`（`rollback_budget()`，默认仍是
   15 分钟），超时先释放 `.lock` 再记失败。
 - **`rule_sids` 整集合一个 SQLite 事务**：upsert 与 stale SID 删除在同一次
   commit（原分块删已移除）。
 - **解压上限**：所有 tar 成员（含被跳过的）先按 header size 预检累计 512 MiB
-  与 10000 成员上限，gzip 实际解压输出再由计数 reader 限制（单成员 64 MiB）。
-- **下载/校验超时**：单源下载超时 `DOWNLOAD_TIMEOUT` 默认 75 分钟；
-  `rules.check_timeout_ms` 默认 900000（15 分钟）。实测依据见文末切片。
+  与 10000 成员上限，gzip 实际解压输出再由计数 reader 限制（单成员 64 MiB）；
+  归档数据文件单归档 128 MiB、跨源聚合 256 MiB。
+- **下载/校验超时**：下载无单请求总超时，使用连接超时 30s + 读取/空闲超时
+  180s（每次成功读取后重置）；瞬时发送/读取网络错误（timeout/connect/明确
+  body 流中断）同一次 fetch 内重试 3 次（2s/5s/10s），HTTP 非 2xx、TLS 证书/
+  builder/非法 header、重定向策略与超限不重试；body 中途失败重试是整份重下，
+  不是断点续传。`rules.check_timeout_ms` 默认 900000（15 分钟）。实测依据见
+  文末切片。
 - **下载源宽松解析**：下载的 `rules` 与 `tar.gz` 内 `.rules` 逐行宽松解析，单条
   畸形行跳过并在日志 warning 记录计数（最多保留前 3 条行错误，日志展示首条、
   错误文本脱敏），有效规则保留；规则 header 含非 ASCII 视为畸形行跳过；`|xx|`
@@ -5242,3 +5250,12 @@
 - **文档与页面**：`/about` 补 5 条来源链接+许可并更新日期为 2026-12-31；同步 `docs/{INSTALL,ADMIN,USER,ARCHITECTURE,CHANGELOG,THIRD_PARTY,KNOWN_ISSUES,UAT}.md`、`web/README.md`、`deploy/rules/{LICENSES,README}.md`、`config/sentinel.example.toml` 注释与 `CONTEXT.md`。旧「SID 冲突 fatal 拒绝」口径改为先去重保留先出现者、内容不同 warning；INSTALL/配置/UAT 说明 9 源（默认 4 + 5 新源）、许可与 Suricata ≥8.0.0 要求；ADMIN/README/CONTEXT 写明来源计数口径、`overrides.local` 口径、local 优先级、`disable.conf` source 选择器限制与首轮 `--force` 迁移提示。未改后端 API/OpenAPI、未加配置键。
 - **审查修复与取舍（Saturn 2 major + 8 minor）**：major1 客户侧去品牌白名单/域名清理/异常证据品牌/token与单测/e2e raw mock 已落地，并修正 anomaly 先拆域名再 token 清理，避免新源 URL 退化成 host 片段；major2 文档旧口径已更新（INSTALL/README/KNOWN/ARCH/web README/UAT/config 注释）。minor1 `license_for` 已补 5 映射并删除 4 处「未加映射」说明；minor2 来源计数按去重前下载量 + `overrides.local` 同理说明（未改按源记录去重后保留数）；minor3 两阶段报告累计后统一限流/一次汇总；minor4 同源/跨源 warning 文案与 `find_sid_conflicts` 注释明确「先去重、保留先出现者、仅兜底」；minor5 local 追加与 `source:` 选择器限制写入 ADMIN/README/CONTEXT；minor6 首轮 `min_rules_ratio` `--force` 写入 CHANGELOG/CONTEXT/ADMIN/README；minor7 本小节校正 `rule-source-row`/`data-source-index` 仅 SettingsForm 拥有、info 单次汇总与上述缺口/取舍；minor8 与 major2 合并处理。可选性能项已做（每个候选 key 只算一次）；补 `crates/sentinel/tests/rules_pipeline.rs` 管线级去重测试（同源同 SID、跨源同 SID、不同 SID 同内容、local 同 SID 保留远程源、manifest/来源 pre-dedupe 计数）。
 - **测试与验证**：`parse.rs` 新增/更新 `dedupe_*`、`content_key_*`、冲突文案单测；`source.rs` 许可映射断言；`group.test.ts`/`format.test.ts`/`anomaly.test.ts` 覆盖新源与品牌脱敏；e2e `rule-source-labels.spec.ts` 校验分组标题顺序与空组隐藏，`about-license.spec.ts` 校验新许可/链接/日期，`no-upstream-names.spec.ts` 增加新品牌禁词与 `/raw` mock 断言，`flows.ts` 补源名映射，`about-footer.test.ts` 同步日期与新源断言。测试服务器（`scripts/remote.sh`）结果：`cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets -- -D warnings` 通过；`cargo test -p sentinel --lib rules` **164 passed / 0 failed / 2 ignored**；`cargo test -p sentinel --lib config::tests` **43 passed / 0 failed**；`cargo test -p sentinel --test rules_pipeline pipeline_dedupes_same_sid_and_content_before_and_after_overrides` **1 passed / 0 failed**；`bash scripts/ci.sh web` 通过（lint、svelte-check 0 errors/0 warnings、Vitest **95 文件 / 1216 用例**）。Playwright 浏览器 e2e 本轮未成功执行（环境 ClickHouse default 用户口令 401 REQUIRED_PASSWORD，与上轮一致；仅静态同步），未跑全量 `cargo test --workspace`。
+
+## 规则归档数据文件随版本落盘与慢速下载重试（2026-12-31，分支 `feat/rule-aux-data-files`）
+
+- **背景**：44.160 上 `rules update` 因 `detect-dataset: failed to set up dataset 'pawpatrules_chrome_l'` 失败：归档解包只保留 `.rules`，候选/版本目录缺数据文件；同时 URLhaus 导出 206 MiB 在 44.160 约 15.5 KiB/s（约 3.8h），旧 `DOWNLOAD_TIMEOUT` 75 分钟单请求总超时必然失败，瞬时连接错误也无重试。44.160 只读核对 tar 清单：`pawpatrules` 为 `rules/*.rules` + `rules/pawpatrules_*.lst`（引用 basename）；`offseq/mirage` 为 `rules/mirage.rules` + `rules/datasets/{ips,paths,sha256,uas}.lst`（引用 `datasets/...`）；`ipfire-dbl` **没有 `rules/` 前缀**，成员为 `ads.rules`、`datasets/ads.txt` 等（引用 `datasets/<name>.txt`）。
+- **归档数据文件提取（`crates/sentinel/src/rules/source.rs`）**：新增 `AuxFile`/`ParsedPayload` 与 `parse_payload_with_aux`；`parse_payload` 保留为只要规则。tar.gz 除 `.rules` 外收集 `.lst`、`.txt` 成员（原样字节，不做 base64/类型校验；其他扩展名忽略，`archives_only_load_rules_members` 语义保持）。路径经 `validate_member_path` 校验（绝对路径、`..`、符号链接/硬链接/FIFO 等非普通文件拒绝），规范化后剥离一层前置 `rules/`（`rules/*.lst`→`*.lst`、`rules/datasets/*.lst`→`datasets/*.lst`、`rules/rules/x.lst`→`rules/x.lst`、无前缀 `datasets/*.txt` 不变）。单成员沿用 64 MiB，数据文件总量新增 `MAX_AUX_TOTAL_BYTES = 128 MiB`（归档内重复路径仍保守计入总量）；写盘前 `validate_aux_file_path` 拒绝非 `.lst/.txt` 扩展名、非 UTF-8 组件、任何路径组件命中 `sentinel.rules`/`manifest.json`/`rules.jsonl`（含 `manifest.json/x.lst`），并检测同归档/聚合结果内父子路径冲突（`a.lst` 与 `a.lst/x.lst`）。同归档同相对路径先出现者保留，后者计入 `aux_duplicates`，内容不同额外记 warning（`ParsedPayload.aux_warnings`，管线汇总日志）。`aggregate_aux_files` 按源配置顺序聚合：同相对路径先出现源保留，同内容计 duplicate，不同内容或父子路径冲突计 conflict 并生成 warning（日志最多 20 条详情 + 省略计数 + info 汇总，`log_aux_report`）；跨源聚合总量上限 `MAX_AGGREGATE_AUX_BYTES = 256 MiB`，超限由管线走 `fail()` 拒绝本轮更新；聚合期间内存峰值约 2×（各源解析结果 + 去重副本）。
+- **管线与版本（`rules/mod.rs`、`rules/versions.rs`）**：`run_update_inner` 下载成功、304（读 last_good 归档重新解析）、last_good cached 回退三条路径统一用 `parse_payload_with_aux` 取 aux；候选聚合后写入 `staging/run-*/` 与 `candidate.rules` 同目录并保留相对路径（`suricata -T` 相对规则文件目录解析）；写 candidate/aux 失败走 `fail()` 记录并释放锁。`--check` 仍零写入（不建 staging/不写版本/不写缓存/不写 status），message 在 aux 有变化时附 `data files +A -R ~C` 计数。`versions::write_version` 增加 `aux_files: &[AuxFile]` 参数，写盘前再次校验路径/保留名/重复/父子冲突，中途失败会删除本次新建的版本目录（不留半成品）；校验后写 `versions/<name>/<relpath>` 与 `sentinel.rules` 同级（`current/datasets/...` 可被运行期按 `default-rule-path` 找到）；`VersionManifest` 未改，`list_versions` 仍按三件套判定，旧版本无 aux 合法；prune/rollback/reload 失败删除均沿用整目录。规则 diff 为 0 时额外比较当前版本 aux 文件集合与字节（收集当前版本 aux 失败按有变化/重建处理，`--check` 保守报告 unreadable），aux 变化（含增删）仍生成新版本并 reload，避免只有 `.lst` 变化的上游永远不生效。`commit_download` 仍在聚合上限/候选校验之前写 `last_download`，被拒候选（含聚合超限）保留最后下载缓存，`last_good`/`current` 不变。本地 `overrides_dir` 不支持 `.lst`。
+- **下载健壮性（`source.rs` HttpFetcher、`mod.rs` 预算）**：移除 75 分钟单请求总超时；`HttpFetcher` 使用 `connect_timeout(30s)` + `read_timeout(180s)`（reqwest 0.13.5，每次成功读取重置），慢但持续有数据可完成。同一次 fetch 仅对瞬时错误重试 3 次（`FETCH_RETRY_DELAYS = 2s/5s/10s`；测试可通过 `build_with_options` 注入短延迟）：`is_timeout()`、非 TLS 的 connect/DNS 错误、明确 body 流中断（reset/incomplete/unexpected eof 等）；TLS 证书/rustls 握手错误、Builder/非法 header、HTTP 非 2xx/304、重定向策略/SSRF 拒绝与超限不重试。错误仍走 `SourceError::Http` 显示 `{name}: download failed: ...`，文案按 `timeout:`、`connection error:`、`response body timeout:`、`response body error:` 区分；body 中途失败重试是整份重下，不是断点续传。`MAX_SOURCE_BYTES` 保持 256 MiB（206 MiB 余量约 50 MiB，未上调，避免内存峰值扩大）。`UPDATE_BUDGET` 下限改为 8 小时，`update_budget = max(8h, check_timeout_ms + 2×reload_timeout_ms + 120s)`（多源共享）；锁检查：`<rules_dir>/.lock` 为非阻塞 `flock`，无 stale owner/超时回收机制，整个 `run_update` 期间持有；外层 `tokio::time::timeout(budget)` 到期会 drop 锁并写失败，connect/read 超时负责发现停滞连接，不会把持续有数据的慢下载误判为卡死；`serve` 调度循环等待期间每 30s 复查状态，取 `min(scheduled, retry)`（retry 更晚不会推迟 daily slot），状态读失败保留上次 retry deadline，使手动更新失败写入的 `next_retry` 能提前生效（`STATUS_POLL_INTERVAL`、`effective_next`、`refreshed_retry` 单测）。
+- **测试与验证（开发服务器 `scripts/remote.sh`）**：`cargo fmt --all -- --check`、`cargo clippy -p sentinel --all-targets -- -D warnings` 通过；`cargo test -p sentinel --lib rules` **185 passed / 0 failed / 2 ignored**（新增 `archives_extract_auxiliary_data_files_with_relative_paths`、`archive_rules_prefix_strips_one_layer_and_ignores_empty_rules_dir`、`unsafe_or_oversized_auxiliary_members_are_refused`、`duplicate_auxiliary_paths_in_one_archive_keep_the_first_and_record_it`、`auxiliary_total_size_is_capped`、`cross_source_auxiliary_conflicts_keep_the_first_source`、`aggregate_auxiliary_parent_child_conflicts_and_size_limit`、`http_fetcher_retries_transient_connection_and_body_errors`、`http_fetcher_retries_exhausted_reports_connection_error`、`http_fetcher_does_not_retry_http_error_status`、`http_fetcher_reports_response_body_timeout`、`http_fetcher_does_not_retry_non_transient_tls_handshake_errors`、`transient_io_kinds_are_classified_narrowly`、`auxiliary_data_files_are_written_and_visible_through_current`、`write_version_rejects_unsafe_auxiliary_paths`、`write_version_rejects_parent_child_auxiliary_paths`、`write_version_removes_the_new_directory_when_writing_fails`、`update_budget_keeps_its_eight_hour_floor`、`retry_deadline_ignores_expired_exhausted_and_missing_retries`、`effective_next_never_delays_the_daily_slot`、`a_failed_status_read_keeps_the_previous_retry_deadline`、`unreadable_current_aux_files_are_treated_as_a_change`；并扩展 `archives_only_load_rules_members`、`source_size_limits_allow_expected_abuse_ch_exports`）；`cargo test -p sentinel --lib config::tests` **43 passed / 0 failed**；`cargo test -p sentinel --test rules_pipeline` **24 passed / 0 failed**（新增 `auxiliary_data_files_are_staged_installed_aggregated_and_rolled_back`、`auxiliary_data_files_survive_304_and_cached_fallbacks`、`auxiliary_only_changes_create_a_version_reload_and_rollback`、`cross_source_auxiliary_conflicts_keep_the_first_source_in_pipeline`）；`cargo test -p sentinel --test rules_readonly` **6 passed / 0 failed**；`cargo test --workspace` 通过（默认 ignored 未跑）。
+- **已知限制/未决项**：数据文件只来自归档、不做内容/base64 校验（由 `suricata -T`/运行期判定）；多源同路径/父子冲突只保留先出现源并 warning；跨源聚合总量 256 MiB（超限本轮失败），聚合峰值内存约 2 倍，且 `aux_diff_against_current` 会把当前版本 aux 全部读入内存（与聚合峰值叠加；当前约 27 MB 级可接受，后续可改哈希/流式比较）；每版本额外占用数据文件磁盘（`ipfire/dbl` 约 27 MB/版本，5 版本约 135 MB）；8 小时预算下多源同时极慢仍可能超时；body 中途失败重试整份重下非断点续传；未改 API/OpenAPI/配置键/Web/默认源列表，未部署/未实跑 44.160 真实更新。

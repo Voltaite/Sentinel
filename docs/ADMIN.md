@@ -283,11 +283,42 @@ reload/stats 校验；失败或条数低于 `rules.min_rules_ratio` 时自动回
 逐行宽松解析：单条畸形行跳过并
 在日志 warning 计数（错误文本脱敏），有效规则保留，规则 header 含非 ASCII 视为
 畸形行跳过；本地 `rules.overrides_dir` 的 `*.rules` 仍严格解析；空 payload 或
-全部行畸形仍按“空/无规则”失败回退 last good。下载超时默认 75 分钟、每轮更新
-预算 `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`、
+全部行畸形仍按“空/无规则”失败回退 last good。下载使用连接超时 30 秒 + 读取/
+空闲超时 180 秒（每次成功读取后重置），不设单请求总超时；仅瞬时的发送/读取
+网络错误（超时、非 TLS 的 connect/DNS 错误、明确的 body 流中断）在同一次 fetch
+内重试 3 次（退避 2s/5s/10s），TLS 证书/rustls 握手错误、Builder/非法 header、
+HTTP 非 2xx 状态不重试；body 中途失败重试是整份重下，不是断点续传。错误文案
+保留 `download failed:` 前缀并区分超时/连接/响应体。`serve` 调度循环等待期间每
+30 秒复查 `status.json`，手动更新失败写入的 `next_retry` 只在早于 daily slot
+时提前触发，更晚的 retry 不推迟 daily slot。每轮更新预算
+`max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（默认 8 小时；
+206 MiB URLhaus 约 15.5 KiB/s 链路约需 3.8 小时）、
 `rules.check_timeout_ms` 默认 900000（上限 3600000）；真实大源下载受慢链路/429
 影响，`max_failed_rules` 默认 0 时含被 `suricata -T` 拒绝的规则会整轮失败（可调），
 详见 `KNOWN_ISSUES.md` 与 `deploy/rules/README.md`。`--check` 不写任何文件或数据库。
+
+`tar.gz` 规则源附带的 Suricata `dataset` 数据文件随规则集落盘：解包时读取
+`.lst` 与 `.txt` 成员（原样保存字节，不做 base64 校验），保留归档内相对路径并
+剥离一层前置 `rules/` 目录（`pawpatrules` 的 `rules/*.lst` → `*.lst`、
+`offseq/mirage` 的 `rules/datasets/*.lst` → `datasets/*.lst`、`ipfire/dbl` 的
+归档成员在根、无 `rules/` 前缀，`datasets/*.txt` 保持不变）；只剥一层
+（`rules/rules/x.lst` → `rules/x.lst`）。路径安全校验与规则成员相同（绝对路径、
+`..`、符号链接/硬链接/FIFO 等非普通文件、非 UTF-8 组件拒绝），并拒绝任何路径
+组件命中 `sentinel.rules`/`manifest.json`/`rules.jsonl` 及同归档/聚合结果内的
+父子路径冲突（如 `a.lst` 与 `a.lst/x.lst`）。单成员 64 MiB、单归档数据文件
+总量 128 MiB、跨源聚合总量 256 MiB（超限本轮失败），聚合峰值内存约 2 倍，
+比较当前版本 aux 时还会把旧数据文件读入内存；被拒候选（含聚合超限）仍保留
+`last_download` 缓存，`last_good`/`current` 不变；
+同归档重复路径先出现保留并计数，内容不同记 warning（总大小保守计入）。多个源
+同路径/父子冲突时按 `rules.sources` 配置顺序保留先出现者，同内容去重，内容不同
+记 warning（日志限流并汇总统计）。数据文件写入 `staging/run-*/`（与
+`candidate.rules` 同目录，供 `suricata -T` 相对规则文件目录解析）和
+`versions/<version>/`（与 `sentinel.rules` 同级，`current/<path>`、
+`current/datasets/...` 供运行时按 `default-rule-path` 解析）；版本写入中途失败会
+删除本次新建目录；回滚/裁剪沿用整版本目录，约占用额外磁盘（如 `ipfire/dbl`
+约 27 MB/版本，5 版本约 135 MB），旧版本无数据文件仍合法。`--check` 不写任何
+文件，规则不变但数据文件有增删改时 message 附 `data files +A -R ~C` 计数。本地
+`overrides_dir` 不支持 `.lst` 数据文件，数据文件仅来自规则归档。
 
 `rules.reload_timeout_ms`（默认 180000 ms，上限 3600000 ms）是一次 reload 周期的
 总预算，覆盖 reload 命令等待与 `rules.reload_settle_ms`（默认 5000 ms）内的
@@ -300,8 +331,8 @@ settle 窗口；普通快 reload 行为不变，贴近 180 秒的 reload 或显�
 手动回滚 `sentinel rules rollback`（`run_rollback`）预算 =
 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`（默认 15 分钟）；规则更新
 （`run_update`，含更新失败时的自动回滚 `rollback_to`）预算 =
-`max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（默认
-3 小时）；75 分钟只按单个源下载超时计，多个源合计仍共享该预算。手动重载 API
+`max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（默认 8 小时；
+下载无单请求总超时，慢链路大文件可完成，多个源共享该预算）。手动重载 API
 的 command socket 路径用 `reload_timeout_ms` 作整体超时；socket 不可用时的 helper
 回退仍用 180 秒 `COMMAND_TIMEOUT`。
 规则源 `auth_key` 在 URL 带 `{auth_key}`

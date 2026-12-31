@@ -8,8 +8,11 @@
 //!
 //! Archives are unpacked by this module, not by `tar`: absolute paths, `..`
 //! components, symlinks, hard links, device nodes and oversized entries are
-//! rejected before anything is written. Only `*.rules` members are read; the
-//! rest of an ET archive (`classification.config`, license files) is ignored.
+//! rejected before anything is written. `*.rules` members are parsed into
+//! rules; `*.lst` and `*.txt` members are kept as auxiliary Suricata dataset
+//! files with their archive-relative path (a leading `rules/` component is
+//! stripped). Any other member (`classification.config`, license files) is
+//! ignored.
 
 use std::future::Future;
 use std::io::Read;
@@ -31,16 +34,38 @@ use crate::config::{
 
 use super::parse::{self, ParseError, Rule};
 
-/// Overall download timeout for one source.
+/// Timeout for establishing a TCP/TLS connection to a feed.
 ///
-/// ThreatFox and URLhaus exports can be 38-58 MiB. On slow links measured on
-/// the test host (about 15-33 KiB/s to abuse.ch/ET Open) 58 MiB can take
-/// roughly 70 minutes, so 75 minutes leaves a small margin while keeping a
-/// hard per-request cap.
-pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(75 * 60);
+/// There is no total request timeout: a large export on a slow link can take
+/// hours (URLhaus reached 206 MiB at about 15.5 KiB/s on the test host). A
+/// stalled connection is caught by the read timeout instead, which resets
+/// after every successful read.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle/read timeout for a feed response. Resets after each received chunk,
+/// so a slow but continuously progressing download can finish while a stalled
+/// connection fails in time.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(180);
+/// Delays between retries of a transient send/read failure in one fetch.
+pub const FETCH_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
 /// Largest single rule file accepted from an archive.
 pub const MAX_RULE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest total auxiliary data accepted from one archive.
+pub const MAX_AUX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// Largest total auxiliary data accepted across all usable sources.
+///
+/// Each archive is capped at [`MAX_AUX_TOTAL_BYTES`]; this bounds the
+/// cross-source aggregate kept for staging and a version directory. Peaks in
+/// memory are about twice the aggregate during aggregation (per-source bytes
+/// plus the deduplicated copy).
+pub const MAX_AGGREGATE_AUX_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest total payload accepted from one source.
+///
+/// The 206 MiB URLhaus export measured on 2026-12-31 leaves about 50 MiB of
+/// headroom under this 256 MiB limit.
 pub const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest decompressed rule payload accepted from one archive.
 pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
@@ -262,6 +287,131 @@ pub struct HttpFetcher {
     client: reqwest::Client,
     allow_insecure_http: bool,
     max_source_bytes: u64,
+    retry_delays: Vec<Duration>,
+}
+
+struct AttemptError {
+    error: SourceError,
+    retryable: bool,
+}
+
+fn send_error_message(err: reqwest::Error) -> String {
+    let timed_out = err.is_timeout();
+    let detail = err.without_url().to_string();
+    if timed_out {
+        format!("timeout: {detail}")
+    } else {
+        format!("connection error: {detail}")
+    }
+}
+
+fn body_error_message(err: reqwest::Error) -> String {
+    let timed_out = err.is_timeout();
+    let detail = err.without_url().to_string();
+    if timed_out {
+        format!("response body timeout: {detail}")
+    } else {
+        format!("response body error: {detail}")
+    }
+}
+
+fn is_transient_io_kind(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+fn has_rustls_error(err: &reqwest::Error) -> bool {
+    let mut stack: Vec<&(dyn std::error::Error + 'static)> = vec![err];
+    while let Some(source) = stack.pop() {
+        if source
+            .downcast_ref::<tokio_rustls::rustls::Error>()
+            .is_some()
+        {
+            return true;
+        }
+        if let Some(io) = source.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+        {
+            stack.push(inner);
+        }
+        if let Some(next) = source.source() {
+            stack.push(next);
+        }
+    }
+    false
+}
+
+fn transient_network_source(err: &reqwest::Error) -> bool {
+    let mut stack: Vec<&(dyn std::error::Error + 'static)> = vec![err];
+    while let Some(source) = stack.pop() {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            if is_transient_io_kind(io.kind()) {
+                return true;
+            }
+            if let Some(inner) = io.get_ref() {
+                stack.push(inner);
+            }
+        }
+        let text = source.to_string().to_ascii_lowercase();
+        if text.contains("connection closed before message completed")
+            || text.contains("connection reset")
+            || text.contains("broken pipe")
+            || text.contains("unexpected eof")
+            || text.contains("unexpected end of file")
+            || text.contains("incomplete message")
+            || text.contains("error reading a body from connection")
+            || text.contains("operation timed out")
+            || text.contains("timed out")
+        {
+            return true;
+        }
+        if let Some(next) = source.source() {
+            stack.push(next);
+        }
+    }
+    false
+}
+
+fn send_error_retryable(err: &reqwest::Error) -> bool {
+    if err.is_timeout() {
+        return true;
+    }
+    if err.is_builder() || err.is_redirect() || err.is_status() || err.is_decode() {
+        return false;
+    }
+    if has_rustls_error(err) {
+        return false;
+    }
+    if err.is_connect() || err.is_dns() {
+        return true;
+    }
+    err.is_request() && transient_network_source(err)
+}
+
+fn body_error_retryable(err: &reqwest::Error) -> bool {
+    if err.is_timeout() {
+        return true;
+    }
+    if err.is_builder() || err.is_redirect() || err.is_status() {
+        return false;
+    }
+    if has_rustls_error(err) {
+        return false;
+    }
+    // `response.chunk()` maps body-frame errors to reqwest's Decode kind, so
+    // both Body and Decode are considered argument-side candidates; only a
+    // transient network source (reset/incomplete/timeout) is retried.
+    (err.is_body() || err.is_decode()) && transient_network_source(err)
 }
 
 impl HttpFetcher {
@@ -279,9 +429,26 @@ impl HttpFetcher {
     }
 
     fn build(allow_insecure_http: bool, max_source_bytes: u64) -> Result<Self, SourceError> {
+        Self::build_with_options(
+            allow_insecure_http,
+            max_source_bytes,
+            CONNECT_TIMEOUT,
+            READ_TIMEOUT,
+            FETCH_RETRY_DELAYS.to_vec(),
+        )
+    }
+
+    fn build_with_options(
+        allow_insecure_http: bool,
+        max_source_bytes: u64,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        retry_delays: Vec<Duration>,
+    ) -> Result<Self, SourceError> {
         let client = reqwest::Client::builder()
             .user_agent(concat!("sentinel/", env!("CARGO_PKG_VERSION")))
-            .timeout(DOWNLOAD_TIMEOUT)
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| SourceError::Http {
@@ -292,6 +459,112 @@ impl HttpFetcher {
             client,
             allow_insecure_http,
             max_source_bytes,
+            retry_delays,
+        })
+    }
+
+    async fn fetch_attempt(
+        &self,
+        source: &RuleSourceConfig,
+        initial_url: &reqwest::Url,
+        origin: &reqwest::Url,
+        auth: &Option<reqwest::header::HeaderValue>,
+        conditional: &ConditionalHeaders,
+    ) -> Result<FetchResponse, AttemptError> {
+        let mut url = initial_url.clone();
+        for hop in 0..=MAX_REDIRECTS {
+            let mut request = self.client.get(url.clone());
+            if let Some(etag) = &conditional.etag {
+                request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(last_modified) = &conditional.last_modified {
+                request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
+            }
+            if let Some(value) = redirect_auth(origin, &url, auth) {
+                request = request.header("Auth-Key", value.clone());
+            }
+
+            let mut response = request.send().await.map_err(|err| {
+                let retryable = send_error_retryable(&err);
+                AttemptError {
+                    // reqwest embeds the URL (including a query key) in its
+                    // Display output.
+                    error: http_error(source, send_error_message(err)),
+                    retryable,
+                }
+            })?;
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_REDIRECTS {
+                    return Err(AttemptError {
+                        error: http_error(source, format!("more than {MAX_REDIRECTS} redirects")),
+                        retryable: false,
+                    });
+                }
+                let Some(location) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                else {
+                    return Err(AttemptError {
+                        error: http_error(source, format!("HTTP {status} without Location")),
+                        retryable: false,
+                    });
+                };
+                let target = url.join(location).map_err(|_| AttemptError {
+                    error: http_error(source, "invalid redirect target"),
+                    retryable: false,
+                })?;
+                validate_redirect_target(&target, self.allow_insecure_http).map_err(|message| {
+                    AttemptError {
+                        error: http_error(source, message),
+                        retryable: false,
+                    }
+                })?;
+                check_redirect_host(&target)
+                    .await
+                    .map_err(|message| AttemptError {
+                        error: http_error(source, message),
+                        retryable: false,
+                    })?;
+                url = target;
+                continue;
+            }
+
+            let etag = header(&response, reqwest::header::ETAG);
+            let last_modified = header(&response, reqwest::header::LAST_MODIFIED);
+            let mut body = Vec::new();
+            if status != 304 {
+                while let Some(chunk) = response.chunk().await.map_err(|err| {
+                    let retryable = body_error_retryable(&err);
+                    AttemptError {
+                        error: http_error(source, body_error_message(err)),
+                        retryable,
+                    }
+                })? {
+                    if body.len() as u64 + chunk.len() as u64 > self.max_source_bytes {
+                        return Err(AttemptError {
+                            error: SourceError::TooLarge {
+                                name: source.name.clone(),
+                                bytes: body.len() as u64 + chunk.len() as u64,
+                                limit: self.max_source_bytes,
+                            },
+                            retryable: false,
+                        });
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+            }
+            return Ok(FetchResponse {
+                status,
+                etag,
+                last_modified,
+                body,
+            });
+        }
+        Err(AttemptError {
+            error: http_error(source, "redirect loop"),
+            retryable: false,
         })
     }
 }
@@ -303,7 +576,7 @@ impl Fetcher for HttpFetcher {
         conditional: &'a ConditionalHeaders,
     ) -> FetchFuture<'a> {
         Box::pin(async move {
-            let (mut url, auth) = if rule_url_uses_auth_key_placeholder(&source.url) {
+            let (url, auth) = if rule_url_uses_auth_key_placeholder(&source.url) {
                 let key = configured_auth_key(source).ok_or_else(|| SourceError::NeedsAuthKey {
                     name: source.name.clone(),
                 })?;
@@ -343,80 +616,31 @@ impl Fetcher for HttpFetcher {
             };
             let origin = url.clone();
 
-            for hop in 0..=MAX_REDIRECTS {
-                let mut request = self.client.get(url.clone());
-                if let Some(etag) = &conditional.etag {
-                    request = request.header(reqwest::header::IF_NONE_MATCH, etag);
-                }
-                if let Some(last_modified) = &conditional.last_modified {
-                    request = request.header(reqwest::header::IF_MODIFIED_SINCE, last_modified);
-                }
-                if let Some(value) = redirect_auth(&origin, &url, &auth) {
-                    request = request.header("Auth-Key", value.clone());
-                }
-
-                let mut response = request.send().await.map_err(|err| {
-                    // reqwest embeds the URL (including a query key) in its
-                    // Display output.
-                    http_error(source, err.without_url().to_string())
-                })?;
-                let status = response.status().as_u16();
-                if matches!(status, 301 | 302 | 303 | 307 | 308) {
-                    if hop == MAX_REDIRECTS {
-                        return Err(http_error(
-                            source,
-                            format!("more than {MAX_REDIRECTS} redirects"),
-                        ));
-                    }
-                    let Some(location) = response
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|value| value.to_str().ok())
-                    else {
-                        return Err(http_error(
-                            source,
-                            format!("HTTP {status} without Location"),
-                        ));
-                    };
-                    let target = url
-                        .join(location)
-                        .map_err(|_| http_error(source, "invalid redirect target"))?;
-                    validate_redirect_target(&target, self.allow_insecure_http)
-                        .map_err(|message| http_error(source, message))?;
-                    check_redirect_host(&target)
-                        .await
-                        .map_err(|message| http_error(source, message))?;
-                    url = target;
-                    continue;
-                }
-
-                let etag = header(&response, reqwest::header::ETAG);
-                let last_modified = header(&response, reqwest::header::LAST_MODIFIED);
-                let mut body = Vec::new();
-                if status != 304 {
-                    while let Some(chunk) = response
-                        .chunk()
-                        .await
-                        .map_err(|err| http_error(source, err.without_url().to_string()))?
-                    {
-                        if body.len() as u64 + chunk.len() as u64 > self.max_source_bytes {
-                            return Err(SourceError::TooLarge {
-                                name: source.name.clone(),
-                                bytes: body.len() as u64 + chunk.len() as u64,
-                                limit: self.max_source_bytes,
-                            });
+            let mut retry_index = 0usize;
+            loop {
+                match self
+                    .fetch_attempt(source, &url, &origin, &auth, conditional)
+                    .await
+                {
+                    Ok(response) => return Ok(response),
+                    Err(AttemptError { error, retryable }) => {
+                        if !retryable {
+                            return Err(error);
                         }
-                        body.extend_from_slice(&chunk);
+                        let Some(delay) = self.retry_delays.get(retry_index) else {
+                            return Err(error);
+                        };
+                        retry_index += 1;
+                        tracing::warn!(
+                            target: "sentinel::rules",
+                            "{}: download attempt {retry_index} failed: {error}; retrying in {}s",
+                            source.name,
+                            delay.as_secs_f64()
+                        );
+                        tokio::time::sleep(*delay).await;
                     }
                 }
-                return Ok(FetchResponse {
-                    status,
-                    etag,
-                    last_modified,
-                    body,
-                });
             }
-            Err(http_error(source, "redirect loop"))
         })
     }
 }
@@ -1110,7 +1334,243 @@ pub fn url_has_secret_query(url: &str) -> bool {
     crate::config::url_has_sensitive_query(url)
 }
 
-/// Parse a source payload into rules.
+/// Auxiliary dataset file extracted from a rule archive.
+///
+/// `path` is a validated archive-relative path (a leading `rules/` component
+/// was stripped) and `bytes` are preserved verbatim. `.lst`/`.txt` files are
+/// transferred as-is so Suricata `dataset` rules can find them next to the
+/// rules file / under `default-rule-path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxFile {
+    /// Relative path below the rules/version directory, using `/`.
+    pub path: String,
+    /// Raw file bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Result of parsing one source payload: rules plus auxiliary data files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedPayload {
+    /// Parsed rules.
+    pub rules: Vec<Rule>,
+    /// Auxiliary dataset files (only archives currently carry these).
+    pub aux_files: Vec<AuxFile>,
+    /// Duplicate archive members whose first copy was kept.
+    pub aux_duplicates: usize,
+    /// Archive duplicate warnings (content differed from the first copy).
+    pub aux_warnings: Vec<String>,
+}
+
+/// Aggregate result for cross-source auxiliary data files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuxReport {
+    /// Number of distinct paths kept.
+    pub kept: usize,
+    /// Duplicate paths whose bytes matched the first copy.
+    pub duplicates: usize,
+    /// Duplicate paths whose bytes differed from the first copy.
+    pub conflicts: usize,
+    /// Total bytes of the kept files.
+    pub total_bytes: u64,
+    /// `Some((total, limit))` when the aggregate size cap was exceeded.
+    pub limit_exceeded: Option<(u64, u64)>,
+    /// Conflict detail messages (already order-of-source deterministic).
+    pub warnings: Vec<String>,
+}
+
+/// Whether `path` has an extension accepted for auxiliary data files.
+#[must_use]
+pub(crate) fn is_aux_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("lst") || extension.eq_ignore_ascii_case("txt")
+        })
+}
+
+/// Normalize a safe relative member path, rejecting traversal and absolute
+/// paths through [`validate_member_path`].
+fn normalize_member_path(path: &Path) -> Result<PathBuf, String> {
+    validate_member_path(path)?;
+    let mut normalized = PathBuf::new();
+    let mut saw_normal = false;
+    for component in path.components() {
+        if let std::path::Component::Normal(part) = component {
+            normalized.push(part);
+            saw_normal = true;
+        }
+    }
+    if !saw_normal {
+        return Err("empty path".to_owned());
+    }
+    Ok(normalized)
+}
+
+/// Strip one leading `rules/` component from a normalized member path.
+fn strip_rules_prefix(path: PathBuf) -> PathBuf {
+    let mut components = path.components();
+    let strip = matches!(
+        components.next(),
+        Some(std::path::Component::Normal(part)) if part == "rules"
+    );
+    if strip {
+        let rest: PathBuf = components.collect();
+        if !rest.as_os_str().is_empty() {
+            return rest;
+        }
+    }
+    path
+}
+
+/// Reserved version/staging file names that auxiliary data files must never
+/// use in any path component.
+pub(crate) const RESERVED_AUX_COMPONENTS: [&str; 4] = [
+    "sentinel.rules",
+    "manifest.json",
+    "rules.jsonl",
+    "candidate.rules",
+];
+
+/// Return normalized UTF-8 components, rejecting traversal, absolute paths,
+/// non-UTF-8 components (which `to_string_lossy` would silently collapse) and
+/// control characters (which could forge log lines).
+pub(crate) fn normalized_path_components(path: &Path) -> Result<Vec<String>, String> {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let text = part
+                    .to_str()
+                    .ok_or_else(|| "path component is not valid UTF-8".to_owned())?;
+                if text.chars().any(char::is_control) {
+                    return Err("path component contains control characters".to_owned());
+                }
+                components.push(text.to_owned());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return Err("contains '..'".to_owned()),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err("absolute path".to_owned());
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err("empty path".to_owned());
+    }
+    Ok(components)
+}
+
+/// Validate an auxiliary data file path before it is written to staging or a
+/// version directory. Rejects traversal, absolute paths, non-UTF-8 components,
+/// non-data extensions, reserved version file names in any path component and
+/// empty paths.
+pub(crate) fn validate_aux_file_path(path: &Path) -> Result<PathBuf, String> {
+    let normalized = normalize_member_path(path)?;
+    let components = normalized_path_components(&normalized)?;
+    let file_name = components.last().ok_or_else(|| "empty path".to_owned())?;
+    if !is_aux_extension(Path::new(file_name)) {
+        return Err("not an auxiliary data file extension (.lst/.txt)".to_owned());
+    }
+    for component in &components {
+        if RESERVED_AUX_COMPONENTS.contains(&component.as_str()) {
+            return Err("reserved version or staging file name".to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
+/// Whether one validated auxiliary path is a parent directory of the other
+/// (for example `a.lst` and `a.lst/x.lst`). Equal paths return false; callers
+/// handle duplicates separately.
+pub(crate) fn aux_paths_parent_child_conflict(a: &Path, b: &Path) -> bool {
+    let (Ok(a_components), Ok(b_components)) =
+        (normalized_path_components(a), normalized_path_components(b))
+    else {
+        return true;
+    };
+    if a_components.len() == b_components.len() {
+        return false;
+    }
+    let (shorter, longer) = if a_components.len() < b_components.len() {
+        (a_components, b_components)
+    } else {
+        (b_components, a_components)
+    };
+    longer[..shorter.len()] == shorter[..]
+}
+
+/// Aggregate auxiliary files from usable sources in configuration order.
+///
+/// The first source that contributes a relative path keeps it. Later copies
+/// with the same bytes are counted as duplicates; different bytes, or a
+/// parent/child path conflict, count as a conflict and keep the first source's
+/// file. The aggregate size is bounded by [`MAX_AGGREGATE_AUX_BYTES`].
+pub fn aggregate_aux_files<'a, I>(sources: I) -> (Vec<AuxFile>, AuxReport)
+where
+    I: IntoIterator<Item = (&'a str, &'a [AuxFile])>,
+{
+    aggregate_aux_files_limited(sources, MAX_AGGREGATE_AUX_BYTES)
+}
+
+fn aggregate_aux_files_limited<'a, I>(
+    sources: I,
+    max_aggregate_bytes: u64,
+) -> (Vec<AuxFile>, AuxReport)
+where
+    I: IntoIterator<Item = (&'a str, &'a [AuxFile])>,
+{
+    let mut files: Vec<AuxFile> = Vec::new();
+    let mut origins: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut report = AuxReport::default();
+    let mut kept_bytes = 0u64;
+    'sources: for (source_name, source_files) in sources {
+        for file in source_files {
+            if let Some(existing) = files.iter().find(|existing| existing.path == file.path) {
+                if existing.bytes == file.bytes {
+                    report.duplicates += 1;
+                } else {
+                    let first = origins
+                        .get(&file.path)
+                        .map(String::as_str)
+                        .unwrap_or("an earlier source");
+                    report.conflicts += 1;
+                    report.warnings.push(format!(
+                        "auxiliary data file {} from source {} conflicts with the copy from {}; keeping the earlier copy from {}",
+                        file.path, source_name, first, first
+                    ));
+                }
+                continue;
+            }
+            if let Some(existing) = files.iter().find(|existing| {
+                aux_paths_parent_child_conflict(Path::new(&existing.path), Path::new(&file.path))
+            }) {
+                let first = origins
+                    .get(&existing.path)
+                    .map(String::as_str)
+                    .unwrap_or("an earlier source");
+                report.conflicts += 1;
+                report.warnings.push(format!(
+                    "auxiliary data file {} from source {} conflicts with parent/child path {} from {}; keeping the earlier file",
+                    file.path, source_name, existing.path, first
+                ));
+                continue;
+            }
+            let next_total = kept_bytes.saturating_add(file.bytes.len() as u64);
+            if next_total > max_aggregate_bytes {
+                report.limit_exceeded = Some((next_total, max_aggregate_bytes));
+                break 'sources;
+            }
+            kept_bytes = next_total;
+            origins.insert(file.path.clone(), source_name.to_owned());
+            files.push(file.clone());
+        }
+    }
+    report.kept = files.len();
+    report.total_bytes = kept_bytes;
+    (files, report)
+}
+
+/// Parse a source payload into rules and auxiliary data files.
 ///
 /// Malformed individual lines are skipped and counted in a warning instead of
 /// rejecting the whole source; an empty payload or a payload with no valid
@@ -1121,16 +1581,40 @@ pub fn url_has_secret_query(url: &str) -> bool {
 ///
 /// [`SourceError`] when the payload cannot be decoded, an archive member is
 /// unsafe or oversized, or a CSV row is malformed.
-pub fn parse_payload(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>, SourceError> {
+pub fn parse_payload_with_aux(
+    source: &RuleSourceConfig,
+    payload: &[u8],
+) -> Result<ParsedPayload, SourceError> {
     match source.format {
         RuleSourceFormat::Rules => {
             let text = String::from_utf8_lossy(payload);
-            Ok(parse_rule_text_for_source(source, &text, None))
+            Ok(ParsedPayload {
+                rules: parse_rule_text_for_source(source, &text, None),
+                ..ParsedPayload::default()
+            })
         }
         RuleSourceFormat::TarGz => parse_archive(source, payload),
-        RuleSourceFormat::FeodoCsv => parse_feodo_csv(source, payload),
-        RuleSourceFormat::IpList => parse_ip_list(source, payload),
+        RuleSourceFormat::FeodoCsv => Ok(ParsedPayload {
+            rules: parse_feodo_csv(source, payload)?,
+            ..ParsedPayload::default()
+        }),
+        RuleSourceFormat::IpList => Ok(ParsedPayload {
+            rules: parse_ip_list(source, payload)?,
+            ..ParsedPayload::default()
+        }),
     }
+}
+
+/// Parse a source payload into rules, dropping any auxiliary data files.
+///
+/// Used by callers that only inspect rules; the update pipeline uses
+/// [`parse_payload_with_aux`] so dataset files are carried with the ruleset.
+///
+/// # Errors
+///
+/// Same as [`parse_payload_with_aux`].
+pub fn parse_payload(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>, SourceError> {
+    Ok(parse_payload_with_aux(source, payload)?.rules)
 }
 
 /// Lenient rule-file parsing for downloaded feeds: valid lines are kept and
@@ -1232,16 +1716,39 @@ fn map_archive_error(name: &str, error: &(dyn std::error::Error + 'static)) -> S
     }
 }
 
-fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<Vec<Rule>, SourceError> {
-    parse_archive_limited(source, payload, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
+fn parse_archive(source: &RuleSourceConfig, payload: &[u8]) -> Result<ParsedPayload, SourceError> {
+    parse_archive_with_limits(
+        source,
+        payload,
+        MAX_EXTRACTED_BYTES,
+        MAX_ARCHIVE_ENTRIES,
+        MAX_AUX_TOTAL_BYTES,
+    )
 }
 
+#[cfg(test)]
 fn parse_archive_limited(
     source: &RuleSourceConfig,
     payload: &[u8],
     max_extracted: u64,
     max_entries: usize,
-) -> Result<Vec<Rule>, SourceError> {
+) -> Result<ParsedPayload, SourceError> {
+    parse_archive_with_limits(
+        source,
+        payload,
+        max_extracted,
+        max_entries,
+        MAX_AUX_TOTAL_BYTES,
+    )
+}
+
+fn parse_archive_with_limits(
+    source: &RuleSourceConfig,
+    payload: &[u8],
+    max_extracted: u64,
+    max_entries: usize,
+    max_aux_total: u64,
+) -> Result<ParsedPayload, SourceError> {
     if payload.len() as u64 > MAX_SOURCE_BYTES {
         return Err(SourceError::TooLarge {
             name: source.name.clone(),
@@ -1260,8 +1767,9 @@ fn parse_archive_limited(
         .entries()
         .map_err(|err| map_archive_error(&source.name, &err))?;
 
-    let mut rules = Vec::new();
+    let mut parsed_payload = ParsedPayload::default();
     let mut declared_total = 0u64;
+    let mut aux_total = 0u64;
     let mut members = 0usize;
     for entry in entries {
         members += 1;
@@ -1314,7 +1822,11 @@ fn parse_archive_limited(
                 limit: MAX_RULE_FILE_BYTES,
             });
         }
-        if path.extension().and_then(|extension| extension.to_str()) != Some("rules") {
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        if extension != "rules" && !is_aux_extension(&path) {
             continue;
         }
         let mut bytes = Vec::new();
@@ -1330,14 +1842,79 @@ fn parse_archive_limited(
                 limit: MAX_RULE_FILE_BYTES,
             });
         }
-        // Decode leniently like raw rule payloads: one invalid UTF-8 byte in a
-        // member must not discard the whole archive's valid rules.
-        let text = String::from_utf8_lossy(&bytes);
-        let origin = format!("{}:{}", source.name, path.display());
-        let mut parsed = parse_rule_text_for_source(source, &text, Some(&origin));
-        rules.append(&mut parsed);
+        if extension == "rules" {
+            // Decode leniently like raw rule payloads: one invalid UTF-8 byte
+            // in a member must not discard the whole archive's valid rules.
+            let text = String::from_utf8_lossy(&bytes);
+            let origin = format!("{}:{}", source.name, path.display());
+            let mut parsed = parse_rule_text_for_source(source, &text, Some(&origin));
+            parsed_payload.rules.append(&mut parsed);
+            continue;
+        }
+        let relative = strip_rules_prefix(normalize_member_path(&path).map_err(|message| {
+            SourceError::UnsafeArchive {
+                name: source.name.clone(),
+                member: path.display().to_string(),
+                message,
+            }
+        })?);
+        let relative =
+            validate_aux_file_path(&relative).map_err(|message| SourceError::UnsafeArchive {
+                name: source.name.clone(),
+                member: path.display().to_string(),
+                message,
+            })?;
+        let relative = relative
+            .to_str()
+            .ok_or_else(|| SourceError::UnsafeArchive {
+                name: source.name.clone(),
+                member: path.display().to_string(),
+                message: "path component is not valid UTF-8".to_owned(),
+            })?
+            .to_owned();
+        // Count every auxiliary member conservatively, including duplicates
+        // that are skipped below, so a crafted archive cannot hide repeated
+        // members from the decompression/aux size budget.
+        aux_total = aux_total.saturating_add(bytes.len() as u64);
+        if aux_total > max_aux_total {
+            return Err(SourceError::TooLarge {
+                name: source.name.clone(),
+                bytes: aux_total,
+                limit: max_aux_total,
+            });
+        }
+        if let Some(existing) = parsed_payload
+            .aux_files
+            .iter()
+            .find(|existing| existing.path == relative)
+        {
+            parsed_payload.aux_duplicates += 1;
+            if existing.bytes != bytes {
+                parsed_payload.aux_warnings.push(format!(
+                    "{}: duplicate data file {} in archive; keeping the first copy",
+                    source.name, relative
+                ));
+            }
+            continue;
+        }
+        if let Some(existing) = parsed_payload.aux_files.iter().find(|existing| {
+            aux_paths_parent_child_conflict(Path::new(&existing.path), Path::new(&relative))
+        }) {
+            return Err(SourceError::UnsafeArchive {
+                name: source.name.clone(),
+                member: path.display().to_string(),
+                message: format!(
+                    "conflicts with parent/child archive member {}",
+                    existing.path
+                ),
+            });
+        }
+        parsed_payload.aux_files.push(AuxFile {
+            path: relative,
+            bytes,
+        });
     }
-    Ok(rules)
+    Ok(parsed_payload)
 }
 
 fn validate_member_path(path: &Path) -> Result<(), String> {
@@ -1801,6 +2378,34 @@ mod tests {
         encoder.finish().unwrap()
     }
 
+    /// Build a tar.gz with raw member-name bytes and an explicit entry type, so
+    /// tests can cover non-UTF-8 names, hard links and FIFOs.
+    fn tar_gz_raw(entries: &[(&[u8], tar::EntryType, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, kind, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            let name = *path;
+            assert!(name.len() < 100, "test member name too long");
+            let bytes = header.as_mut_bytes();
+            bytes[..100].fill(0);
+            bytes[..name.len()].copy_from_slice(name);
+            if matches!(kind, tar::EntryType::Link | tar::EntryType::Symlink) {
+                let target = b"/etc/passwd";
+                bytes[157..257].fill(0);
+                bytes[157..157 + target.len()].copy_from_slice(target);
+            }
+            header.set_cksum();
+            builder.append(&header, *data).unwrap();
+        }
+        let tar = builder.into_inner().unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
     use std::io::Write;
 
     #[test]
@@ -2199,7 +2804,7 @@ mod tests {
 
     #[test]
     fn archives_only_load_rules_members() {
-        let rules = parse_payload(
+        let parsed = parse_payload_with_aux(
             &source("feed", RuleSourceFormat::TarGz),
             &tar_gz(&[
                 (
@@ -2220,9 +2825,341 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert_eq!(rules.len(), 2);
-        assert_eq!(rules[0].sid, 1);
-        assert_eq!(rules[1].sid, 2);
+        assert_eq!(parsed.rules.len(), 2);
+        assert_eq!(parsed.rules[0].sid, 1);
+        assert_eq!(parsed.rules[1].sid, 2);
+        assert!(parsed.aux_files.is_empty());
+    }
+
+    #[test]
+    fn archives_extract_auxiliary_data_files_with_relative_paths() {
+        let parsed = parse_payload_with_aux(
+            &source("feed", RuleSourceFormat::TarGz),
+            &tar_gz(&[
+                (
+                    "rules/mirage.rules",
+                    b"alert dns any any -> any any (dns.query; dataset:isset,uas; sid:1;)\n",
+                    false,
+                ),
+                ("rules/datasets/uas.lst", b"Example-Server/1.0\n", false),
+                (
+                    "rules/pawpatrules_x.lst",
+                    b"TYPE string\nbase64:Zm9v\n",
+                    false,
+                ),
+                ("datasets/ipfire.txt", b"198.51.100.0/24\n", false),
+                ("rules/notes.txt", b"plain data\r\n", false),
+                (
+                    "rules/rules/nested.lst",
+                    b"only one leading rules/ is stripped\n",
+                    false,
+                ),
+                ("rules/classification.config", b"ignore me", false),
+                ("rules/readme.md", b"# ignored", false),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(parsed.rules.len(), 1);
+        let paths: Vec<&str> = parsed
+            .aux_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "datasets/uas.lst",
+                "pawpatrules_x.lst",
+                "datasets/ipfire.txt",
+                "notes.txt",
+                "rules/nested.lst"
+            ]
+        );
+        assert_eq!(parsed.aux_files[0].bytes, b"Example-Server/1.0\n");
+        assert_eq!(parsed.aux_files[2].bytes, b"198.51.100.0/24\n");
+        // `.txt` bytes are preserved verbatim (CRLF included, no base64 check).
+        assert_eq!(parsed.aux_files[3].bytes, b"plain data\r\n");
+        assert_eq!(
+            parsed.aux_files[4].bytes,
+            b"only one leading rules/ is stripped\n"
+        );
+    }
+
+    #[test]
+    fn archive_rules_prefix_strips_one_layer_and_ignores_empty_rules_dir() {
+        let archive = tar_gz_raw(&[
+            (b"rules/", tar::EntryType::Directory, b""),
+            (
+                b"rules/rules/only.lst",
+                tar::EntryType::Regular,
+                b"kept as rules/only.lst\n",
+            ),
+        ]);
+        let parsed =
+            parse_payload_with_aux(&source("prefix", RuleSourceFormat::TarGz), &archive).unwrap();
+        assert!(parsed.rules.is_empty());
+        assert_eq!(parsed.aux_files.len(), 1);
+        assert_eq!(parsed.aux_files[0].path, "rules/only.lst");
+        assert_eq!(parsed.aux_files[0].bytes, b"kept as rules/only.lst\n");
+    }
+
+    #[test]
+    fn unsafe_or_oversized_auxiliary_members_are_refused() {
+        for (name, entries) in [
+            (
+                "aux-traversal",
+                vec![("rules/../evil.lst", b"evil" as &[u8], false)],
+            ),
+            (
+                "aux-parent-traversal",
+                vec![("rules/datasets/../manifest.json", b"evil" as &[u8], false)],
+            ),
+            (
+                "aux-absolute",
+                vec![("/etc/evil.lst", b"evil" as &[u8], false)],
+            ),
+            (
+                "aux-symlink",
+                vec![("rules/datasets/evil.lst", b"" as &[u8], true)],
+            ),
+            (
+                "aux-hardlink",
+                vec![("rules/datasets/evil.lst", b"" as &[u8], false)],
+            ),
+            (
+                "aux-nested-reserved",
+                vec![("rules/manifest.json/x.lst", b"evil" as &[u8], false)],
+            ),
+            (
+                "aux-staging-reserved",
+                vec![("rules/candidate.rules/x.lst", b"evil" as &[u8], false)],
+            ),
+            (
+                "aux-control-char",
+                vec![("rules/bad\nname.lst", b"evil" as &[u8], false)],
+            ),
+            (
+                "aux-parent-child",
+                vec![
+                    ("rules/a.lst", b"a" as &[u8], false),
+                    ("rules/a.lst/x.lst", b"x" as &[u8], false),
+                ],
+            ),
+        ] {
+            let payload = if name == "aux-hardlink" {
+                tar_gz_raw(&[
+                    (b"rules/a.lst", tar::EntryType::Regular, b"a"),
+                    (b"rules/datasets/evil.lst", tar::EntryType::Link, b""),
+                ])
+            } else {
+                tar_gz(&entries)
+            };
+            let error = parse_payload_with_aux(&source(name, RuleSourceFormat::TarGz), &payload)
+                .unwrap_err();
+            assert!(
+                matches!(error, SourceError::UnsafeArchive { .. }),
+                "{name}: {error}"
+            );
+        }
+
+        // Hard link and FIFO members are not regular files.
+        for kind in [tar::EntryType::Fifo, tar::EntryType::Link] {
+            let payload = tar_gz_raw(&[(b"rules/datasets/evil.lst", kind, b"")]);
+            let error =
+                parse_payload_with_aux(&source("aux-special", RuleSourceFormat::TarGz), &payload)
+                    .unwrap_err();
+            assert!(
+                matches!(error, SourceError::UnsafeArchive { .. }),
+                "{kind:?}: {error}"
+            );
+        }
+
+        // Non-UTF-8 path components are rejected instead of being collapsed by
+        // to_string_lossy.
+        let non_utf8 = tar_gz_raw(&[(b"rules/\xff/evil.lst", tar::EntryType::Regular, b"evil")]);
+        let error =
+            parse_payload_with_aux(&source("aux-non-utf8", RuleSourceFormat::TarGz), &non_utf8)
+                .unwrap_err();
+        assert!(
+            matches!(error, SourceError::UnsafeArchive { .. }),
+            "{error}"
+        );
+
+        let payload = tar_gz_headers(&[("rules/datasets/big.lst", MAX_RULE_FILE_BYTES + 1)]);
+        let error = parse_payload_with_aux(&source("big-aux", RuleSourceFormat::TarGz), &payload)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::TooLarge { .. }), "{error}");
+    }
+
+    #[test]
+    fn duplicate_auxiliary_paths_in_one_archive_keep_the_first_and_record_it() {
+        let archive = tar_gz(&[
+            ("rules/datasets/dup.lst", b"first\n", false),
+            ("rules/datasets/dup.lst", b"second\n", false),
+            ("rules/datasets/same.txt", b"same\n", false),
+            ("rules/datasets/same.txt", b"same\n", false),
+        ]);
+        let parsed =
+            parse_payload_with_aux(&source("dup", RuleSourceFormat::TarGz), &archive).unwrap();
+        assert!(parsed.rules.is_empty());
+        assert_eq!(parsed.aux_files.len(), 2);
+        assert_eq!(parsed.aux_files[0].path, "datasets/dup.lst");
+        assert_eq!(parsed.aux_files[0].bytes, b"first\n");
+        assert_eq!(parsed.aux_files[1].path, "datasets/same.txt");
+        assert_eq!(parsed.aux_files[1].bytes, b"same\n");
+        assert_eq!(parsed.aux_duplicates, 2);
+        assert_eq!(parsed.aux_warnings.len(), 1);
+        assert!(
+            parsed.aux_warnings[0].contains("datasets/dup.lst"),
+            "{:?}",
+            parsed.aux_warnings
+        );
+        assert!(
+            parsed.aux_warnings[0].contains("keeping the first copy"),
+            "{:?}",
+            parsed.aux_warnings
+        );
+    }
+
+    #[test]
+    fn auxiliary_total_size_is_capped() {
+        let archive = tar_gz(&[("rules/datasets/a.lst", b"12345", false)]);
+        let error = parse_archive_with_limits(
+            &source("aux-total", RuleSourceFormat::TarGz),
+            &archive,
+            1_000_000,
+            MAX_ARCHIVE_ENTRIES,
+            4,
+        )
+        .unwrap_err();
+        match error {
+            SourceError::TooLarge { bytes, limit, .. } => {
+                assert_eq!(bytes, 5);
+                assert_eq!(limit, 4);
+            }
+            other => panic!("expected TooLarge, got {other}"),
+        }
+    }
+
+    #[test]
+    fn cross_source_auxiliary_conflicts_keep_the_first_source() {
+        let first = vec![
+            AuxFile {
+                path: "datasets/shared.lst".to_owned(),
+                bytes: b"first".to_vec(),
+            },
+            AuxFile {
+                path: "datasets/same.lst".to_owned(),
+                bytes: b"same".to_vec(),
+            },
+        ];
+        let second = vec![
+            AuxFile {
+                path: "datasets/same.lst".to_owned(),
+                bytes: b"same".to_vec(),
+            },
+            AuxFile {
+                path: "datasets/shared.lst".to_owned(),
+                bytes: b"second".to_vec(),
+            },
+            AuxFile {
+                path: "other.txt".to_owned(),
+                bytes: b"other".to_vec(),
+            },
+        ];
+        let (files, report) = aggregate_aux_files([
+            ("first-source", first.as_slice()),
+            ("second-source", second.as_slice()),
+        ]);
+        assert_eq!(report.kept, 3);
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(report.conflicts, 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(
+            report.warnings[0].contains("datasets/shared.lst"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("first-source"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("second-source"),
+            "{:?}",
+            report.warnings
+        );
+        let shared = files
+            .iter()
+            .find(|file| file.path == "datasets/shared.lst")
+            .unwrap();
+        assert_eq!(shared.bytes, b"first");
+        assert_eq!(files.len(), 3);
+        assert_eq!(report.total_bytes, 5 + 4 + 5);
+        assert!(report.limit_exceeded.is_none());
+    }
+
+    #[test]
+    fn aggregate_auxiliary_parent_child_conflicts_and_size_limit() {
+        let first = vec![
+            AuxFile {
+                path: "a.lst".to_owned(),
+                bytes: b"a".to_vec(),
+            },
+            AuxFile {
+                path: "parent/child.lst".to_owned(),
+                bytes: b"c".to_vec(),
+            },
+        ];
+        let second = vec![
+            AuxFile {
+                path: "a.lst/x.lst".to_owned(),
+                bytes: b"x".to_vec(),
+            },
+            AuxFile {
+                path: "parent/child.lst/deeper.txt".to_owned(),
+                bytes: b"d".to_vec(),
+            },
+            AuxFile {
+                path: "parent.lst".to_owned(),
+                bytes: b"p".to_vec(),
+            },
+        ];
+        let (files, report) = aggregate_aux_files([
+            ("first-source", first.as_slice()),
+            ("second-source", second.as_slice()),
+        ]);
+        assert_eq!(report.conflicts, 2, "{report:?}");
+        assert_eq!(report.kept, 3);
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a.lst", "parent/child.lst", "parent.lst"]
+        );
+        assert!(report.limit_exceeded.is_none());
+
+        // The aggregate cap is configurable internally for testing; exceeding
+        // it reports the limit and stops keeping further files.
+        let small = vec![
+            AuxFile {
+                path: "one.lst".to_owned(),
+                bytes: b"1234".to_vec(),
+            },
+            AuxFile {
+                path: "two.lst".to_owned(),
+                bytes: b"5678".to_vec(),
+            },
+        ];
+        let (files, report) = aggregate_aux_files_limited([("source", small.as_slice())], 6);
+        assert_eq!(files.len(), 1);
+        assert_eq!(report.kept, 1);
+        // `total_bytes` counts only kept files; the rejected file is reported
+        // in `limit_exceeded`.
+        assert_eq!(report.total_bytes, 4);
+        assert_eq!(report.limit_exceeded, Some((8, 6)));
     }
 
     #[test]
@@ -2390,11 +3327,21 @@ mod tests {
     fn source_size_limits_allow_expected_abuse_ch_exports() {
         const THREATFOX_MAX_REPORTED: u64 = 38 * 1024 * 1024;
         const URLHAUS_MAX_REPORTED: u64 = 60 * 1024 * 1024;
+        // 206 MiB export observed on 2026-12-31.
+        const URLHAUS_OBSERVED: u64 = 206 * 1024 * 1024;
         const {
             assert!(MAX_SOURCE_BYTES == 256 * 1024 * 1024);
             assert!(THREATFOX_MAX_REPORTED < MAX_SOURCE_BYTES);
             assert!(URLHAUS_MAX_REPORTED < MAX_SOURCE_BYTES);
+            assert!(URLHAUS_OBSERVED < MAX_SOURCE_BYTES);
+            assert!(MAX_SOURCE_BYTES - URLHAUS_OBSERVED == 50 * 1024 * 1024);
         }
+        // Slow but progressing downloads are no longer killed by a total
+        // timeout; stalled connections are bounded by the idle read timeout.
+        assert!(CONNECT_TIMEOUT <= Duration::from_secs(60));
+        assert!(READ_TIMEOUT >= Duration::from_secs(120));
+        assert!(READ_TIMEOUT <= Duration::from_secs(300));
+        assert_eq!(FETCH_RETRY_DELAYS.len(), 3);
     }
 
     #[test]
@@ -2960,6 +3907,234 @@ mod tests {
             }
             other => panic!("expected TooLarge, got {other}"),
         }
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_retries_transient_connection_and_body_errors() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_request(&mut stream).await;
+                match attempt {
+                    0 => drop(stream),
+                    1 => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nab",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                    }
+                    _ => {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        let _ = stream.flush().await;
+                    }
+                }
+            }
+        });
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = format!("http://{address}/feed.rules");
+        let fetcher = HttpFetcher::build_with_options(
+            true,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            vec![Duration::from_millis(1); 3],
+        )
+        .unwrap();
+        let response = fetcher
+            .fetch(&source, &ConditionalHeaders::default())
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_retries_exhausted_reports_connection_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = {
+            let accepted = std::sync::Arc::clone(&accepted);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    read_request(&mut stream).await;
+                    drop(stream);
+                }
+            })
+        };
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = format!("http://{address}/feed.rules");
+        let fetcher = HttpFetcher::build_with_options(
+            true,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            vec![Duration::ZERO; 3],
+        )
+        .unwrap();
+        let error = fetcher
+            .fetch(&source, &ConditionalHeaders::default())
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("download failed:"), "{message}");
+        assert!(message.contains("connection error:"), "{message}");
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 4);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_does_not_retry_http_error_status() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = {
+            let accepted = std::sync::Arc::clone(&accepted);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    read_request(&mut stream).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope",
+                        )
+                        .await;
+                }
+            })
+        };
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = format!("http://{address}/feed.rules");
+        let fetcher = HttpFetcher::build_with_options(
+            true,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            vec![Duration::from_millis(1); 3],
+        )
+        .unwrap();
+        let response = fetcher
+            .fetch(&source, &ConditionalHeaders::default())
+            .await
+            .unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.body, b"nope");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_reports_response_body_timeout() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_request(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nab")
+                .await;
+            let _ = stream.flush().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = format!("http://{address}/feed.rules");
+        let fetcher = HttpFetcher::build_with_options(
+            true,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_millis(50),
+            Vec::new(),
+        )
+        .unwrap();
+        let error = fetcher
+            .fetch(&source, &ConditionalHeaders::default())
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("download failed:"), "{message}");
+        assert!(message.contains("response body timeout"), "{message}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_fetcher_does_not_retry_non_transient_tls_handshake_errors() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = {
+            let accepted = std::sync::Arc::clone(&accepted);
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+            })
+        };
+        let mut source = source("feed", RuleSourceFormat::Rules);
+        source.url = format!("https://{address}/feed.rules");
+        let fetcher = HttpFetcher::build_with_options(
+            false,
+            1024,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            vec![Duration::from_millis(1); 3],
+        )
+        .unwrap();
+        let error = fetcher
+            .fetch(&source, &ConditionalHeaders::default())
+            .await
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("download failed:"), "{message}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "TLS handshake errors are not retried"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn transient_io_kinds_are_classified_narrowly() {
+        assert!(is_transient_io_kind(std::io::ErrorKind::ConnectionReset));
+        assert!(is_transient_io_kind(std::io::ErrorKind::UnexpectedEof));
+        assert!(is_transient_io_kind(std::io::ErrorKind::TimedOut));
+        assert!(!is_transient_io_kind(std::io::ErrorKind::InvalidData));
+        assert!(!is_transient_io_kind(std::io::ErrorKind::PermissionDenied));
+        assert!(!is_transient_io_kind(std::io::ErrorKind::Other));
     }
 
     #[tokio::test]

@@ -184,14 +184,40 @@ SID 规划注意：
     ├── 20261214T031512Z/
     │   ├── sentinel.rules       # 合并后、覆盖已应用的规则
     │   ├── manifest.json        # 源哈希、条数、覆盖报告
-    │   └── rules.jsonl          # rule_sids 快照，回滚时写回
+    │   ├── rules.jsonl          # rule_sids 快照，回滚时写回
+    │   └── datasets/…、*.lst    # 规则归档附带的数据文件（可选，保留相对路径）
     └── 20261213T031508Z/
 ```
 
 `current` 是相对符号链接，用 `rename(2)` 原子替换。`suricata.yaml` 的
 `default-rule-path` 指向 `<rules_dir>/current`，`rule-files` 只列
 `sentinel.rules`。Suricata 收到 `ruleset-reload-rules` 后重新打开这个路径，
-自然读到新版本。
+自然读到新版本。规则归档若附带 Suricata `dataset` 数据文件（如
+`pawpatrules` 的 `*.lst`、`mirage` 的 `datasets/*.lst`、`ipfire/dbl` 的
+`datasets/*.txt`），更新时会把 `.lst`/`.txt` 成员解出并写到
+`versions/<version>/` 下与 `sentinel.rules` 同级的相对路径，`current` 链接后
+即可在运行时按 `default-rule-path` 找到；`suricata -T` 也按候选规则文件所在
+目录解析相对路径。归档内相对路径保留并剥离一层前置 `rules/` 目录（例如
+`rules/datasets/uas.lst` → `datasets/uas.lst`，`rules/foo.lst` → `foo.lst`，
+`rules/rules/x.lst` → `rules/x.lst` 只剥一层；`ipfire/dbl` 的归档成员在根且
+无 `rules/` 前缀，`datasets/x.txt` 保持不变；`pawpatrules`/`mirage` 带 `rules/`）。
+解压时对数据文件做与规则成员相同的路径安全校验（拒绝绝对路径、`..`、符号链接、
+硬链接、FIFO 等非普通文件、非 UTF-8 路径组件和任何路径组件命中
+`sentinel.rules`/`manifest.json`/`rules.jsonl`，并拒绝同归档父子路径冲突如
+`a.lst` 与 `a.lst/x.lst`），单成员上限沿用 64 MiB，单归档数据文件总量上限
+128 MiB；其他扩展名（如 `classification.config`）仍忽略。同归档同路径先出现
+者保留，重复路径计入统计，内容不同额外记 warning（总大小仍保守计入）。多个源
+出现同一相对路径或父子路径冲突时保留配置顺序中先出现的源/文件；相同内容去重
+计数，不同内容记 warning 并计 conflict；日志对逐条 warning 限流并汇总统计。
+跨源聚合总量上限 256 MiB（超限整轮失败并记录）；聚合峰值内存约为该总量的 2 倍
+（各源解析结果加去重副本），比较当前版本 aux 时还会把旧数据文件读入内存
+（当前约 27 MB 级可接受）。被拒候选（含聚合超限）仍保留最后下载缓存
+`last_download`，`last_good`/`current` 不变。数据文件也会写入本次
+`staging/run-*/` 与 `candidate.rules` 同目录。`--check` 只在内存里解析并报告，不写任何文件；规则
+不变但数据文件有增删改时，message 附 `data files +A -R ~C` 计数。每个版本会额外
+占用这些数据文件的磁盘空间（如 `ipfire/dbl` 约 27 MB/版本，5 个版本约 135 MB），
+回滚/裁剪沿用整版本目录操作。本地 `overrides_dir` 的 `.lst` 不参与数据集加载，
+数据文件仅来自规则归档。版本目录写入中途失败会删除本次新建的半成品目录。
 
 保留最近 `rules.max_versions`（默认 5）个版本，按 manifest 的 `created_at`
 排序取最新；缺少 `manifest.json` 或 `sentinel.rules` 的半成品目录会在
@@ -249,15 +275,25 @@ CRLF、空行与注释行正常处理。本地 `overrides_dir` 的 `*.rules` 仍
 
 `rules update` 和 `rules rollback` 会用 `<rules_dir>/.lock` 互斥，CLI 与
 `serve` 调度不会同时切换/删除版本；每次更新/回滚有总时间预算，超时记为
-失败并释放锁。规则 reload 的总预算由 `rules.reload_timeout_ms` 控制
-（默认 180000 ms，上限 3600000 ms），覆盖 reload 命令等待与
+失败并释放锁。下载不再设置单个请求的总超时，改为连接超时 30 秒与读取/空闲
+超时 180 秒（每次成功读取后重置），所以慢但持续有数据的下载可以完成；同一次
+fetch 内仅对瞬时网络错误（超时、非 TLS 的 connect/DNS 错误、明确的 body 流中断）
+重试 3 次（退避 2s/5s/10s）；TLS 证书/rustls 握手错误、Builder/非法 header、
+HTTP 非 2xx 状态不重试；body 中途失败重试是整份重下，不是断点续传（206 MiB
+慢链路场景会从头重传）。错误日志保留 `download failed:` 前缀并区分 timeout /
+connection error / response body error。`serve` 调度循环等待期间每 30s 复查
+`status.json`，手动 CLI/API 更新失败写入的 `next_retry` 若早于 daily slot 会
+提前触发，更晚的 retry 不会推迟 daily slot；状态读取失败保留上次 retry 截止时间。
+规则 reload 的总预算由 `rules.reload_timeout_ms`
+控制（默认 180000 ms，上限 3600000 ms），覆盖 reload 命令等待与
 `rules.reload_settle_ms`（默认 5000 ms）内 `ruleset-stats` 轮询；stats 匹配后的
 `ruleset-failed-rules` 读取共用 settle 剩余时间并受总预算截断。
 手动回滚（`run_rollback`）预算 =
 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；规则更新（`run_update`，含更新失败
 时的自动回滚 `rollback_to`）预算 =
-`max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（75 分钟
-只按单源下载超时计，多源共享预算）。`rule_sids` 的 upsert 与删除旧 SID 在同一个
+`max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`（206 MiB 的
+URLhaus 导出在 44.160 实测约 15.5 KiB/s，约需 3.8 小时，8 小时下限覆盖该慢
+链路；多源共享预算）。`rule_sids` 的 upsert 与删除旧 SID 在同一个
 SQLite 事务内完成。`--check` 不取锁、不改任何文件（包括损坏的源状态文件只 warn
 不重命名）。
 
@@ -353,18 +389,21 @@ abuse.ch v2 文件导出把 Auth-Key 放在 URL 路径中
   CSV 头 2026-03-04 仅 5 条），`abuse.ch/sslbl-ja3` 的 `ja3_fingerprints` 头停在
   2021-08-03（97 条）；`feodo-csv` 格式解析器仍保留供旧配置兼容，自定义源仍可
   使用（转换为 `alert ip` 规则，SID 从 907000000 起按 IP 排序稳定分配）。
-- 大文件与限额：单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB、最多
-  10000 成员），下载超时 `DOWNLOAD_TIMEOUT` 75 分钟，更新预算
-  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
-  （默认 3 小时；含更新内自动回滚，75 分钟只按单源下载超时计，多源共享预算），
+- 大文件与限额：单源响应上限 256 MiB（归档解压 512 MiB、单成员 64 MiB、归档
+  数据文件总量 128 MiB、最多 10000 成员）；2026-12-31 实测 URLhaus 导出
+  206 MiB，距 256 MiB 上限余量约 50 MiB。下载改为连接超时 30 秒 + 读取空闲
+  超时 180 秒，无单请求总超时，瞬时网络错误 fetch 内重试 3 次（2s/5s/10s，整份
+  重下非断点续传），TLS 证书/非法 header/HTTP 非 2xx 不重试。更新预算
+  `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （默认 8 小时；含更新内自动回滚，多源共享预算），
   手动回滚预算 `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`，
   `rules.check_timeout_ms` 默认 900000（15 分钟，上限 3600000），`rules.reload_timeout_ms`
   默认 180000（上限 3600000；覆盖 reload 命令等待与 settle 内 stats 轮询，
   大规则集可调至 1800000~2400000，`reload_settle_ms` 受其剩余预算约束），
   `rules.min_rules_ratio` 默认 0.5；29–58 MB 远低于单源上限。
   2026-12-19 实测：到 abuse.ch/ET Open 约 15–36 KiB/s（Cloudflare 对照约
-  359 KiB/s），3.4 MB SSLBL 文件 180s 即超时，外推最慢 58 MiB URLhaus 约 68
-  分钟（75 分钟留余量）；最慢整轮约 128 分钟（3 小时预算）；合成 142.6 MB 候选
+  359 KiB/s）；2026-12-31 实测 206 MiB URLhaus 约 15.5 KiB/s，约需 3.8 小时
+  （8 小时预算）；合成 142.6 MB 候选
   `suricata -T` 实测 537s（15 分钟留余量）；60 MB 合成规则解析约 0.8s，整轮峰值
   内存约 1–2 GiB（含 `suricata -T` 最大约 2.5 GiB），29–60 MB 文件现有流程可行。
   合并后 ~53.7 万条的线上大规则集 `suricata -T` 实测 16m44s（需

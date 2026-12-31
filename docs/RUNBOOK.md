@@ -70,9 +70,12 @@ journalctl -u suricata.service --since "24 hours ago" -p warning --no-pager | ta
   等次日重置或检查调度频率；ThreatFox/URLhaus 因 `min_rules_ratio` 或失败可能
   整轮保留 last good。下载源畸形行跳过并 warning 计数（本地覆盖严格解析），空
   或全畸形仍失败回退；`max_failed_rules` 默认 0 时真实大源若含被 `suricata -T`
-  拒绝的规则会整轮失败（可调），下载超时 75 分钟/更新预算
-  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
-  （默认 3 小时），详见 `deploy/rules/README.md`。
+  拒绝的规则会整轮失败（可调）；下载无单请求总超时（连接 30 秒 + 读取空闲
+  180 秒 + 3 次瞬时网络错误重试，整份重下非断点续传；TLS 证书/非 2xx 不重试），
+  更新预算 `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`
+  （默认 8 小时）；`serve` 调度每 30 秒复查 `status.json`，手动更新失败写入的
+  `next_retry` 早于 daily slot 时会提前重试，更晚的 retry 不推迟 daily slot，
+  详见 `deploy/rules/README.md`。
 - GeoIP：`sentinel geoip show` 看数据库是否过期（默认 45 天告警）。
 
 ## 2. 启动、停止与重启
@@ -463,7 +466,7 @@ sudo /usr/lib/sentinel/scripts/rollback.sh \
   settle 内 stats 轮询）。手动回滚（`run_rollback`）预算 =
   `max(15 分钟, 2×reload_timeout_ms + 2 分钟)`；规则更新（`run_update`，含更新
   失败时的自动回滚 `rollback_to`）预算 =
-  `max(3 小时, 75 分钟 + check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`，大规则集
+  `max(8 小时, check_timeout_ms + 2×reload_timeout_ms + 2 分钟)`，大规则集
   调高 `reload_timeout_ms` 后两类预算都会自动放宽。若 `rules status` 显示
   reload/stats 超时且旧版本已回滚，先确认 `ruleset-stats` 达到候选条数与
   Suricata 内存，再调高 `rules.reload_timeout_ms` 后重试，不要手改 `current`。
