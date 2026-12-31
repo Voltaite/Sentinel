@@ -17,7 +17,12 @@
 		StageConfigFieldsInput,
 		ValidationIssue
 	} from '$lib/pending/types';
-	import { sourceDescription, sourceDisplayName, sourceFormatLabel } from '$lib/rules/format';
+	import {
+		groupRuleSources,
+		sourceDescription,
+		sourceDisplayName,
+		sourceFormatLabel
+	} from '$lib/rules/format';
 	import { BOOTSTRAP_READONLY_KEYS } from '$lib/settings/labels';
 	import {
 		AI_API_KEY_FIELD_KEY,
@@ -874,8 +879,17 @@
 									aria-label="规则源列表"
 									class="mt-2.5 divide-y divide-line overflow-hidden border border-line bg-surface"
 								>
-									{#each settings.rule_sources as source, sourceIndex (source.name)}
-										{@const displayName = sourceDisplayName(source.name)}
+									{#each groupRuleSources(settings.rule_sources) as group (group.category)}
+										<li
+											class="bg-sunken px-3 py-1.5 text-[11px] leading-[16px] font-semibold text-ink-2"
+											data-rule-source-group={group.category}
+										>
+											{group.label}
+										</li>
+										{#each group.entries as entry (entry.source.name)}
+											{@const source = entry.source}
+											{@const sourceIndex = entry.index}
+											{@const displayName = sourceDisplayName(source.name)}
 										{@const credentialConfigured = source.auth_key_configured}
 										{@const fieldKey = ruleAuthKeyFieldKey(source.name)}
 										{@const error = fieldError(fieldKey)}
@@ -1014,7 +1028,8 @@
 													</label>
 												</div>
 											</div>
-										</li>
+											</li>
+										{/each}
 									{/each}
 								</ul>
 							{/if}

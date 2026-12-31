@@ -275,6 +275,91 @@
 				</span>
 			</li>
 			<li class="min-w-0 break-words">
+				<span class="font-medium text-ink">PAW Patrules（pawpatrules）</span>
+				<span class="text-ink-2">
+					— <a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://creativecommons.org/licenses/by-nc-sa/4.0/"
+					target="_blank"
+					rel="noreferrer">CC BY-NC-SA 4.0</a>（站点原文；OISF 索引标 CC-BY-SA-4.0 不一致，以站点为准；含非商用限制）。
+				</span>
+				<span class="text-ink-3">
+					规则源：<a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz"
+					target="_blank"
+					rel="noreferrer">rules.pawpatrules.fr</a>。
+				</span>
+			</li>
+			<li class="min-w-0 break-words">
+				<span class="font-medium text-ink">The Hunters Ledger（the-hunters-ledger/open）</span>
+				<span class="text-ink-2">
+					— <a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://creativecommons.org/licenses/by/4.0/"
+					target="_blank"
+					rel="noreferrer">CC-BY-4.0</a>（需要 Suricata ≥8.0.0）。
+				</span>
+				<span class="text-ink-3">
+					规则源：<a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules"
+					target="_blank"
+					rel="noreferrer">the-hunters-ledger.com</a>。
+				</span>
+			</li>
+			<li class="min-w-0 break-words">
+				<span class="font-medium text-ink">OFFSEQ Mirage（offseq/mirage）</span>
+				<span class="text-ink-2">
+					— <a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://creativecommons.org/licenses/by/4.0/"
+					target="_blank"
+					rel="noreferrer">CC-BY-4.0</a>（需要 Suricata ≥8.0.0）。
+				</span>
+				<span class="text-ink-3">
+					规则源：<a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz"
+					target="_blank"
+					rel="noreferrer">feeds.offseq.com</a>。
+				</span>
+			</li>
+			<li class="min-w-0 break-words">
+				<span class="font-medium text-ink">IPFire DBL（ipfire/dbl）</span>
+				<span class="text-ink-2">
+					— <a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://creativecommons.org/licenses/by-sa/4.0/"
+					target="_blank"
+					rel="noreferrer">CC-BY-SA-4.0</a>。
+				</span>
+				<span class="text-ink-3">
+					规则源：<a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://dbl.ipfire.org/lists/suricata.tar.gz"
+					target="_blank"
+					rel="noreferrer">dbl.ipfire.org</a>。
+				</span>
+			</li>
+			<li class="min-w-0 break-words">
+				<span class="font-medium text-ink">AntiPhishing（julioliraup/antiphishing）</span>
+				<span class="text-ink-2">
+					— <a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://www.gnu.org/licenses/gpl-3.0.html"
+					target="_blank"
+					rel="noreferrer">GPL-3.0</a>。
+				</span>
+				<span class="text-ink-3">
+					规则源：<a
+					class="break-words text-link underline hover:text-link-hover"
+					href="https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz"
+					target="_blank"
+					rel="noreferrer">julioliraup/Antiphishing</a>。
+				</span>
+			</li>
+			<li class="min-w-0 break-words">
 				<span class="font-medium text-ink">IPsum（ipsum）</span>
 				<span class="text-ink-2">
 					— <a
@@ -376,6 +461,6 @@
 			<code class="break-words font-mono">/usr/share/doc/sentinel/</code>（<code class="font-mono">LICENSE</code>、<code class="font-mono">THIRD_PARTY.md</code>、SBOM）与
 			<code class="break-words font-mono">/usr/share/sentinel/rules/LICENSES.md</code> 为准；本文标注「待法务确认」的条目最终以法务意见为准。
 		</p>
-		<p class="mt-2 text-ink-4">最后更新：2026-12-23（北京时间）</p>
+		<p class="mt-2 text-ink-4">最后更新：2026-12-31（北京时间）</p>
 	</section>
 </div>

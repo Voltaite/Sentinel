@@ -24,7 +24,7 @@
 
 - 发布包完整性校验与 staging/live 安装；
 - 采集/回放、告警列表/详情/关联/时间线、triage 持久化；
-- 规则四源状态、真实网络更新与回滚；
+- 规则默认四源（示例配置九源）状态、真实网络更新与回滚；
 - PCAP 提取/下载/清理；
 - syslog 本地接收/外发核对；
 - 配置保存生效、apply 与导入导出；
@@ -262,8 +262,8 @@ ring PCAP 用于覆盖提取链路（与 `crates/sentinel/tests/pcap_extract.rs`
 - **M3** 300 Mbps 线速 1 小时无丢包验证（`perf-smoke.sh` 的合成 EVE 事件/s 不等于
   Mbps）；
 - **M4** 真实 root systemd 主机安装、升级、自动回滚、数据恢复与 systemd 服务控制；
-- **M5** 真实网络下规则四源更新、`suricata -T`/reload、失败/坏规则回滚（自动
-  smoke 只查四源状态）；
+- **M5** 真实网络下规则默认四源（示例配置九源）更新、`suricata -T`/reload、失败/坏规则回滚（自动
+  smoke 只查默认四源状态）；
 - **M6** GeoIP fixture/真实 `.mmdb` 离线匹配与 `geoip show`/过期告警；
 - **M7** 浏览器人工页面/角色/驾驶舱四块与 Sankey 联动/设置页/响应式；
 - **M8** Docker 完整服务链路（可选路径，仅有限验证）；
@@ -447,11 +447,14 @@ triage 写入产生 `alert.state` 审计行）；浏览器可查看/筛选/关�
 次数聚合成本与失败降级、triage 状态无筛选与按 `alert_id` 单键共享、`q` 忽略为
 已知限制）。
 
-### 7.4 规则（四源状态、更新、回滚）
+### 7.4 规则（默认四源状态、更新、回滚）
 
-目的：确认 ET Open + abuse.ch 四源配置可见、真实网络更新可校验并切换、失败可
-回滚。自动 smoke 步骤 g 已核对 API/CLI 四源状态（`rules.enabled=false` 时仍
-显示四个配置源）；真实更新/回滚本次未自动执行（需网络/Suricata），必须人工 M5。
+目的：确认默认四源（ET Open + abuse.ch）配置可见、真实网络更新可校验并切换、
+失败可回滚；使用示例配置时另含 5 个持续更新源（`pawpatrules`、
+`the-hunters-ledger/open`、`offseq/mirage`、`ipfire/dbl`、
+`julioliraup/antiphishing`）。自动 smoke 步骤 g 已核对 API/CLI 默认四源状态
+（`rules.enabled=false` 时仍显示配置源；示例配置列出 9 个源）；真实更新/回滚
+本次未自动执行（需网络/Suricata），必须人工 M5。
 
 ```sh
 sudo sentinel --config "$CFG" rules list-sources \
@@ -470,7 +473,10 @@ sudo sentinel --config "$CFG" rules status --json > <evidence>/rules-status-roll
 
 预期：`list-sources`/`status` 显示四个默认源 `et/open`、`abuse.ch/sslbl-cert`、
 `abuse.ch/threatfox`、`abuse.ch/urlhaus` 的状态/规则数/失败与重试（两个 abuse.ch
-v2 源未配置 Auth-Key 时显示 `needs_auth_key`）；`rules list-sources --json` 与
+v2 源未配置 Auth-Key 时显示 `needs_auth_key`）；使用示例配置时额外显示 5 个
+持续更新源（其中 `the-hunters-ledger/open`、`offseq/mirage` 需要 Suricata
+≥8.0.0，`pawpatrules` 为 CC BY-NC-SA 4.0 非商用限制，`julioliraup/antiphishing`
+为 GPL-3.0）；`rules list-sources --json` 与
 API 源列表/规则状态响应带只读 `format` 字段，CLI `rules status --json` 不含
 `format`/`license`；可选示例源 IPsum（`format = "ip-list"`，默认不启用）见
 `deploy/rules/README.md`。CLI 的 `rules list-sources` 与 API `RuleSourceView`
@@ -481,8 +487,8 @@ ClickHouse `rule_sources.license`（需先至少执行一次真实更新生成�
 `update --check` 不写文件/DB/`current`；`rules update` 下载、使用 `suricata -T`
 校验候选、原子切换 `current` 并触发 reload/stats 校验；失败或坏规则时候选回滚、
 `current` 保持上一 accepted、不发布空集；`rules rollback` 将 `current` 切到上一
-accepted 版本（Suricata socket 不可用时警告、下次启动生效）。通过判定：四源
-状态可见；真实更新成功且 `current`/`rule_sources`/`rule_updates`/`rule_sids`
+accepted 版本（Suricata socket 不可用时警告、下次启动生效）。通过判定：默认
+四源（或示例配置九源）状态可见；真实更新成功且 `current`/`rule_sources`/`rule_updates`/`rule_sids`
 更新正确；坏规则/失败候选被拒绝且 `current` 不变；回滚成功；许可经 `/about`
 页面（或 `docs/THIRD_PARTY.md`/`deploy/rules/LICENSES.md`）与 CH `rule_sources.license` 核对正确；规则 reload 时间
 < 60 秒（见 §9 性能 3）。证据：上面各文件、规则目录 `<rules_dir>/versions/`、
@@ -839,8 +845,8 @@ systemd 服务 active/enabled 与健康/doctor/`schema status`/`config export`/
 
 ### 8.5 M5 真实规则更新/回滚与规则 reload 计时
 
-自动 smoke 只核对四源配置与状态；真实规则下载、`suricata -T`、reload/stats
-与失败回滚需在目标环境网络下执行 §7.4 的命令。通过判定：四源状态与 `/about` 许可显示
+自动 smoke 只核对默认四源配置与状态（示例配置九源）；真实规则下载、`suricata -T`、reload/stats
+与失败回滚需在目标环境网络下执行 §7.4 的命令。通过判定：默认四源（或示例配置九源）状态与 `/about` 许可显示
 正确；`rules update --check` 只读；`rules update` 成功切换并刷新
 `rule_sources`/`rule_updates`/`rule_sids`；人为/上游坏规则被 `suricata -T` 或
 reload/stats 拒绝且候选删除、`current` 保留上一 accepted、失败计数增长并可
@@ -933,7 +939,7 @@ sha256 `1de9e0b725e18131bcb4cea30cd2c7141c409490bc357f9cce6af4fb3d8a92dd`，见
 | 检查项 | 验证方式（自动脚本步骤/人工步骤/真实环境） | 判定标准 | 结果（待填） | 证据路径 |
 |---|---|---|---|---|
 | SPAN 双向采集正常 | 真实环境 M1（5 天现场 + 双向抓包/Suricata stats）；当前环境无 SPAN，不可由自动 smoke 证明 | 采集口收到双向镜像流量；EVE 事件/告警/流按预期入库；`parse_errors=0`；无单向缺失导致的盲区 |  | `docs/uat-evidence/manual-<date>/M1-D1..D5/`（抓包/Suricata stats/sensor JSON） |
-| ET Open + abuse.ch 四源规则加载 | 自动 step g（当前 PASS：API/CLI 四源状态可见；CLI/API 无 license 字段）+ 人工 M5 真实更新 | 四源名称/状态可见；真实更新后 `current` 指向 accepted 版本、规则数与 `rule_sids`/`rule_sources` 一致；`suricata -T` 通过；四源许可经浏览器 `/about` 或 CH `rule_sources.license` 核对（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use） |  | `docs/uat-evidence/smoke-6/api-rules.json`、`rules-sources-cli.json`；§7.4 `rules-status-after.json`、`/rules` 与 `/about` 截图或 CH `rule_sources` 查询 |
+| ET Open + abuse.ch 四源规则加载（示例配置另含 5 个持续更新源） | 自动 step g（当前 PASS：API/CLI 默认四源状态可见；CLI/API 无 license 字段）+ 人工 M5 真实更新 | 默认四源名称/状态可见（示例配置为九源）；真实更新后 `current` 指向 accepted 版本、规则数与 `rule_sids`/`rule_sources` 一致；`suricata -T` 通过；许可经浏览器 `/about` 或 CH `rule_sources.license` 核对（ET Open 混合 BSD/GPLv2、Feodo/SSLBL CC0-1.0、URLhaus abuse.ch Terms of Use；新源为 CC BY-NC-SA 4.0 / CC-BY-4.0 / CC-BY-SA-4.0 / GPL-3.0） |  | `docs/uat-evidence/smoke-6/api-rules.json`、`rules-sources-cli.json`；§7.4 `rules-status-after.json`、`/rules` 与 `/about` 截图或 CH `rule_sources` 查询 |
 | 每日规则更新成功，失败可回滚 | 人工 M5（真实网络/`suricata -T`/reload；自动 smoke 只查状态） | 每日/手工更新成功切换并记录 `rule_updates`；坏候选/失败不切 `current`、不发布空集、失败可回滚到上一 accepted |  | §7.4 `rules-update.log`、`rules-status-after.json`、`rules-rollback.log`、CH 查询 |
 | 告警列表、详情、关联、时间线可用 | 自动 step g（当前 PASS：list/detail/related（base/窗口/分组列表结构断言）/timeline 200 且含 alert/flow 条目）+ 人工 M7 浏览器 | 列表筛选/分页/详情/关联四组/时间线可用且字段正确；无 500/超时；UI 抽屉可查看 |  | `docs/uat-evidence/smoke-6/api-alerts.json`；M7 截图/记录 |
 | triage 状态持久化 | 自动 step g/h（当前 PASS：写入+重读+`alert.state` 审计 success + serve 重启后仍为 acknowledged/note，viewer 403）+ 人工 M7 | 状态/备注写入 SQLite；刷新/重登/重启后保持；角色权限正确；审计记录 `alert.state` |  | `docs/uat-evidence/smoke-6/api-triage.json`、`api-triage-persist.json`；M7 记录 |

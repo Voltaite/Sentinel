@@ -238,7 +238,9 @@ reload_timeout_ms = 180000
 # Plain http:// source URLs are refused unless this is true.
 allow_insecure_http = false
 
-# Default sources (only used when `[[rules.sources]]` is absent):
+# Default sources (only used when `[[rules.sources]]` is absent; the built-in
+# default list keeps these four, while this example file explicitly lists them
+# plus the additional continuously updated feeds below):
 #   et/open            ET Open archive, no Auth-Key. Mixed BSD/GPLv2 per rule
 #                      file header; distributing downloaded rules requires the
 #                      upstream LICENSE/attribution files.
@@ -298,6 +300,49 @@ url = "https://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/urlhaus_ids_suri
 # Auth-Key is configured in the settings page or secret store, not here.
 enabled = true
 format = "rules"
+
+# Additional continuously updated feeds listed in the example configuration.
+# Duplicate rules are resolved by candidate order (this file's source order,
+# then file order): the earlier rule wins; see docs/THIRD_PARTY.md and
+# deploy/rules/LICENSES.md for licenses and attribution.
+# License/engine notes: pawpatrules is CC BY-NC-SA 4.0 (non-commercial
+# restriction; confirm suitability before commercial use); the-hunters-ledger/open
+# and offseq/mirage require Suricata >= 8.0.0; ipfire/dbl is CC-BY-SA-4.0;
+# julioliraup/antiphishing is GPL-3.0 and its example URL points at the main
+# branch (upstream can change it without a versioned release).
+[[rules.sources]]
+name = "pawpatrules"
+url = "https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz"
+enabled = true
+format = "tar.gz"
+
+# Requires Suricata >= 8.0.0; CC-BY-4.0.
+[[rules.sources]]
+name = "the-hunters-ledger/open"
+url = "https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules"
+enabled = true
+format = "rules"
+
+# Requires Suricata >= 8.0.0; CC-BY-4.0.
+[[rules.sources]]
+name = "offseq/mirage"
+url = "https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz"
+enabled = true
+format = "tar.gz"
+
+# CC-BY-SA-4.0.
+[[rules.sources]]
+name = "ipfire/dbl"
+url = "https://dbl.ipfire.org/lists/suricata.tar.gz"
+enabled = true
+format = "tar.gz"
+
+# GPL-3.0; example URL points at the upstream main branch.
+[[rules.sources]]
+name = "julioliraup/antiphishing"
+url = "https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz"
+enabled = true
+format = "tar.gz"
 
 [behavior]
 # 周期行为检测引擎（在 `sentinel serve` 内运行）。默认关闭，避免给既有部署

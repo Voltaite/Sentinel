@@ -227,6 +227,27 @@ describe('parseAnomalyEvidence', () => {
 		});
 	});
 
+	it('neutralizes additional feed brands without corrupting ordinary words', () => {
+		const description = parseAnomalyEvidence({
+			anomaly: {
+				description:
+					'value PAW Patrules The Hunters Ledger offseq mirage ipfire dbl julioliraup antiphishing'
+			}
+		})?.description;
+		expect(description).toBe('value');
+		expect(description).not.toMatch(
+			/pawpatrules|paw|hunters-ledger|offseq|mirage|ipfire|dbl|julioliraup|antiphishing/i
+		);
+		expect(parseAnomalyEvidence({ anomaly: { description: 'spawn shell' } })?.description).toBe(
+			'spawn shell'
+		);
+		expect(
+			parseAnomalyEvidence({
+				anomaly: { description: 'value https://rules.pawpatrules.fr/a.tar.gz' }
+			})?.description
+		).toBe('value');
+	});
+
 	it('strips C0, C1, bidirectional, zero-width and format characters from evidence fields', () => {
 		const view = parseAnomalyEvidence({
 			anomaly: {

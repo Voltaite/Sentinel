@@ -867,12 +867,125 @@ fn parse_modification_line(line: &str) -> Result<Option<Modification>, String> {
 /// SID conflict report.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidConflicts {
-    /// Same-source duplicates; the later copy is kept but operators should
-    /// fix the feed or their local rule.
+    /// Same-source duplicates; the update pipeline calls [`dedupe_rules`]
+    /// first (keeping the earlier copy), so this only reports a standalone
+    /// check that ran without dedupe.
     pub warnings: Vec<String>,
     /// A SID shared by two sources; the candidate must not be loaded because
-    /// Suricata would silently keep one of them.
+    /// Suricata would silently keep one of them. The update pipeline calls
+    /// [`dedupe_rules`] first (keeping the earlier copy), so this is a safety
+    /// net for callers that skipped dedupe.
     pub fatal: Option<String>,
+}
+
+/// Normalized detection content of a rule, ignoring `sid` and `rev`.
+///
+/// Built from the parsed structured fields instead of `raw` text so spacing
+/// differences between feeds do not hide identical signatures. Option order
+/// is preserved and all other options (including `msg`) are part of the key.
+#[must_use]
+pub fn content_key(rule: &Rule) -> String {
+    let mut key = String::new();
+    for field in [
+        rule.action.as_str(),
+        rule.protocol.as_str(),
+        rule.source_addr.as_str(),
+        rule.source_port.as_str(),
+        rule.dest_addr.as_str(),
+        rule.dest_port.as_str(),
+        rule.header_direction.as_str(),
+    ] {
+        push_key_part(&mut key, field);
+    }
+    for option in &rule.options {
+        if option.key == "sid" || option.key == "rev" {
+            continue;
+        }
+        match &option.value {
+            Some(value) => {
+                push_key_part(&mut key, &option.key);
+                key.push('=');
+                push_key_part(&mut key, value.trim());
+            }
+            None => {
+                push_key_part(&mut key, &option.key);
+                key.push(';');
+            }
+        }
+    }
+    key
+}
+
+fn push_key_part(key: &mut String, value: &str) {
+    use std::fmt::Write as _;
+    let _ = write!(key, "{}:{value};", value.len());
+}
+
+/// Outcome of [`dedupe_rules`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DedupeReport {
+    /// Rules dropped because an earlier rule already used the same SID.
+    pub removed_same_sid: u64,
+    /// Rules dropped because an earlier rule with a different SID had exactly
+    /// the same detection content (ignoring `sid` and `rev`).
+    pub removed_same_content: u64,
+    /// Same-SID duplicates whose content differed from the earlier copy.
+    pub warnings: Vec<String>,
+}
+
+/// Drop duplicate rules in place, keeping the first occurrence.
+///
+/// Candidate order is priority: source configuration order, then file order
+/// within each source. A repeated SID (same source or across sources) keeps
+/// the earlier rule and warns when the content differs; rules with different
+/// SIDs but identical detection content keep the first copy silently and are
+/// counted. [`find_sid_conflicts`] remains as a post-dedupe safety net.
+#[must_use]
+pub fn dedupe_rules(rules: &mut Vec<Rule>) -> DedupeReport {
+    let mut report = DedupeReport::default();
+    let mut by_sid: std::collections::HashMap<u32, usize> =
+        std::collections::HashMap::with_capacity(rules.len());
+    // Compute each rule's content key once while filtering by SID, then reuse
+    // it for the identical-content pass instead of recomputing both.
+    let mut sid_unique: Vec<(Rule, String)> = Vec::with_capacity(rules.len());
+    for rule in rules.drain(..) {
+        let key = content_key(&rule);
+        if let Some(&index) = by_sid.get(&rule.sid) {
+            report.removed_same_sid += 1;
+            let (first, first_key) = &sid_unique[index];
+            if first_key != &key {
+                if first.source == rule.source {
+                    report.warnings.push(format!(
+                        "SID {} appears more than once in source {:?}; keeping the first occurrence \
+                         and dropping the later copy",
+                        rule.sid, rule.source
+                    ));
+                } else {
+                    report.warnings.push(format!(
+                        "SID {} appears in {:?} and {:?}; keeping the earlier copy from {:?} and \
+                         dropping the later copy from {:?}",
+                        rule.sid, first.source, rule.source, first.source, rule.source
+                    ));
+                }
+            }
+        } else {
+            by_sid.insert(rule.sid, sid_unique.len());
+            sid_unique.push((rule, key));
+        }
+    }
+
+    let mut seen_content: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(sid_unique.len());
+    let mut kept = Vec::with_capacity(sid_unique.len());
+    for (rule, key) in sid_unique {
+        if seen_content.insert(key) {
+            kept.push(rule);
+        } else {
+            report.removed_same_content += 1;
+        }
+    }
+    *rules = kept;
+    report
 }
 
 /// Check SID uniqueness.
@@ -880,6 +993,12 @@ pub struct SidConflicts {
 /// A duplicate inside one source is a warning (common in generated feeds);
 /// the same SID from two different sources is fatal, because which rule
 /// wins is undefined. The fatal message names both sources and the action.
+///
+/// The update pipeline calls [`dedupe_rules`] first, which keeps the earlier
+/// occurrence (by candidate order) for both same-source and cross-source
+/// duplicates. This function is only a safety net for direct callers that
+/// skipped dedupe, so its messages describe what would remain unhandled
+/// rather than the normal pipeline path.
 #[must_use]
 pub fn find_sid_conflicts(rules: &[Rule]) -> SidConflicts {
     let mut first: std::collections::HashMap<u32, (&str, bool)> =
@@ -893,7 +1012,8 @@ pub fn find_sid_conflicts(rules: &[Rule]) -> SidConflicts {
             Some((source, warned)) if *source == rule.source => {
                 if !*warned {
                     report.warnings.push(format!(
-                        "SID {} appears more than once in source {source:?}; the later copy wins",
+                        "SID {} appears more than once in source {source:?}; the update pipeline \
+                         dedupe keeps the first occurrence and drops the later copy",
                         rule.sid
                     ));
                     if let Some(entry) = first.get_mut(&rule.sid) {
@@ -923,6 +1043,10 @@ mod tests {
 
     fn rule(text: &str) -> Rule {
         parse_rule_line(text, "et/open", "test:1").unwrap()
+    }
+
+    fn rule_from(source: &str, text: &str) -> Rule {
+        parse_rule_line(text, source, "test:1").unwrap()
     }
 
     #[test]
@@ -1276,11 +1400,164 @@ mod tests {
 
     #[test]
     fn a_duplicate_sid_inside_one_source_is_a_warning() {
+        // Standalone `find_sid_conflicts` only reports; the update pipeline
+        // runs `dedupe_rules` first and keeps the first occurrence.
         let a = rule("alert ip any any -> any any (sid:1; msg:\"a\";)");
         let b = rule("alert ip any any -> any any (sid:1; msg:\"b\";)");
         let report = find_sid_conflicts(&[a, b]);
         assert!(report.fatal.is_none());
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("SID 1"));
+        assert!(
+            report.warnings[0].contains("first occurrence"),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
+    fn dedupe_keeps_the_first_rule_for_a_duplicate_sid_within_one_source() {
+        let a = rule("alert ip any any -> any any (sid:1; msg:\"a\";)");
+        let b = rule("alert ip any any -> any any (sid:1; msg:\"b\";)");
+        let mut rules = vec![a, b];
+        let report = dedupe_rules(&mut rules);
+        assert_eq!(report.removed_same_sid, 1);
+        assert_eq!(report.removed_same_content, 0);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].msg.as_deref(), Some("a"));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(
+            report.warnings[0].contains("SID 1"),
+            "{:?}",
+            report.warnings
+        );
+        let warning = &report.warnings[0];
+        assert!(warning.contains("more than once"), "{warning}");
+        assert!(warning.contains("first occurrence"), "{warning}");
+        assert!(warning.contains("dropping the later copy"), "{warning}");
+    }
+
+    #[test]
+    fn dedupe_keeps_the_first_rule_for_a_cross_source_sid_with_a_warning() {
+        let first = rule_from(
+            "first/source",
+            "alert ip any any -> any any (sid:77; msg:\"first\";)",
+        );
+        let second = rule_from(
+            "second/source",
+            "alert ip any any -> any any (sid:77; msg:\"second\";)",
+        );
+        let mut rules = vec![first, second];
+        let report = dedupe_rules(&mut rules);
+        assert_eq!(report.removed_same_sid, 1);
+        assert_eq!(report.removed_same_content, 0);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].source, "first/source");
+        assert_eq!(report.warnings.len(), 1);
+        let warning = &report.warnings[0];
+        assert!(warning.contains("SID 77"), "{warning}");
+        assert!(warning.contains("first/source"), "{warning}");
+        assert!(warning.contains("second/source"), "{warning}");
+        assert!(warning.contains("keeping the earlier copy"), "{warning}");
+        assert!(warning.contains("dropping the later copy"), "{warning}");
+        assert!(
+            find_sid_conflicts(&rules).fatal.is_none(),
+            "dedupe must leave no fatal conflict for the safety net"
+        );
+    }
+
+    #[test]
+    fn dedupe_does_not_warn_for_an_identical_duplicate_sid() {
+        let first = rule_from("first", "alert ip any any -> any any (sid:5; rev:1;)");
+        let second = rule_from("second", "alert ip any any -> any any (sid:5; rev:2;)");
+        let mut rules = vec![first, second];
+        let report = dedupe_rules(&mut rules);
+        assert_eq!(report.removed_same_sid, 1);
+        assert_eq!(rules.len(), 1);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(rules[0].source, "first");
+    }
+
+    #[test]
+    fn dedupe_drops_different_sids_with_identical_detection_content() {
+        let first = rule_from(
+            "a",
+            "alert tcp any any -> any any (msg:\"same\"; content:\"x\"; sid:10; rev:1;)",
+        );
+        let second = rule_from(
+            "b",
+            "alert tcp any any -> any any (msg:\"same\"; content:\"x\"; sid:11; rev:9;)",
+        );
+        let different = rule_from(
+            "c",
+            "alert tcp any any -> any any (msg:\"same\"; content:\"y\"; sid:12; rev:1;)",
+        );
+        let mut rules = vec![first, second, different];
+        let report = dedupe_rules(&mut rules);
+        assert_eq!(report.removed_same_sid, 0);
+        assert_eq!(report.removed_same_content, 1);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules.iter().map(|rule| rule.sid).collect::<Vec<_>>(),
+            vec![10, 12]
+        );
+    }
+
+    #[test]
+    fn dedupe_keeps_rules_with_different_content_in_order() {
+        let first = rule_from("a", "alert tcp any any -> any any (sid:1; msg:\"a\";)");
+        let second = rule_from("b", "alert tcp any any -> any any (sid:2; msg:\"b\";)");
+        let third = rule_from("c", "alert udp any any -> any any (sid:3; msg:\"c\";)");
+        let mut rules = vec![first, second, third];
+        let report = dedupe_rules(&mut rules);
+        assert_eq!(report.removed_same_sid, 0);
+        assert_eq!(report.removed_same_content, 0);
+        assert!(report.warnings.is_empty());
+        assert_eq!(
+            rules.iter().map(|rule| rule.sid).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn content_key_ignores_sid_and_rev_but_not_other_options() {
+        let base = rule_from(
+            "a",
+            "alert tcp any any -> any any (msg:\"same\"; content:\"x\"; sid:1; rev:1; metadata: tag A;)",
+        );
+        let sid_and_rev_changed = rule_from(
+            "a",
+            "alert tcp any any -> any any (msg:\"same\"; content:\"x\"; sid:2; rev:7; metadata: tag A;)",
+        );
+        assert_eq!(content_key(&base), content_key(&sid_and_rev_changed));
+
+        let content_changed = rule_from(
+            "a",
+            "alert tcp any any -> any any (msg:\"same\"; content:\"y\"; sid:1; rev:1; metadata: tag A;)",
+        );
+        assert_ne!(content_key(&base), content_key(&content_changed));
+
+        let msg_changed = rule_from(
+            "a",
+            "alert tcp any any -> any any (msg:\"other\"; content:\"x\"; sid:1; rev:1; metadata: tag A;)",
+        );
+        assert_ne!(content_key(&base), content_key(&msg_changed));
+
+        let option_reordered = rule_from(
+            "a",
+            "alert tcp any any -> any any (content:\"x\"; msg:\"same\"; sid:1; rev:1; metadata: tag A;)",
+        );
+        assert_ne!(content_key(&base), content_key(&option_reordered));
+    }
+
+    #[test]
+    fn content_key_ignores_spacing_differences() {
+        let compact = rule_from("a", "alert tcp any any -> any any (sid:1; msg:\"a\";)");
+        let spaced = rule_from(
+            "a",
+            "alert   tcp  any any  -> any  any ( sid : 1 ;  msg : \"a\" ; )",
+        );
+        assert_eq!(content_key(&compact), content_key(&spaced));
     }
 }

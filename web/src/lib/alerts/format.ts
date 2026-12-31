@@ -257,7 +257,12 @@ export const FALLBACK_SIGNATURE_LABEL = '规则签名';
 // are removed as a unit without leaving orphan dots such as `.abuse.ch`.
 const UPSTREAM_DOMAIN_PATTERNS: ReadonlyArray<RegExp> = [
 	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*abuse\.ch\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi,
-	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*emergingthreats\.net\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*emergingthreats\.net\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi,
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*pawpatrules\.fr\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi,
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*the-hunters-ledger\.com\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi,
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*offseq\.com\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi,
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*ipfire\.org\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi,
+	/(?:https?:\/\/)?\b(?:[a-z0-9-]+\.)*(?:github\.com|githubusercontent\.com)\/julioliraup\b(?:\/[a-z0-9._~%/-]+)?[ \t]*/gi
 ];
 
 const UPSTREAM_REMOVE_PATTERNS: ReadonlyArray<RegExp> = [
@@ -268,6 +273,14 @@ const UPSTREAM_REMOVE_PATTERNS: ReadonlyArray<RegExp> = [
 	/\bsslbl(?:-cert|-ja3)?\b[ \t]*/gi,
 	/\burlhaus(?:-api)?\b[ \t]*/gi,
 	/\bfeodo(?:[ \t]*tracker)?\b[ \t]*/gi,
+	/\b(?:pawpatrules|paw(?:[ \t]+patrules)?|patrules)\b[ \t]*/gi,
+	/\b(?:the[- \t]+)?hunters[- \t]+ledger\b[ \t]*/gi,
+	/\boffseq\b[ \t]*/gi,
+	/\bmirage\b[ \t]*/gi,
+	/\bipfire\b[ \t]*/gi,
+	/\bdbl\b[ \t]*/gi,
+	/\bjulioliraup\b[ \t]*/gi,
+	/\bantiphishing\b[ \t]*/gi,
 	/\bsuricata\b[ \t]*/gi,
 	/\bclickhouse\b[ \t]*/gi
 ];
@@ -283,16 +296,22 @@ const UPSTREAM_NEUTRAL_PATTERN =
 	/\b(?:maxmind|geolite2?|db-?ip)\b(?:[ \t]+(?:maxmind|geolite2?|db-?ip)\b)*/gi;
 const UPSTREAM_NEUTRAL_REPLACEMENT = '地理位置数据';
 
+/** Remove whole upstream feed domains/URLs while leaving other text intact. */
+export function redactUpstreamDomains(text: string): string {
+	let result = text;
+	for (const pattern of UPSTREAM_DOMAIN_PATTERNS) {
+		result = result.replace(pattern, '');
+	}
+	return result;
+}
+
 /**
  * Remove upstream brand names from raw text while keeping newlines,
  * indentation and whitespace intact. Used for JSON/EVE previews where
  * collapsing whitespace would destroy the tool output.
  */
 export function redactUpstreamNames(text: string): string {
-	let result = text;
-	for (const pattern of UPSTREAM_DOMAIN_PATTERNS) {
-		result = result.replace(pattern, '');
-	}
+	let result = redactUpstreamDomains(text);
 	for (const pattern of UPSTREAM_REMOVE_PATTERNS) {
 		result = result.replace(pattern, '');
 	}

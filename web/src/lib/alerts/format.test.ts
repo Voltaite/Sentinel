@@ -469,6 +469,32 @@ describe('presentation helpers', () => {
 		expect(sanitizeSignatureText('IPSUM listed scanner')).toBe('listed scanner');
 		expect(sanitizeSignatureText('IPsum listed scanner')).toBe('listed scanner');
 		expect(sanitizeSignatureText('ipsum listed scanner')).toBe('listed scanner');
+		// Additional continuously updated feeds are debranded case-insensitively.
+		expect(sanitizeSignatureText('PAW Patrules suspicious tool traffic')).toBe(
+			'suspicious tool traffic'
+		);
+		expect(
+			sanitizeSignatureText(
+				'The Hunters Ledger OFFSEQ Mirage IPFire DBL julioliraup AntiPhishing activity'
+			)
+		).toBe('activity');
+		expect(
+			sanitizeSignatureText(
+				'PAW Patrules The Hunters Ledger OFFSEQ Mirage IPFire DBL julioliraup AntiPhishing'
+			)
+		).toBe('规则签名');
+		// URLs from the new feeds are removed as a unit.
+		expect(sanitizeSignatureText('see https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz now')).toBe(
+			'see now'
+		);
+		expect(
+			sanitizeSignatureText(
+				'https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz'
+			)
+		).toBe('规则签名');
+		expect(sanitizeSignatureText('https://dbl.ipfire.org/lists/suricata.tar.gz')).toBe(
+			'规则签名'
+		);
 	});
 
 	it('redacts brand names in JSON/EVE previews without reformatting', () => {
@@ -542,6 +568,36 @@ describe('presentation helpers', () => {
 		expect(redactUpstreamNames('ET INFO HTTP traffic on port 443 (POST)')).toBe(
 			'ET INFO HTTP traffic on port 443 (POST)'
 		);
+
+		const newBrandRaw = JSON.stringify(
+			{
+				alert: {
+					signature:
+						'PAW Patrules The Hunters Ledger OFFSEQ Mirage IPFire DBL julioliraup AntiPhishing',
+					rule_source: 'the-hunters-ledger/open'
+				},
+				rule_source: 'pawpatrules',
+				scanner_source: 'offseq/mirage',
+				domain_source: 'ipfire/dbl',
+				phishing_source: 'julioliraup/antiphishing',
+				source_url: 'https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz',
+				feed_url: 'https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules',
+				mirror_url: 'https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz',
+				blocklist_url: 'https://dbl.ipfire.org/lists/suricata.tar.gz',
+				github_url:
+					'https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz',
+				note: 'keep   spacing'
+			},
+			null,
+			2
+		);
+		expect(newBrandRaw).toContain('pawpatrules');
+		const newBrandCleaned = redactUpstreamNames(newBrandRaw);
+		expect(newBrandCleaned).not.toMatch(
+			/pawpatrules|\bpaw\b|the-hunters-ledger|hunters-ledger|offseq|mirage|ipfire|\bdbl\b|julioliraup|antiphishing/i
+		);
+		expect(newBrandCleaned.split('\n')).toHaveLength(newBrandRaw.split('\n').length);
+		expect((JSON.parse(newBrandCleaned) as { note: string }).note).toBe('keep   spacing');
 	});
 
 	it('never returns upstream brand names in labels, originals or titles', () => {

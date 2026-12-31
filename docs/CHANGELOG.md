@@ -2,6 +2,84 @@
 
 ## 未发布
 
+### 新增持续更新规则源、规则源分组与规则级去重（2026-12-31，分支 `feat/rule-categories-dedupe`）
+
+**背景**
+
+44.160 规则覆盖评估（CIC2017 五天整体召回 1.04%，Portscan/Hulk/DDoS/SQLi 偏低）
+后，需要补充持续更新的规则源，并在规则页/设置页按用途分组展示规则源；多源合并
+时做规则级去重，避免跨源重复规则产生重复告警或让整轮更新失败。
+
+**主要变化**
+
+- `config/sentinel.example.toml`：在默认四源之后新增 5 个持续更新源（均
+  `enabled = true`）：`pawpatrules`、`the-hunters-ledger/open`、
+  `offseq/mirage`、`ipfire/dbl`、`julioliraup/antiphishing`；`default_rule_sources()`
+  保持默认四源不变。条目旁注明许可（PAW Patrules CC BY-NC-SA 4.0 非商用、
+  AntiPhishing GPL-3.0 且示例 URL 指向 main 分支等）与 Suricata ≥8.0.0 要求。
+- `crates/sentinel/src/rules/source.rs`：`license_for` 为 5 个新源补固定映射
+  （`CC BY-NC-SA 4.0`、`CC-BY-4.0`、`CC-BY-SA-4.0`、`GPL-3.0`），写入 ClickHouse
+  `rule_sources.license` 与文档一致。
+- `crates/sentinel/src/rules/parse.rs`：新增 `content_key(&Rule)`（结构化字段 +
+  除 `sid`/`rev` 外的 options，保留选项顺序，忽略空白差异）、
+  `DedupeReport` 与 `dedupe_rules(&mut Vec<Rule>)`：候选顺序即优先级；同源/跨源
+  同 SID 保留先出现者，内容不同给 warning（同源/跨源文案区分并说明保留先出现者、
+  丢弃后一条）；不同 SID 相同检测内容只保留第一条并计数；`content_key` 每个候选
+  只计算一次；`find_sid_conflicts` 保留作为兜底。
+- `crates/sentinel/src/rules/mod.rs`：`run_update_inner` 在组装候选后（首次
+  `find_sid_conflicts` 前）与 `overrides.apply` 后各调用一次 `dedupe_rules`；两阶段
+  报告累计后统一限流输出（单次更新最多 20 条逐条 warning + 省略计数 + 一条 info
+  汇总）。
+- 前端 `web/src/lib/rules/format.ts`：新增 `ruleSourceCategory`（ips/url/tool/
+  other）、类别标签与 `groupRuleSources`（固定顺序、空组隐藏）；补 5 个新源中文
+  功能名与描述及消息翻译 key。`RuleSourcesPanel.svelte` 与 `SettingsForm.svelte`
+  按 IPS 规则 / URL / 恶意工具 / 其他分组渲染；设置页保留 `rule-source-row` 与
+  原始 `data-source-index`，两处均保留 `data-rule-source-description`。
+- 客户侧去品牌：`web/src/lib/alerts/group.ts` 将 5 个新源加入
+  `GROUP_RULE_SOURCE_KEYS`（告警组/资产画像显示中文功能名而非「其他规则」）；
+  `alerts/format.ts` 的域名/品牌清理与 `alerts/anomaly.ts` 的强品牌 token 覆盖
+  新品牌/域名，`redactUpstreamNames` 覆盖原始 JSON 预览与签名。
+- `/about`、`docs/{INSTALL,ADMIN,USER,ARCHITECTURE,THIRD_PARTY,KNOWN_ISSUES,CHANGELOG,UAT}.md`、
+  `web/README.md`、`deploy/rules/{LICENSES,README}.md`：补 5 个新源来源链接、许可、
+  分组与去重语义；同步来源计数口径（去重前下载量、`overrides.local` 计数）、
+  本地规则优先级与 `disable.conf` source 选择器限制、升级首轮 `min_rules_ratio`
+  需 `--force` 迁移提示、SID 冲突不再 fatal 的现状。
+- 测试：`parse.rs` 新增去重/content_key 单测；`source.rs` 许可映射断言；
+  `group.test.ts`/`format.test.ts`/`anomaly.test.ts` 覆盖新源与品牌脱敏；
+  `no-upstream-names.spec.ts` mock 原始告警记录并断言新品牌脱敏；同步
+  `rule-source-labels`、`about-license` e2e 与 `flows.ts` 源名映射。
+
+**验证**
+
+- 测试服务器（`scripts/remote.sh`）：`cargo fmt --all -- --check`、`cargo clippy
+  -p sentinel --all-targets -- -D warnings` 通过；`cargo test -p sentinel --lib rules`
+  **164 passed / 0 failed / 2 ignored**（含新增去重/content_key/文案单测与许可
+  映射断言），`cargo test -p sentinel --lib config::tests` **43 passed / 0 failed**；
+  `cargo test -p sentinel --test rules_pipeline
+  pipeline_dedupes_same_sid_and_content_before_and_after_overrides` **1 passed /
+  0 failed**。
+- `bash scripts/remote.sh 'bash scripts/ci.sh web'` 通过（eslint、svelte-check 0
+  errors/0 warnings、Vitest **95 文件 / 1216 用例**，含 `group.test.ts`/
+  `format.test.ts`/`anomaly.test.ts` 新断言）。
+- 定向 Playwright `no-upstream-names.spec.ts` 仍被测试机 ClickHouse default 用户
+  口令（HTTP 401 REQUIRED_PASSWORD）阻断于 globalSetup，未进入浏览器用例；e2e
+  仅完成静态同步/断言编写；未运行全量 `cargo test --workspace`。
+- 未改后端 API/OpenAPI、配置键或默认四源。
+
+**已知限制**
+
+- 来源计数是去重前口径：`rule_sources.rules`、`rules status`/`list-sources` 与
+  manifest 的 `sources[].rules` 记录各源解析/下载条数，各源之和可能大于最终
+  `rules_total`；`manifest.overrides.local` 是覆盖与第二次去重前的本地规则加载
+  条数，不一定是最终保留数。
+- 本地规则在覆盖阶段追加到远程源之后，第二次去重保留先出现者：与远程源同 SID
+  或同检测内容时保留远程源副本；`disable.conf` 的 `source:` 选择器无法作用于已
+  被第一次去重丢弃的副本。
+- 从旧版本首次升级时旧 manifest 含去重前重复规则，去重后的候选可能低于
+  `min_rules_ratio`（默认 0.5），需执行一次 `rules update --force` 完成迁移。
+- 去品牌名单为按已知上游维护的静态列表，新增规则源或上游改名时需同步
+  `alerts/format.ts`、`alerts/anomaly.ts` 与 `alerts/group.ts`。
+
 ### 端口扫描按被扫目的聚合与 DNS 隧道唯一查询名门槛（2026-12-31，分支 `feat/behavior-scan-dest-aggregation`）
 
 **背景**

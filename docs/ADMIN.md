@@ -147,6 +147,32 @@ sudo sentinel --config /etc/sentinel/sentinel.toml config export --format toml
   WebUI 设置页不能直接增删规则源，只能导入配置 TOML/apply。IPsum 含大量扫描器
   （Censys/Shodan 等），噪声与日志量偏高，建议先观察或改用 `levels/4.txt`
   （详见 `deploy/rules/README.md`）。
+- 示例配置额外源：`config/sentinel.example.toml` 在默认四源之后显式列出 5 个
+  持续更新的源（均 `enabled = true`；`default_rule_sources()` 默认四源保持不变，
+  仅在未写 `[[rules.sources]]` 时生效）：
+  `pawpatrules`（`tar.gz`，CC BY-NC-SA 4.0 站点原文含非商用限制）、
+  `the-hunters-ledger/open`（`rules`，CC-BY-4.0，需要 Suricata ≥8.0.0）、
+  `offseq/mirage`（`tar.gz`，CC-BY-4.0，需要 Suricata ≥8.0.0）、
+  `ipfire/dbl`（`tar.gz`，CC-BY-SA-4.0）、
+  `julioliraup/antiphishing`（`tar.gz`，GPL-3.0）。旧配置已显式写
+  `[[rules.sources]]` 时需自行追加条目；许可与归属见 `THIRD_PARTY.md`、
+  `deploy/rules/LICENSES.md` 与 `/about`。
+- 规则合并与去重：`rules update` 按候选顺序（`rules.sources` 配置顺序、源内文件
+  顺序，先出现者优先）在组装候选后与覆盖项应用后各执行一次去重。同源或跨源同
+  SID 保留先出现的规则，内容不同时记 warning（不再因跨源同 SID 直接 fatal）；
+  不同 SID 但检测内容完全相同（忽略 `sid` 与 `rev`）只保留第一条并计数。
+  两阶段去重统计会累计后统一输出：单次更新最多 20 条逐条 warning 加一条省略
+  计数和一条 info 汇总；`find_sid_conflicts` 保留为兜底。
+- 本地规则与计数口径：`overrides.apply` 把 `overrides_dir` 的本地 `*.rules`
+  追加到远程源规则之后，再统一应用 `disable.conf`/`enable.conf`/`modify.conf`，
+  随后执行第二次去重；因此本地规则与远程源同 SID 或同检测内容（忽略 `sid`/`rev`）
+  时保留先出现的远程源副本。`disable.conf` 的 `source:` 选择器只作用于应用
+  覆盖时尚存在的规则，已被第一次去重丢弃的副本不再参与选择（按来源禁用该副本
+  不会禁用另一来源保留下来的规则）。`rule_sources.rules`、`rules status`/
+  `list-sources` 与 `manifest.sources[].rules` 是各源去重前解析/下载到的规则数，
+  各源之和可能大于最终 `rules_total`；`manifest.overrides.local` 是加载的本地
+  规则条数（在 `disable.conf` 与第二次去重之前），不一定是最终保留的 `local`
+  规则数。
 - `[behavior]`：周期行为检测引擎（在 `sentinel serve` 内运行），默认
   `enabled = false`，27 个配置项及校验范围见 §2.8；所有 `behavior.*` 字段均为
   重启生效（`needs_restart`），不支持热更新。
@@ -251,7 +277,10 @@ sudo sentinel --config /etc/sentinel/sentinel.toml rules rollback
 
 更新会下载源、用 `suricata -T` 校验候选、原子切换 `current` 并触发 Suricata
 reload/stats 校验；失败或条数低于 `rules.min_rules_ratio` 时自动回滚且不发布
-坏规则。下载源（`rules` 与 `tar.gz` 内 `.rules`）逐行宽松解析：单条畸形行跳过并
+坏规则。从引入规则级去重之前的版本升级时，旧 manifest 的 `rules_total` 含
+未去重的重复规则，首次更新后的去重候选可能低于 0.5 而被比例检查拒绝，此时
+用一次 `rules update --force` 完成迁移。下载源（`rules` 与 `tar.gz` 内 `.rules`）
+逐行宽松解析：单条畸形行跳过并
 在日志 warning 计数（错误文本脱敏），有效规则保留，规则 header 含非 ASCII 视为
 畸形行跳过；本地 `rules.overrides_dir` 的 `*.rules` 仍严格解析；空 payload 或
 全部行畸形仍按“空/无规则”失败回退 last good。下载超时默认 75 分钟、每轮更新

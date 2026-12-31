@@ -2793,13 +2793,70 @@ pub fn parse_ip_network(value: &str) -> Option<(IpAddr, u8)> {
 mod tests {
     use super::*;
 
-    /// The example file must stay byte-for-byte equivalent, semantically, to
-    /// the built-in defaults; otherwise docs and code drift.
+    /// The example file must stay semantically equivalent to the built-in
+    /// defaults; otherwise docs and code drift. The example file additionally
+    /// lists the extra continuously updated rule sources, while
+    /// `default_rule_sources()` keeps the documented four.
     #[test]
     fn example_file_matches_defaults() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/sentinel.example.toml");
         let config = Config::load(&path).expect("example configuration must load");
-        assert_eq!(config, Config::default());
+        let mut expected = Config::default();
+        let default_count = expected.rules.sources.len();
+        assert_eq!(config.rules.sources.len(), default_count + 5);
+        assert_eq!(
+            config.rules.sources[..default_count],
+            expected.rules.sources[..]
+        );
+        let extra: Vec<(&str, &str, RuleSourceFormat, bool)> = config.rules.sources
+            [default_count..]
+            .iter()
+            .map(|source| {
+                (
+                    source.name.as_str(),
+                    source.url.as_str(),
+                    source.format,
+                    source.enabled,
+                )
+            })
+            .collect();
+        assert_eq!(
+            extra,
+            vec![
+                (
+                    "pawpatrules",
+                    "https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz",
+                    RuleSourceFormat::TarGz,
+                    true,
+                ),
+                (
+                    "the-hunters-ledger/open",
+                    "https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules",
+                    RuleSourceFormat::Rules,
+                    true,
+                ),
+                (
+                    "offseq/mirage",
+                    "https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz",
+                    RuleSourceFormat::TarGz,
+                    true,
+                ),
+                (
+                    "ipfire/dbl",
+                    "https://dbl.ipfire.org/lists/suricata.tar.gz",
+                    RuleSourceFormat::TarGz,
+                    true,
+                ),
+                (
+                    "julioliraup/antiphishing",
+                    "https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz",
+                    RuleSourceFormat::TarGz,
+                    true,
+                ),
+            ]
+        );
+        expected.rules.sources = config.rules.sources.clone();
+        assert_eq!(config, expected);
     }
 
     #[test]

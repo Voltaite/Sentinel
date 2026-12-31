@@ -89,6 +89,11 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
 | abuse.ch SSLBL 证书黑名单（`abuse.ch/sslbl-cert`，<https://sslbl.abuse.ch/blacklist/sslblacklist_tls_cert.rules>） | CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>；<https://creativecommons.org/publicdomain/zero/1.0/>） | 运行时下载；仓库不包含规则内容。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与许可摘要；真实上游来源与许可见本页。后端 `license_for` 返回 `CC0-1.0`。无 Auth-Key；Suricata ≥4.1.0 语法 `tls_cert_fingerprint`，不要与旧语法 `sslblacklist.rules` 同时加载。 |
 | abuse.ch ThreatFox（`abuse.ch/threatfox`，<https://threatfox.abuse.ch/>） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21 更新；**不是 CC0-1.0**）：平台免费但受公平使用/用量限制，非营利/非商用可访问，超出限额可能限流（账号可被临时限制最长 72 小时）；§4.1 公司/商业用途可能需要 Spamhaus 付费订阅（<https://www.spamhaus.com/data-access/abusech-api/>）；社区主机导出（threatfox-api）有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分下载） | 运行时通过 v2 URL 路径 Auth-Key 下载（URL 模板 `{auth_key}`）；仓库不包含规则内容。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与许可摘要；真实上游来源与许可见本页。后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；需注明来源（abuse.ch/Spamhaus 署名；具体署名文案与商业使用是否需 Spamhaus 付费订阅待法务确认），未经许可不得用数据训练 AI 模型；商业部署按 abuse.ch 条款自行确认订阅要求。 |
 | abuse.ch URLhaus（`abuse.ch/urlhaus`，<https://urlhaus.abuse.ch/>） | **abuse.ch Terms of Use**（<https://abuse.ch/terms-of-use/>，2025-11-04 生效、2026-10-21 更新；**不是 CC0-1.0**）：§3 为公平使用/非商业原则，§4.1 规定商业或营利使用可能需要付费订阅（由 Spamhaus 管理）；社区主机导出（urlhaus-api）有每日下载字节限额，超限 HTTP 429（带 `Retry-After`，重置 00:00 UTC；同一文件每日上限约为文件大小 4 倍，含部分下载） | 运行时通过 v2 URL 路径 Auth-Key 下载（URL 模板 `{auth_key}`）；仓库不包含规则内容。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与许可摘要；真实上游来源与许可见本页。后端 `license_for` 返回 `abuse.ch Terms of Use (commercial use may require subscription)`；需注明来源（abuse.ch/Spamhaus 署名；具体署名文案与商业使用是否需 Spamhaus 付费订阅待法务确认），未经许可不得用数据训练 AI 模型；商业部署按 abuse.ch 条款自行确认订阅要求。 |
+| PAW Patrules（`pawpatrules`，示例配置启用的额外源；<https://rules.pawpatrules.fr/suricata/paw-patrules.tar.gz>） | **CC BY-NC-SA 4.0**（<https://creativecommons.org/licenses/by-nc-sa/4.0/>；站点原文；OISF 索引标 CC-BY-SA-4.0 不一致，以站点为准；含非商用限制） | 运行时下载，仓库不包含规则内容；`default_rule_sources()` 不含此源，仅 `config/sentinel.example.toml` 显式列出。客户主界面规则页与设置页以功能化中文名“扩展检测规则”展示并提供到 `/about` 的许可与署名入口；真实上游来源与许可见本页与 `deploy/rules/LICENSES.md`。后端 `license_for` 返回 `CC BY-NC-SA 4.0`。商业部署需自行确认非商用限制。 |
+| The Hunters Ledger（`the-hunters-ledger/open`，示例配置启用的额外源；<https://the-hunters-ledger.com/feeds/suricata/hunters-ledger.rules>） | **CC-BY-4.0**（<https://creativecommons.org/licenses/by/4.0/>）；需要 Suricata ≥8.0.0 | 运行时下载，仓库不包含规则内容；不在 `default_rule_sources()` 默认四源内，仅示例配置显式列出。界面功能名“威胁活动检测规则”。后端 `license_for` 返回 `CC-BY-4.0`。需要支持 Suricata 8 语法的引擎版本。 |
+| OFFSEQ Mirage（`offseq/mirage`，示例配置启用的额外源；<https://feeds.offseq.com/mirage-feed/latest/suricata/mirage.tar.gz>） | **CC-BY-4.0**（<https://creativecommons.org/licenses/by/4.0/>）；需要 Suricata ≥8.0.0 | 运行时下载，仓库不包含规则内容；不在 `default_rule_sources()` 默认四源内，仅示例配置显式列出。界面功能名“攻击者情报规则”。后端 `license_for` 返回 `CC-BY-4.0`。需要支持 Suricata 8 语法的引擎版本。 |
+| IPFire DBL（`ipfire/dbl`，示例配置启用的额外源；<https://dbl.ipfire.org/lists/suricata.tar.gz>） | **CC-BY-SA-4.0**（<https://creativecommons.org/licenses/by-sa/4.0/>） | 运行时下载，仓库不包含规则内容；不在 `default_rule_sources()` 默认四源内，仅示例配置显式列出。界面功能名“恶意域名拦截规则”。后端 `license_for` 返回 `CC-BY-SA-4.0`。分发衍生/修改内容按相同许可共享。 |
+| AntiPhishing（`julioliraup/antiphishing`，示例配置启用的额外源；<https://raw.githubusercontent.com/julioliraup/Antiphishing/refs/heads/main/antiphishing.tar.gz>） | **GPL-3.0**（<https://www.gnu.org/licenses/gpl-3.0.html>） | 运行时下载，仓库不包含规则内容；不在 `default_rule_sources()` 默认四源内，仅示例配置显式列出。界面功能名“钓鱼站点拦截规则”。后端 `license_for` 返回 `GPL-3.0`。分发已下载规则集时按 GPL-3.0 的源码/许可获取义务自行确认。 |
 | abuse.ch Feodo Tracker（`abuse.ch/feodotracker`，历史/自定义源，**默认不启用**；<https://feodotracker.abuse.ch/>） | 历史许可注记 CC0-1.0（abuse.ch Terms of Use §3.4，<https://abuse.ch/terms-of-use/>）；**当前适用条款待法务确认** | 仓库规则源定义 `rules::source::license_for` 仍映射为 `CC0-1.0`；因数据集为空（CSV 头 2026-03-04 仅 5 条）已从默认列表移除，仅作为自定义源兼容保留（`feodo-csv` 格式解析器保留），仓库不包含规则内容。 |
 | IPsum（`ipsum`，可选示例源，**默认不启用**；<https://github.com/stamparm/ipsum>） | **The Unlicense**（公共领域，<https://unlicense.org/>） | 仅在部署方显式配置 `format = "ip-list"` 并启用后运行时下载（示例 `levels/3.txt`）；仓库不包含规则内容。客户主界面规则页与设置页规则源区块以功能化中文名展示本来源并提供到 `/about` 的许可与署名入口，不展示上游 URL 与许可摘要；真实上游来源与许可见本页。后端 `license_for` 映射为 `Unlicense`，ClickHouse `rule_sources.license = "Unlicense"`；含大量扫描器，噪声偏高。 |
 | 本地自定义规则（`local`） | 由部署方自行确定；仓库内可选本地规则文件按 Apache-2.0 提供 | 放在 `rules.overrides_dir` 的 `*.rules`；仓库含占位 `deploy/suricata/rules/sentinel.rules` 和可选评估规则 `deploy/rules/local/sentinel-local.rules`（SID 9001001–9001014，Apache-2.0）。可选规则文件仅在源码仓库，不随安装包/发布包分发、不被默认安装；内容含 HTTP/FTP/SSH/Web 工具或 Ares-2017/CICIDS 样本风格指纹（如 `/api/pop`、`/api/upload`、`/api/report` + `python-requests` UA），启用后由部署方自行评估误报与许可责任。 |
@@ -111,7 +116,11 @@ target/supply-chain/licenses.tsv`（或 `scripts/supply-chain.sh licenses`；不
 > CC0-1.0（Feodo 当前适用条款待法务确认），`feodo-csv` 格式解析器保留兼容。
 > 可选示例源 IPsum（`ipsum`，
 > `format = "ip-list"`，The Unlicense）默认不启用，不属于默认四源；启用需手工
-> 加入配置并重启。PLAN 原文保留不改，以本文、
+> 加入配置并重启。`config/sentinel.example.toml` 额外列出 5 个持续更新源
+> （`pawpatrules`、`the-hunters-ledger/open`、`offseq/mirage`、`ipfire/dbl`、
+> `julioliraup/antiphishing`），`default_rule_sources()` 默认四源保持不变；新源
+> 许可以本表与 `deploy/rules/LICENSES.md` 为准，`rules::source::license_for` 已为
+> 其提供固定映射（写入 ClickHouse `rule_sources.license`）。PLAN 原文保留不改，以本文、
 > `deploy/rules/LICENSES.md` 与 `docs/SUPPLY_CHAIN.md` 的现行评估为准。
 
 > 界面展示例外：设置导入/导出预览默认经展示清洗（上游地址显示「上游地址见关于与许可」；设置页只保留导入/导出脱敏预览，不提供版本快照或差异展示）；设置导出/复制/下载的脱敏 TOML 与 API 导出契约仍保留原始上游地址（仅密钥脱敏），不改变本表许可与署名要求。
@@ -204,6 +213,13 @@ Sentinel 的处理：
   附带时的 GPLv2+ 分发义务；ThreatFox/URLhaus（abuse.ch Terms of Use §4.1）
   商业使用是否需 Spamhaus 付费订阅与署名文案；历史 `abuse.ch/feodotracker`
   源的当前适用条款。
+- 2026-12-31：`config/sentinel.example.toml` 新增 5 个持续更新规则源
+  （`pawpatrules` CC BY-NC-SA 4.0 站点原文/非商用、`the-hunters-ledger/open`
+  与 `offseq/mirage` CC-BY-4.0 且需 Suricata ≥8.0.0、`ipfire/dbl`
+  CC-BY-SA-4.0、`julioliraup/antiphishing` GPL-3.0），默认四源
+  `default_rule_sources()` 保持不变；同步 `/about`、`deploy/rules/LICENSES.md`、
+  `deploy/rules/README.md` 与 `docs/{ADMIN,USER,ARCHITECTURE}.md`。前端规则源按
+  IPS 规则 / URL / 恶意工具 / 其他分组展示，更新流程新增规则级去重。
 - 2026-12-29：新增可选本地评估规则文件 `deploy/rules/local/sentinel-local.rules`
   （SID `9001001-9001014`，Apache-2.0），仅存在于源码仓库，不随安装包/发布包
   分发、不被默认安装；内容含 HTTP/FTP/SSH/Web 工具或 Ares-2017/CICIDS 样本风格

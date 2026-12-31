@@ -5,7 +5,10 @@ import {
 	canManageRules,
 	displayRuleApiError,
 	displayRuleMessage,
+	groupRuleSources,
 	ruleActionErrorMessage,
+	ruleSourceCategory,
+	ruleSourceCategoryLabel,
 	rulesReadOnlyReason,
 	shouldPollRules,
 	sourceDescription,
@@ -81,6 +84,11 @@ describe('rule status mapping', () => {
 		expect(sourceDisplayName('protocol_anomaly')).not.toMatch(/suricata|clickhouse|eve/i);
 		expect(sourceDisplayName('abuse.ch/feodotracker')).toBe('僵尸网络 C2 规则（历史兼容）');
 		expect(sourceDisplayName('abuse.ch/sslbl-ja3')).toBe('恶意 TLS 指纹规则（历史兼容）');
+		expect(sourceDisplayName('pawpatrules')).toBe('扩展检测规则');
+		expect(sourceDisplayName('the-hunters-ledger/open')).toBe('威胁活动检测规则');
+		expect(sourceDisplayName('offseq/mirage')).toBe('攻击者情报规则');
+		expect(sourceDisplayName('ipfire/dbl')).toBe('恶意域名拦截规则');
+		expect(sourceDisplayName('julioliraup/antiphishing')).toBe('钓鱼站点拦截规则');
 		expect(sourceDisplayName('custom-source')).toBe('custom-source');
 		expect(sourceDisplayName(' et/open ')).toBe('通用威胁检测规则');
 		expect(sourceDisplayName(' custom-source ')).toBe('custom-source');
@@ -90,8 +98,67 @@ describe('rule status mapping', () => {
 		expect(sourceKeyFromDisplayName(' 本地自定义规则 ')).toBe('local');
 		expect(sourceKeyFromDisplayName('行为检测规则')).toBe('behavior');
 		expect(sourceKeyFromDisplayName('协议异常检测')).toBe('protocol_anomaly');
+		expect(sourceKeyFromDisplayName('扩展检测规则')).toBe('pawpatrules');
+		expect(sourceKeyFromDisplayName('威胁活动检测规则')).toBe('the-hunters-ledger/open');
+		expect(sourceKeyFromDisplayName('攻击者情报规则')).toBe('offseq/mirage');
+		expect(sourceKeyFromDisplayName('恶意域名拦截规则')).toBe('ipfire/dbl');
+		expect(sourceKeyFromDisplayName('钓鱼站点拦截规则')).toBe('julioliraup/antiphishing');
 		expect(sourceKeyFromDisplayName('et/open')).toBeNull();
 		expect(sourceKeyFromDisplayName('')).toBeNull();
+	});
+
+	it('maps rule sources to the IPS, URL, tool and other categories', () => {
+		for (const name of ['et/open', 'local', 'pawpatrules', 'the-hunters-ledger/open']) {
+			expect(ruleSourceCategory(name), name).toBe('ips');
+		}
+		for (const name of ['abuse.ch/urlhaus', 'ipfire/dbl', 'julioliraup/antiphishing']) {
+			expect(ruleSourceCategory(name), name).toBe('url');
+		}
+		for (const name of [
+			'abuse.ch/threatfox',
+			'abuse.ch/sslbl-cert',
+			'offseq/mirage',
+			'ipsum',
+			'abuse.ch/feodotracker',
+			'abuse.ch/sslbl-ja3'
+		]) {
+			expect(ruleSourceCategory(name), name).toBe('tool');
+		}
+		expect(ruleSourceCategory('custom/rules')).toBe('other');
+		expect(ruleSourceCategory('')).toBe('other');
+		expect(ruleSourceCategory(' pawpatrules ')).toBe('ips');
+
+		expect(ruleSourceCategoryLabel('ips')).toBe('IPS 规则');
+		expect(ruleSourceCategoryLabel('url')).toBe('URL');
+		expect(ruleSourceCategoryLabel('tool')).toBe('恶意工具');
+		expect(ruleSourceCategoryLabel('other')).toBe('其他');
+	});
+
+	it('groups sources in the fixed order, preserves indexes and hides empty groups', () => {
+		const sources = [
+			{ name: 'custom/rules' },
+			{ name: 'abuse.ch/threatfox' },
+			{ name: 'abuse.ch/urlhaus' },
+			{ name: 'et/open' }
+		];
+		const groups = groupRuleSources(sources);
+		expect(groups.map((group) => group.category)).toEqual(['ips', 'url', 'tool', 'other']);
+		expect(groups.map((group) => group.label)).toEqual([
+			'IPS 规则',
+			'URL',
+			'恶意工具',
+			'其他'
+		]);
+		expect(groups[0].entries.map((entry) => entry.source.name)).toEqual(['et/open']);
+		expect(groups[0].entries[0].index).toBe(3);
+		expect(groups[1].entries.map((entry) => entry.source.name)).toEqual(['abuse.ch/urlhaus']);
+		expect(groups[1].entries[0].index).toBe(2);
+		expect(groups[3].entries.map((entry) => entry.source.name)).toEqual(['custom/rules']);
+		expect(groups[3].entries[0].index).toBe(0);
+		expect(groupRuleSources([{ name: 'et/open' }]).map((group) => group.category)).toEqual([
+			'ips'
+		]);
+		expect(groupRuleSources([])).toEqual([]);
 	});
 
 	it('describes the default, optional and legacy sources with functional wording', () => {
@@ -99,6 +166,17 @@ describe('rule status mapping', () => {
 		expect(sourceDescription('abuse.ch/sslbl-cert')).toBe('按 TLS 证书指纹拦截已知恶意证书');
 		expect(sourceDescription('abuse.ch/threatfox')).toBe('按 IP、域名、URL 等指标识别恶意软件活动');
 		expect(sourceDescription('abuse.ch/urlhaus')).toBe('精确匹配并拦截恶意 URL');
+		expect(sourceDescription('pawpatrules')).toBe(
+			'覆盖恶意工具、脆弱系统、横向移动与影子 IT 等可疑流量'
+		);
+		expect(sourceDescription('the-hunters-ledger/open')).toBe(
+			'基于公开恶意活动调查补充威胁检测规则'
+		);
+		expect(sourceDescription('offseq/mirage')).toBe(
+			'按蜜罐观测到的攻击者地址、请求路径与 User-Agent 匹配'
+		);
+		expect(sourceDescription('ipfire/dbl')).toBe('按域名匹配恶意软件、钓鱼与不良内容站点');
+		expect(sourceDescription('julioliraup/antiphishing')).toBe('按域名与 URL 匹配钓鱼站点');
 		expect(sourceDescription('ipsum')).toBe('汇总高风险 IP，拦截扫描与滥用主机');
 		expect(sourceDescription('local')).toBe('由部署方自行维护的本地规则');
 		expect(sourceDescription('behavior')).toContain('行为特征');

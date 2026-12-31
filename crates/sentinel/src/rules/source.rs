@@ -186,12 +186,17 @@ fn http_error(source: &RuleSourceConfig, message: impl Into<String>) -> SourceEr
 /// blacklist) CC0 for both commercial and non-commercial use, while
 /// ThreatFox and URLhaus are under §3/§4 fair use and commercial use may
 /// require a paid subscription (not CC0). ET Open is mixed BSD/GPLv2 per
-/// rule file header.
+/// rule file header. The additional example feeds use the licenses published
+/// by their upstream projects (see `deploy/rules/LICENSES.md`).
 #[must_use]
 pub fn license_for(name: &str) -> &'static str {
     match name {
         "et/open" => "mixed GPLv2/BSD",
         "ipsum" => "Unlicense",
+        "pawpatrules" => "CC BY-NC-SA 4.0",
+        "the-hunters-ledger/open" | "offseq/mirage" => "CC-BY-4.0",
+        "ipfire/dbl" => "CC-BY-SA-4.0",
+        "julioliraup/antiphishing" => "GPL-3.0",
         "abuse.ch/feodotracker" | "abuse.ch/sslbl-ja3" | "abuse.ch/sslbl-cert" => "CC0-1.0",
         "abuse.ch/urlhaus" | "abuse.ch/threatfox" => {
             "abuse.ch Terms of Use (commercial use may require subscription)"
@@ -3180,6 +3185,13 @@ mod tests {
         assert_eq!(license_for("abuse.ch/other"), "abuse.ch Terms of Use");
         assert_eq!(license_for("custom"), "");
         assert_eq!(license_for("ipsum"), "Unlicense");
+        // Additional example feeds keep their upstream license strings so
+        // ClickHouse `rule_sources.license` matches the documentation.
+        assert_eq!(license_for("pawpatrules"), "CC BY-NC-SA 4.0");
+        assert_eq!(license_for("the-hunters-ledger/open"), "CC-BY-4.0");
+        assert_eq!(license_for("offseq/mirage"), "CC-BY-4.0");
+        assert_eq!(license_for("ipfire/dbl"), "CC-BY-SA-4.0");
+        assert_eq!(license_for("julioliraup/antiphishing"), "GPL-3.0");
     }
 
     #[test]
