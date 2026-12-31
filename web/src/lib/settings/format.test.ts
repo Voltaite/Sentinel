@@ -222,7 +222,7 @@ describe('audit formatting', () => {
 			'behavior.mining_min_connections': '挖矿检测最少连接数',
 			'behavior.discovery_scan_enabled': '启用内网发现与端口扫描检测',
 			'behavior.scan_min_ports': '端口扫描最少端口数',
-			'behavior.scan_min_hosts': '扫描检测最少主机数',
+			'behavior.scan_min_hosts': '扫描检测最少来源数',
 			'behavior.scan_window_secs': '扫描检测时间窗口（秒）',
 			'behavior.new_domain_enabled': '新增域名基线',
 			'behavior.new_asn_enabled': '新增外联 ASN 基线',

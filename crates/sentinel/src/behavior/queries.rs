@@ -46,9 +46,9 @@ const DOMAIN_ROW_LIMIT: u64 = 200;
 const DISCOVERY_ROW_LIMIT: u64 = 2_000;
 const CANDIDATE_LIMIT: u64 = 100;
 /// Scan candidates fetched per round. Larger than the shared
-/// `CANDIDATE_LIMIT`: scan windows carry many short-lived sources (~535 peak)
-/// and active scan cooldowns (observed up to ~1.4k) are filtered out after
-/// the fetch, so 2,000 bounds the result while keeping room for new sources.
+/// `CANDIDATE_LIMIT`: scan windows carry many destination candidates and
+/// active scan cooldowns (observed up to ~1.4k) are filtered out after
+/// the fetch, so 2,000 bounds the result while keeping room for new ones.
 /// Derived from `models::MAX_SCAN_CANDIDATES_PER_MODEL` so the SQL limit and
 /// model truncation stay in sync.
 const SCAN_CANDIDATE_LIMIT: u64 = models::MAX_SCAN_CANDIDATES_PER_MODEL as u64;
@@ -902,38 +902,41 @@ pub async fn fetch_service_observations(
 
 #[derive(Debug, Row, Deserialize)]
 struct ScanRow {
-    src_ip: String,
+    dest_ip: String,
     proto: String,
-    hosts: u64,
+    sources: u64,
     ports: u64,
     flows: u64,
-    sample_hosts: Vec<String>,
+    sample_sources: Vec<String>,
     sample_ports: Vec<u16>,
-    representative_dest: String,
+    representative_src: String,
     representative_port: u16,
 }
 
-/// Build the scan candidate SQL. Placeholder order is fixed:
+/// Build the scan candidate SQL. Aggregates by destination (`dest_ip, proto`)
+/// so external scanners sweeping the same asset collapse into one candidate.
+/// Placeholder order is fixed:
 /// `sensor_id`, `start_us`, `end_us`, `min_ports`, `min_hosts` (five binds).
-/// Ordering is unchanged (`(ports + hosts) DESC, flows DESC`) with the
-/// scan-specific bounded `SCAN_CANDIDATE_LIMIT`.
+/// Ordering is `(ports + sources) DESC, flows DESC` with the scan-specific
+/// bounded `SCAN_CANDIDATE_LIMIT`.
 fn build_scan_sql(settings: &str) -> String {
     format!(
-        "SELECT toString(src_ip) AS src_ip, proto, \
-         uniqExact(dest_ip) AS hosts, uniqExact(dest_port) AS ports, count() AS flows, \
-         groupUniqArray(5)(toString(dest_ip)) AS sample_hosts, \
+        "SELECT toString(dest_ip) AS dest_ip, proto, \
+         uniqExact(src_ip) AS sources, uniqExact(dest_port) AS ports, count() AS flows, \
+         groupUniqArray(5)(toString(src_ip)) AS sample_sources, \
          groupUniqArray(5)(dest_port) AS sample_ports, \
-         argMin(toString(dest_ip), ts) AS representative_dest, \
+         argMin(toString(src_ip), ts) AS representative_src, \
          argMin(dest_port, ts) AS representative_port \
          FROM flows \
          WHERE sensor_id = ? \
          AND ts >= fromUnixTimestamp64Micro(?, 'UTC') \
          AND ts < fromUnixTimestamp64Micro(?, 'UTC') \
-         AND src_ip != '::' AND dest_ip != '::' \
+         AND src_ip != '::' AND src_ip != toIPv6('::ffff:0.0.0.0') \
+         AND dest_ip != '::' \
          AND dest_port != 0 AND length(proto) <= 64 \
-         GROUP BY src_ip, proto \
-         HAVING uniqExact(dest_port) >= ? OR uniqExact(dest_ip) >= ? \
-         ORDER BY (ports + hosts) DESC, flows DESC LIMIT {SCAN_CANDIDATE_LIMIT}{settings}"
+         GROUP BY dest_ip, proto \
+         HAVING uniqExact(dest_port) >= ? OR uniqExact(src_ip) >= ? \
+         ORDER BY (ports + sources) DESC, flows DESC LIMIT {SCAN_CANDIDATE_LIMIT}{settings}"
     )
 }
 
@@ -967,21 +970,21 @@ pub async fn fetch_scan_observations(
     Ok(rows
         .into_iter()
         .filter_map(|row| {
-            let src_ip = parse_ip(&row.src_ip)?;
-            let representative_dest = parse_ip(&row.representative_dest)?;
+            let dest_ip = parse_ip(&row.dest_ip)?;
+            let representative_src = parse_ip(&row.representative_src)?;
             Some(ScanObservation {
-                src_ip,
+                dest_ip,
                 proto: models::truncate_chars(&row.proto, 64),
-                hosts: row.hosts,
+                sources: row.sources,
                 ports: row.ports,
                 flows: row.flows,
-                sample_hosts: row
-                    .sample_hosts
+                sample_sources: row
+                    .sample_sources
                     .iter()
                     .filter_map(|raw| parse_ip(raw))
                     .collect(),
                 sample_ports: row.sample_ports,
-                representative_dest,
+                representative_src,
                 representative_port: row.representative_port,
             })
         })
@@ -2031,15 +2034,32 @@ mod tests {
             .find("ts < fromUnixTimestamp64Micro(?, 'UTC')")
             .expect("end bind");
         let having = sql
-            .find("HAVING uniqExact(dest_port) >= ? OR uniqExact(dest_ip) >= ?")
+            .find("HAVING uniqExact(dest_port) >= ? OR uniqExact(src_ip) >= ?")
             .expect("threshold binds");
         assert_eq!(sql[having..].matches('?').count(), 2, "{sql}");
         assert!(
             sensor < start && start < end && end < having,
             "bind order must stay sensor, start, end, min_ports, min_hosts: {sql}"
         );
+        assert!(sql.contains("GROUP BY dest_ip, proto"), "{sql}");
         assert!(
-            sql.contains("ORDER BY (ports + hosts) DESC, flows DESC LIMIT 2000"),
+            sql.contains(
+                "src_ip != '::' AND src_ip != toIPv6('::ffff:0.0.0.0') AND dest_ip != '::'"
+            ),
+            "{sql}"
+        );
+        assert!(sql.contains("uniqExact(src_ip) AS sources"), "{sql}");
+        assert!(
+            sql.contains("groupUniqArray(5)(toString(src_ip)) AS sample_sources"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("argMin(toString(src_ip), ts) AS representative_src"),
+            "{sql}"
+        );
+        assert!(sql.contains("toString(dest_ip) AS dest_ip"), "{sql}");
+        assert!(
+            sql.contains("ORDER BY (ports + sources) DESC, flows DESC LIMIT 2000"),
             "{sql}"
         );
         assert!(!sql.contains("LIMIT 100"), "{sql}");

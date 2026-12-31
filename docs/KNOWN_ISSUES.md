@@ -953,33 +953,56 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     仍受同 `(sensor, model, dedup_key)` 冷却约束）。冷却仅在告警成功交给 writer
     channel 后写入 SQLite；若投递成功后 `record_alert` 写 SQLite 失败，只记 warn，
     下一轮可能重复发送一次（新资产 seen 键也会在冷却跳过时尝试补写）。
-  - **端口/主机扫描候选上限与冷却前置过滤（本次修复）**：
+  - **端口/主机扫描按目的聚合、24 小时冷却与候选上限**：
+    scan 按被扫目的 `(dest_ip, proto)` 聚合（`build_scan_sql` 输出 `dest_ip`、
+    `sources = uniqExact(src_ip)`、`ports = uniqExact(dest_port)`、`flows`、
+    `sample_sources`（最多 5 个）、`sample_ports`（最多 5 个）、
+    `representative_src`、`representative_port`；`GROUP BY dest_ip, proto`；
+    `HAVING uniqExact(dest_port) >= ? OR uniqExact(src_ip) >= ?`；
+    `ORDER BY (ports + sources) DESC, flows DESC`）。`scan_min_hosts` 语义为扫描
+    同一目的地址的不同来源数；`scan_min_ports` 为该目的地址被扫描的不同端口数；
+    扫描不限制来源范围，外网扫描器→资产照常告警。每个 finding 的 `src_ip` 取
+    最早流的代表源，`dest_ip` 为被扫目的，`dest_port` 取最早流端口，summary 为
+    目的视角（`{dest_ip} 在 {window_secs} 秒内被 {sources} 个源扫描 {ports} 个
+    端口（{flows} 条流）`）；evidence 为 `sources`/`ports`/`flows`/`window_secs`/
+    `sample_ports`/`sample_sources`（`sample_sources` 为规范化地址字符串），不再
+    输出 `hosts`/`sample_hosts`（180 天内历史 scan 告警仍保留旧字段，前端保留旧
+    标签以便展示）。去重/冷却键为 `dest_ip|proto`（公共
+    `scan_dedup_key(dest_ip, proto)`；旧 `src_ip|proto` 行与新键格式相同，均为
+    `canonical_ip|proto`：旧源行 IP 与新目的 IP 相同且 proto 一致时会碰撞命中
+    前置过滤与发送循环冷却检查；冷却下限从 21600 提到 86400 后旧行可能重新变为
+    活跃，跳过首轮并计入 `skipped_cooldown`。旧冷却行按 30 天清理过期，最多抑制
+    该目的该协议一条告警至 24 小时）。scan
+    冷却取 `max(cooldown_secs, SCAN_COOLDOWN_SECS)`（`SCAN_COOLDOWN_SECS = 86_400`
+    = 24 小时；其它模型仍用 `cooldown_secs`），`cooldown_secs_for` 同时用于前置
+    过滤 `load_active_cooldown_keys` 与发送循环 `in_cooldown`。
     `MAX_SCAN_CANDIDATES_PER_MODEL = 2,000` 与 `queries.rs` 的
     `SCAN_CANDIDATE_LIMIT = 2,000` 独立于共享 `CANDIDATE_LIMIT = 100`/
-    `MAX_CANDIDATES_PER_MODEL = 100`；`build_scan_sql` 的 5 个占位符顺序
-    （`sensor_id`/`start_us`/`end_us`/`min_ports`/`min_hosts`）、`HAVING` 与
-    `ORDER BY (ports + hosts) DESC, flows DESC` 不变，仅 `LIMIT` 改为 2,000；
-    `analyze_scan` 按 score 降序、dedup_key 升序确定性排序并使用该上限。`run_round`
-    在 scan 查询/`analyze_scan` 前用 `state::load_active_cooldown_keys` 按轮加载
-    活跃 scan 冷却 `dedup_key`（与 `in_cooldown` 语义一致，公共
-    `scan_dedup_key(src_ip, proto)`）并过滤观测：冷却命中不再占用候选截断名额并
-    计入 `skipped_cooldown`；加载失败只 warn 回退空集，发送循环 `in_cooldown`
-    保留兜底。限制：2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约
-    1.4k，总和超过 2,000 时仍可能截断）；60 秒采样窗口、300 秒轮次、
-    `max_alerts_per_run`（默认 100，最高 200）与 deferred 仍是覆盖瓶颈；
-    `skipped_cooldown` 含前置过滤与发送循环兜底两部分。SQL 仍先 `LIMIT 2000` 再在
-    Rust 侧过滤活跃冷却（未下推）：若合格候选总数或活跃冷却源超过 2,000，新扫描
-    源仍可能被 SQL LIMIT 挤出（当前 44.160 观测候选峰值约 535/min、活跃 scan 冷却
-    约 1.4k，2,000 留有 headroom；后续规模接近时可把冷却过滤下推 ClickHouse 或
-    分页拉取）。`load_active_cooldown_keys` 每轮读取该 sensor/model 全部 30 天保留
-    期冷却行再在 Rust 按 `last_alert_at` 过滤（当前约 1.8k 行可控；长期大量扫描源
-    时需下推 `last_alert_at` 过滤或加索引/分页）。SQL 排序
-    `(ports+hosts) DESC, flows DESC` 无最终 tie-break，2,000 边界候选由 ClickHouse
-    决定，模型内部按 `dedup_key` 确定性排序。scan 高分 finding 占用全局每轮额度：
-    按 score 降序且同分时 `model_order` 中 scan=1 优先于 beacon/dns_tunnel 等，大量
-    新扫描源时默认 100 条 `max_alerts_per_run` 仍可能被 scan 占用，其它模型 finding
-    记为 deferred 下轮重评（当前现场每轮新增 scan 仅 1–12 条，暂不构成问题；后续
-    可考虑每模型配额）。
+    `MAX_CANDIDATES_PER_MODEL = 100`；`build_scan_sql` 保留 5 个占位符顺序
+    （`sensor_id`/`start_us`/`end_us`/`min_ports`/`min_hosts`）；`analyze_scan`
+    按 score 降序、dedup_key 升序确定性排序并使用该上限。`run_round` 在 scan 查询/
+    `analyze_scan` 前用 `state::load_active_cooldown_keys` 按轮加载活跃 scan 冷却
+    `dedup_key` 并过滤观测：冷却命中不再占用候选截断名额并计入 `skipped_cooldown`；
+    加载失败只 warn 回退空集，发送循环 `in_cooldown` 保留兜底。限制：按目的聚合后
+    多个扫描源扫同一目的只出 1 条 finding，逐源明细只剩 5 个样例源，仍需逐源线索
+    时查原始 `flows`；2,000 为有界上限（现场峰值约 535/min、活跃 scan 冷却最多约
+    1.4k，总和超过 2,000 时仍可能截断）；多源扫同一目的合并为 1 条的对面是单源
+    扫多个目的时每个目的各自成 finding（测试单源扫 150 个目的输出 150 条），可能更快
+    占满 `max_alerts_per_run`（默认 100）额度，其它模型 finding 记为 deferred 下轮
+    重评；60 秒采样窗口、300 秒轮次与 deferred 仍是覆盖瓶颈；`skipped_cooldown` 含
+    前置过滤与发送循环兜底两部分。SQL 仍先 `LIMIT 2000` 再在
+    Rust 侧过滤活跃冷却（未下推）：若合格候选总数或活跃冷却目的地址超过 2,000，
+    新扫描目的地址仍可能被 SQL LIMIT 挤出（当前 44.160 观测候选峰值约 535/min、
+    活跃 scan 冷却约 1.4k，2,000 留有 headroom；后续规模接近时可把冷却过滤下推
+    ClickHouse 或分页拉取）。`load_active_cooldown_keys` 每轮读取该 sensor/model
+    全部 30 天保留期冷却行再在 Rust 按 `last_alert_at` 过滤（当前约 1.8k 行可控；
+    长期大量目的地址时需下推 `last_alert_at` 过滤或加索引/分页）。SQL 排序
+    `(ports+sources) DESC, flows DESC` 无最终 tie-break，2,000 边界候选由
+    ClickHouse 决定，模型内部按 `dedup_key` 确定性排序。scan 高分 finding 占用
+    全局每轮额度：按 score 降序且同分时 `model_order` 中 scan=1 优先于
+    beacon/dns_tunnel 等，大量新扫描目的地址或单源扫多目的的反向放大时默认 100 条
+    `max_alerts_per_run` 仍可能被 scan 占用，其它模型 finding 记为 deferred 下轮重评
+    （后续可考虑每模型配额）。
   - **启发式与误报**：行为模型都是阈值/关键词启发式而非流量确认（新增模型同理：
     新域名/新 ASN/新指纹可能只是正常新业务或 CDN/升级变化，自签证书与异常外传的
     启发式与阈值边界见上）。周期信标看源范围、流时间间隔、连接数、每流总包数、
@@ -1017,11 +1040,13 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     主机不检测；把公网主机/网段登记为资产后会重新纳入（`0.0.0.0/0` 放开全部 IPv4
     （mapped）源，`::/0` 放开全部 IPv6 及 IPv4-mapped（即 IPv4）源）；无效/损坏的
     CIDR 行静默跳过；香农熵只统计 `normalized.subdomain`（不含 base domain），且
-    组内需 `abnormal_queries > 0`（TXT/NULL/ANY）或失败率 ≥
-    `DNS_TUNNEL_MIN_FAILURE_RATIO = 0.25`，纯 A/NOERROR 的合法 CDN/SaaS 长域名不再
-    因随机子域误报，但纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实隧道会
-    漏检；内网或资产源上的合法长域名在带 TXT/NULL/ANY 或高失败率时仍按香农熵、
-    子域长度（≥40 字符）/标签深度（≥5）与查询量触发而可能误报。
+    组内唯一查询名需 ≥ `DNS_TUNNEL_MIN_UNIQUE_NAMES = 8`（过滤合法 DKIM/DMARC/CDN
+    少量固定名称的重复查询），并需 `abnormal_queries > 0`（TXT/NULL/ANY）或失败率
+    ≥ `DNS_TUNNEL_MIN_FAILURE_RATIO = 0.25`，纯 A/NOERROR 的合法 CDN/SaaS 长域名
+    不再因随机子域误报，但纯 A/NOERROR、无 TXT/NULL/ANY 且失败率 <0.25 的真实隧道
+    会漏检；唯一查询名 <8 的低频真实隧道也可能漏检；内网或资产源上的合法长域名在
+    带 TXT/NULL/ANY 或高失败率时仍按香农熵、子域长度（≥40 字符）/标签深度（≥5）与
+    查询量触发而可能误报。
     响应证据：`new_service`、`new_asn`（seed/detect）与 `new_host` 目的侧共用谓词
     `packets_toclient > 0 AND packets_toserver >= if(upper(trimBoth(proto)) = 'UDP', 1, 2)`
     （`RESPONSE_EVIDENCE_SQL`）：TCP（及所有非 UDP 协议）要求发起方向 ≥2 包且目的侧
@@ -1089,8 +1114,8 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
     与 `first_seen`；详情抽屉证据区只格式化已知证据键，未知键不显示（仍可在原始
     告警记录中查看）；证据加载失败需点击重试。告警 severity 只落在 2/3/4（不产生 1），
     UI 显示“高/中/低”。
-- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 21 个真实
-  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 21 个
+- **测试基线说明**：`crates/sentinel/tests/behavior_detection.rs` 的 23 个真实
+  ClickHouse 用例需 `SENTINEL_TEST_CLICKHOUSE=1` 才运行（默认 ignored，共 23 个
   ClickHouse ignored 用例；覆盖原四类模型回归、未知威胁基线、超长
   SNI/tls_version、>3 个目的地址、仅 JA3、空种子重试/GeoIP 缺失等边界，DNS 隧道
   源范围（`dns_tunnel_source_scope_excludes_public_sources_and_allows_manual_assets`），
@@ -1101,8 +1126,10 @@ P5 交付的 UAT 执行包 `docs/UAT.md`（含真实环境 M1–M9 步骤与判�
   以及本次误报过滤新增：`beacon_filters_single_packet_retries_and_scattered_sources`、
   `beacon_source_scope_and_tcp_response_filters`、
   `beacon_tcp_counts_unique_source_ports_not_flow_slices`、
-  `scan_cooldown_prefilter_does_not_crowd_out_new_scan_source`、
+  `scan_cooldown_prefilter_does_not_crowd_out_new_scan_destination`、
   `scan_candidates_are_not_truncated_at_100`、
+  `scan_aggregates_external_sources_by_destination_with_24h_cooldown`、
+  `dns_tunnel_requires_minimum_unique_query_names_in_sql_path`、
   `discovery_filters_single_packet_probes_but_keeps_real_host_and_service`、
   `new_asn_seed_and_detection_ignore_single_packet_probes`、
   `new_asn_empty_seed_marks_baseline_and_later_responsive_asn_alerts`、

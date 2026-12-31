@@ -1457,7 +1457,10 @@ describe('behavior detection settings', () => {
 			expect(field.help?.match(/重启/g)?.length, field.key).toBe(1);
 			expect(SETTINGS_FIELD_BY_KEY[field.key]).toBe(field);
 		}
-		expect(SETTINGS_FIELD_BY_KEY.behavior_scan_min_hosts.label).toBe('扫描检测最少主机数');
+		expect(SETTINGS_FIELD_BY_KEY.behavior_scan_min_hosts.label).toBe('扫描检测最少来源数');
+		expect(SETTINGS_FIELD_BY_KEY.behavior_cooldown_secs.help).toContain(
+			'scan 模型实际冷却取 max(cooldown_secs, 86400)'
+		);
 		const draft = settingsToDraft(makeSettings());
 		expect(draft.fields.behavior_enabled).toBe(false);
 		expect(draft.fields.behavior_interval_secs).toBe('300');

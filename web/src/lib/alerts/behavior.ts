@@ -205,6 +205,13 @@ function formatHostList(value: unknown): string {
 	return formatList(value);
 }
 
+function formatSourceList(value: unknown): string {
+	if (typeof value === 'number' && Number.isFinite(value)) {
+		return `${formatDecimal(value, 0)} 个源`;
+	}
+	return formatList(value);
+}
+
 function formatFlowList(value: unknown): string {
 	if (typeof value === 'number' && Number.isFinite(value)) {
 		return `${formatDecimal(value, 0)} 条流`;
@@ -250,10 +257,12 @@ const EVIDENCE_FIELDS: readonly EvidenceFieldDef[] = [
 	{ key: 'proto', label: '协议', format: formatProtocol },
 	{ key: 'ports', label: '涉及端口', format: formatPortList },
 	{ key: 'hosts', label: '涉及主机', format: formatHostList },
+	{ key: 'sources', label: '扫描源数', format: formatSourceList },
 	{ key: 'flows', label: '涉及流', format: formatFlowList },
 	{ key: 'window_secs', label: '统计窗口', format: formatSeconds },
 	{ key: 'sample_ports', label: '示例端口', format: (value) => formatList(value) },
 	{ key: 'sample_hosts', label: '示例主机', format: (value) => formatList(value) },
+	{ key: 'sample_sources', label: '示例源', format: (value) => formatList(value) },
 	{ key: 'src_ip', label: '来源 IP', format: formatText },
 	{ key: 'asn', label: 'ASN', format: formatPlainInteger },
 	{ key: 'org', label: '组织', format: formatText },

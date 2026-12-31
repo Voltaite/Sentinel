@@ -177,6 +177,17 @@ fn model_order(model: &str) -> u8 {
     }
 }
 
+/// Cooldown applied to one model's findings. Scan aggregates by scanned
+/// destination and always enforces at least [`models::SCAN_COOLDOWN_SECS`]
+/// (24 hours); every other model uses `config.cooldown_secs`.
+fn cooldown_secs_for(model: &str, config: &BehaviorConfig) -> u64 {
+    if model == "scan" {
+        config.cooldown_secs.max(models::SCAN_COOLDOWN_SECS)
+    } else {
+        config.cooldown_secs
+    }
+}
+
 /// Load the shared source scope (DNS tunnel and beacon models) from SQLite
 /// for the current round.
 ///
@@ -416,15 +427,15 @@ pub async fn run_round(
         let scan_window = i64::try_from(config.scan_window_secs).unwrap_or(i64::MAX);
         let scan_start = now - ChronoDuration::seconds(scan_window);
         // Filter active scan cooldowns before model sorting/truncation so
-        // cooled high-score sources cannot crowd out new scan sources. The
-        // sending loop still keeps its per-finding cooldown check as a
-        // fallback (and covers a failed load here).
+        // cooled high-score destinations cannot crowd out new scan
+        // destinations. The sending loop still keeps its per-finding cooldown
+        // check as a fallback (and covers a failed load here).
         let active_scan_cooldowns = match state::load_active_cooldown_keys(
             sqlite,
             sensor_id,
             "scan",
             now_secs,
-            config.cooldown_secs,
+            cooldown_secs_for("scan", config),
         )
         .await
         {
@@ -443,7 +454,7 @@ pub async fn run_round(
                 let mut candidates = Vec::with_capacity(observations.len());
                 for obs in observations {
                     if active_scan_cooldowns
-                        .contains(&models::scan_dedup_key(obs.src_ip, &obs.proto))
+                        .contains(&models::scan_dedup_key(obs.dest_ip, &obs.proto))
                     {
                         outcome.skipped_cooldown += 1;
                         continue;
@@ -602,7 +613,7 @@ pub async fn run_round(
             finding.model,
             &finding.dedup_key,
             now_secs,
-            config.cooldown_secs,
+            cooldown_secs_for(finding.model, config),
         )
         .await
         {
@@ -1385,6 +1396,24 @@ mod tests {
         assert_eq!(severity_for_score(85), 2);
         assert_eq!(severity_for_score(100), 2);
         assert_eq!(confidence_for_score(86), 0.86);
+    }
+
+    #[test]
+    fn scan_cooldown_uses_24h_floor_while_other_models_follow_config() {
+        let short = BehaviorConfig {
+            cooldown_secs: 300,
+            ..Default::default()
+        };
+        assert_eq!(cooldown_secs_for("scan", &short), 86_400);
+        assert_eq!(cooldown_secs_for("beacon", &short), 300);
+        assert_eq!(cooldown_secs_for("dns_tunnel", &short), 300);
+        let long = BehaviorConfig {
+            cooldown_secs: 200_000,
+            ..Default::default()
+        };
+        assert_eq!(cooldown_secs_for("scan", &long), 200_000);
+        assert_eq!(cooldown_secs_for("mining", &long), 200_000);
+        assert_eq!(models::SCAN_COOLDOWN_SECS, 86_400);
     }
 
     #[test]

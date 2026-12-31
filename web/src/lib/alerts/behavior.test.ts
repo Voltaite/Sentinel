@@ -210,6 +210,30 @@ describe('parseBehaviorEvidence', () => {
 		}
 	});
 
+	it('formats destination-aggregated scan evidence with source lists', () => {
+		const entries = entryMap(
+			raw({
+				model: 'scan',
+				evidence: {
+					sources: 12,
+					ports: 20,
+					flows: 240,
+					window_secs: 60,
+					sample_ports: [22, 80],
+					sample_sources: ['198.51.100.1', '198.51.100.2']
+				}
+			})
+		);
+		expect(entries['扫描源数']).toBe('12 个源');
+		expect(entries['涉及端口']).toBe('20 个端口');
+		expect(entries['涉及流']).toBe('240 条流');
+		expect(entries['统计窗口']).toBe('60 秒');
+		expect(entries['示例端口']).toBe('22、80');
+		expect(entries['示例源']).toBe('198.51.100.1、198.51.100.2');
+		expect(entries['涉及主机']).toBeUndefined();
+		expect(entries['示例主机']).toBeUndefined();
+	});
+
 	it('parses new service evidence with client ip and destination fields', () => {
 		const entries = entryMap(
 			raw({
@@ -443,10 +467,12 @@ describe('parseBehaviorEvidence', () => {
 					proto: 'ip',
 					ports: 10,
 					hosts: 5,
+					sources: 12,
 					flows: 50,
 					window_secs: 60,
 					sample_ports: [8080, 80],
 					sample_hosts: ['10.0.0.1'],
+					sample_sources: ['10.0.0.2'],
 					src_ip: '10.0.0.5',
 					asn: 64500,
 					org: 'Example Org',
@@ -505,10 +531,12 @@ describe('parseBehaviorEvidence', () => {
 			'协议',
 			'涉及端口',
 			'涉及主机',
+			'扫描源数',
 			'涉及流',
 			'统计窗口',
 			'示例端口',
 			'示例主机',
+			'示例源',
 			'来源 IP',
 			'ASN',
 			'组织',

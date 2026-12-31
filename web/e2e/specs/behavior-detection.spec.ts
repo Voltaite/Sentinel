@@ -244,7 +244,7 @@ const BEHAVIOR_FIELDS: readonly BehaviorField[] = [
 	},
 	{
 		key: 'behavior_scan_min_hosts',
-		label: '扫描检测最少主机数',
+		label: '扫描检测最少来源数',
 		kind: 'text',
 		value: '10'
 	},

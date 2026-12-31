@@ -2,6 +2,74 @@
 
 ## 未发布
 
+### 端口扫描按被扫目的聚合与 DNS 隧道唯一查询名门槛（2026-12-31，分支 `feat/behavior-scan-dest-aggregation`）
+
+**背景**
+
+44.160 近 3 天 12,096 条行为告警里有 11,884 条（98.3%）是 9100006 端口/主机扫描，其中
+11,777 条来自外网扫描器扫资产（6,844 个源）。DNS 隧道 49 条告警全部是合法
+DKIM/DMARC/CDN 查询（唯一查询名 1~7、`queries` 21~121）。决定保留扫描告警，把 scan
+改为按被扫目的聚合并加 24 小时冷却下限，同时给 DNS 隧道加唯一查询名门槛。
+
+**主要变化**
+
+- `crates/sentinel/src/behavior/queries.rs`：`build_scan_sql` 改为按 `dest_ip, proto`
+  聚合，输出 `dest_ip`、`sources = uniqExact(src_ip)`、`ports`、`flows`、
+  `sample_sources`（5 个）、`sample_ports`（5 个）、`representative_src`、
+  `representative_port`；`HAVING uniqExact(dest_port) >= ? OR uniqExact(src_ip) >= ?`，
+  `ORDER BY (ports + sources) DESC, flows DESC`，5 个占位符顺序与 `LIMIT 2,000`
+  不变；`ScanRow` / `fetch_scan_observations` 同步换字段。
+- `crates/sentinel/src/behavior/models.rs`：`ScanObservation` 改为目的视角字段；
+  `scan_score` 第二指标改用来源数同公式计分；`scan_dedup_key(dest_ip, proto)` 生成
+  `dest|proto`；`analyze_scan` 以 `representative_src` 为 `src_ip`、`dest_ip` 为目的，
+  summary 改为「目的在窗口内被 N 个源扫描 M 个端口」，evidence 改为 `sources` /
+  `ports` / `flows` / `window_secs` / `sample_ports` / `sample_sources`。新增
+  `SCAN_COOLDOWN_SECS = 86_400` 与 `DNS_TUNNEL_MIN_UNIQUE_NAMES = 8`；`analyze_dns_tunnel`
+  在查询数门槛之后要求组内唯一查询名 ≥8。
+- `crates/sentinel/src/behavior/mod.rs`：新增 `cooldown_secs_for(model, config)`，
+  scan 取 `max(cooldown_secs, 86_400)`，其它模型沿用 `cooldown_secs`；scan 冷却前置
+  过滤与发送循环冷却检查统一走该函数，前置过滤键改为 `obs.dest_ip`。
+- 前端 `web/src/lib/alerts/behavior.ts`：证据标签新增 `sources`（扫描源数，数字显示
+  “N 个源”）与 `sample_sources`（示例源，IP 列表），保留旧 `hosts` / `sample_hosts`
+  标签展示 180 天内历史扫描告警。设置页 `scan_min_hosts` 标签与帮助文案改为
+  「扫描检测最少来源数」「扫描同一目的地址的最少来源数」，键名与默认值不变。
+- 文档与配置注释：`docs/{KNOWN_ISSUES,ARCHITECTURE,ADMIN,USER}.md`、
+  `config/sentinel.example.toml`、`crates/sentinel/src/config.rs` 同步按目的聚合、
+  `dest|proto` 去重键、scan 冷却 24 小时下限、`sources`/`sample_sources` 证据与
+  DNS 隧道唯一查询名 ≥8 门槛（含低频真隧道可能漏检的取舍）。不新增配置键、无
+  SQLite 迁移、无 ClickHouse schema/OpenAPI 改动。
+
+**测试与验证**
+
+- 新增/改写 Rust 单测：`scan_aggregates_multiple_sources_into_one_destination_key`、
+  `scan_analysis_triggers_on_ports_or_sources_with_samples`、
+  `scan_cooldown_uses_24h_floor_while_other_models_follow_config`、
+  `dns_tunnel_requires_minimum_unique_query_names`，以及
+  `scan_sql_keeps_five_binds_and_uses_the_scan_specific_limit` 的新列名/`GROUP BY
+  dest_ip, proto`/占位符断言。
+- 新增/改写 ClickHouse ignored 集成用例：
+  `scan_aggregates_external_sources_by_destination_with_24h_cooldown`、
+  `dns_tunnel_requires_minimum_unique_query_names_in_sql_path`，
+  `scan_cooldown_prefilter_does_not_crowd_out_new_scan_destination` 与
+  `scan_candidates_are_not_truncated_at_100` 改为目的维度，主用例 scan 证据断言换
+  新字段。
+- 验证（开发服务器，隔离临时库）：`cargo fmt --all -- --check`、`cargo clippy
+  -p sentinel --all-targets -- -D warnings` 通过；`cargo test -p sentinel --lib
+  behavior` 81 passed / 0 failed；`SENTINEL_TEST_CLICKHOUSE=1 cargo test -p sentinel
+  --test behavior_detection -- --ignored --test-threads=1` 23 passed / 0 failed；
+  `bash scripts/ci.sh web`（lint、svelte-check 0 errors/0 warnings、vitest 95 文件
+  1213 用例）全部通过。
+
+**已知限制**
+
+- 同一目的地址的多个扫描源合并为一条告警，逐源明细只剩 5 个样例源，排查单源行为
+  需回到原始 `flows`；旧 `src_ip|proto` 冷却行与新键格式相同（均为
+  `canonical_ip|proto`），旧源 IP 与新目的 IP 相同且 proto 一致时会碰撞命中，冷却
+  下限从 21600 提到 86400 后旧行可能重新变为活跃，跳过首轮并计入 `skipped_cooldown`
+  （旧行按 30 天清理过期，最多抑制该目的该协议一条告警至 24 小时）。
+- scan 冷却至少 24 小时且按目的去重，扫描停止后同一目的地址在冷却期内不会再次
+  触发；DNS 隧道唯一查询名 <8 的低频真实隧道可能漏检。
+
 ### 内置不可配置的自身告警过滤（2026-12-30，分支 `feat/self-alert-filter`）
 
 **背景**
